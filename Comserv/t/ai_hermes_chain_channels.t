@@ -1,5 +1,6 @@
 use strict; use warnings; use POSIX (); use Test::More; use File::Temp qw(tempdir);
 use FindBin; use lib "$FindBin::Bin/../lib"; use JSON::PP;
+BEGIN { $ENV{COMSERV_AI_CAPS_FILE} = "$FindBin::Bin/data/ai_caps_unit.json" }
 use Comserv::Util::AI::HermesOverrunGuard; use Comserv::Util::AI::ModelChains;
 my $G = 'Comserv::Util::AI::HermesOverrunGuard'; my $MC = 'Comserv::Util::AI::ModelChains';
 # Oct 26 2026: Hermes fallback chain (Super Grok > paid gpt-5.6-luna (probation) > free north-mini LAST), billing channels
@@ -51,8 +52,8 @@ ok((grep { $order[$_] =~ /gemma4|nemotron|qwen2\.5-coder|solar-mini4|north-mini/
 # permanent fallback list
 my $fc = $G->can('fallback_chain')->(%base, supergrok => $SG_OK, paid_ok => 1);
 is_deeply [ map { "$_->{provider}/$_->{model}" } @$fc ],
-    [ 'openrouter/particle-ai/particle-1', 'openrouter/openai/gpt-5.6-luna', (map { "nous/$_" } 'qwen/qwen4-max:free', 'tencent/hy4-flash:free', 'meituan/longcat-2.5:free', 'stepfun/step-3.7-flash:free'), 'openrouter/baidu/ernie-5.5-flash-preview:free', 'ollama-launch/gemma4-64k:latest', 'openrouter/nvidia/nemotron-3.5-lightning:free', 'nous/upstage/solar-mini4:free', 'openrouter/cohere/north-mini-code:free' ],
-    'fallback_providers: particle-1 > luna > 4 nous > ernie > emergency (gemma4, nemotron, solar-mini4) > last-resort north-mini only while it is in the OpenRouter list (Nov 20 2026)';
+    [ 'openrouter/particle-ai/particle-1', 'openrouter/openai/gpt-5.6-luna', (map { "nous/$_" } 'qwen/qwen4-max:free', 'tencent/hy4-flash:free', 'meituan/longcat-2.5:free', 'stepfun/step-3.7-flash:free'), 'openrouter/baidu/ernie-5.5-flash-preview:free', 'ollama-launch/gemma4-64k:latest', 'openrouter/nvidia/nemotron-3.5-lightning:free', 'nous/upstage/solar-mini4:free' ],
+    'fallback_providers: particle-1 > luna > 4 nous > ernie > emergency (gemma4, nemotron, solar-mini4); north-mini gone from the guard candidates (Nov 22 2026)';
 $fc = $G->can('fallback_chain')->(%base, supergrok => $SG_OK, paid_ok => 0);
 ok !grep({ $_->{model} =~ /luna|grok/ } @$fc), 'no paid step in fallback_providers when caps have no room';
 

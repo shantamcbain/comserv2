@@ -3598,7 +3598,7 @@ sub chat :Local :Args(0) {
                 die "Only administrators and editors may use external AI models (OpenRouter).";
             }
             unless ($model && length $model) {
-                die "OpenRouter requires an explicit model id (got provider name only). Pick a real model such as cohere/north-mini-code:free.";
+                die "OpenRouter requires an explicit model id (got provider name only). Pick a real model such as nvidia/nemotron-3.5-lightning:free.";
             }
             if ($model =~ /^(openrouter|external)$/i) {
                 die "Invalid OpenRouter model id '$model' — that is a provider name, not a model. Pick org/model from the dropdown.";

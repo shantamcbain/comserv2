@@ -65,9 +65,7 @@ our @CANDIDATES = (
     { name => 'openrouter/baidu/ernie-5.5-flash-preview:free', provider => 'openrouter',
       default => 'baidu/ernie-5.5-flash-preview:free', base_url => 'https://openrouter.ai/api/v1',
       api_mode => 'chat_completions', health => 'openrouter|baidu/ernie-5.5-flash-preview:free', free => 1 },
-    { name => 'openrouter/cohere/north-mini-code:free', provider => 'openrouter',
-      default => 'cohere/north-mini-code:free', base_url => 'https://openrouter.ai/api/v1',
-      api_mode => 'chat_completions', health => 'openrouter|cohere/north-mini-code:free', free => 1 },
+    # Nov 22 2026 (Shanta): north-mini-code:free removed (gone from OpenRouter).
     # Oct 13 2026 (Shanta): north-mini free, then 64K Ollama, then the rest.
     { name => 'ollama-launch/gemma4-64k:latest', provider => 'ollama-launch',
       default => 'gemma4-64k:latest', base_url => 'http://127.0.0.1:11434/v1',
@@ -183,9 +181,11 @@ sub decide {
             }
         }
         # legacy thrash/thrash_n ignored for reasons; thrash part treated as known
-    } elsif (defined $in{thrash}) {
+    } elsif (defined $in{thrash} && !ref($in{thrash}) && $in{thrash} =~ /^-?\d+(?:\.\d+)?$/) {
+        # A hashref must not count: on this Perl, 0+$hashref is the memory address,
+        # so `thrash => {}` would otherwise trip "limit 20" every time.
         push @r, "thrash: $in{thrash} Hermes calls in 15 min (limit $tn)" if $in{thrash} >= $tn;
-    } else { $known = 0 }
+    } elsif (!defined $in{thrash}) { $known = 0 }
     if ($or->{ok}) {
         for my $w (qw(day week month)) {
             my $v = $or->{"${w}_usd"};

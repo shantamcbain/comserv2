@@ -902,7 +902,7 @@ function ensureThinkingStyles(doc) {
     const CLARIFY_MODEL = 'ollama|tev1:0.8b';
     const ANALYZE_MODEL = 'ollama|nimble';
     const PLAN_MODEL    = 'ollama|nimble';
-    const IMPLEMENT_MODEL = 'openrouter|cohere/north-mini-code:free';
+    const IMPLEMENT_MODEL = 'openrouter|nvidia/nemotron-3.5-lightning:free';   // Nov 22 2026: north-mini gone from OpenRouter
     let _userPickedModel = false;
     let _escalatedThisSend = false;
     let _editorPhase = 'analyze'; // clarify | analyze | plan | implement
@@ -1390,7 +1390,7 @@ function ensureThinkingStyles(doc) {
               if (looksLikeJunkAnalyzeReply(display, phase) && !opts.retry) {
                   // 2026-10-15: retry once on the next model in the chain before giving up.
                   const nextModel = /gemma-4-31b/i.test(String(data.model || model || ''))
-                      ? 'openrouter|cohere/north-mini-code:free' : EDITOR_RETRY_MODEL;
+                      ? 'openrouter|nvidia/nemotron-3.5-lightning:free' : EDITOR_RETRY_MODEL;
                   liveThink.finalize(false, ['Rejected junk reply from ' + (data.model || 'model') + '; retrying on ' + nextModel]);
                   recordMessage('AI', '<span style="color:#f88;font-size:0.85em;">[rejected junk reply from '
                       + escapeHtml(data.model || 'model') + ' — retrying once on ' + escapeHtml(nextModel) + ']</span>');
@@ -1645,7 +1645,7 @@ function ensureThinkingStyles(doc) {
             ComservChat.modelSelect.init({
                 selectEl: modelSel,
                 context: 'code',
-                pinModel: 'cohere/north-mini-code:free',
+                pinModel: 'nvidia/nemotron-3.5-lightning:free',
                 onReady: function () {
                     console.log('[AI2EditorChat] model-select populated by shared module');
                     if (!modelSel._userPickWired) {

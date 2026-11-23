@@ -51,8 +51,8 @@ sub _detect_provider {
     elsif ($bare =~ s/^([^|]+)\|//) {
         $prefix = lc($1);
     }
-    # 2026-10-15: deepseek-v4-pro is never used; map to the free north-mini.
-    return ('openrouter', 'cohere/north-mini-code:free') if $bare =~ /deepseek-v4-pro/i;
+    # 2026-10-15: deepseek-v4-pro is never used; map to the coding chain's first free step.
+    return ('openrouter', Comserv::Util::AI::ModelChains->first_free_model(undef, 'coding')) if $bare =~ /deepseek-v4-pro/i;
     if ($prefix eq 'supergrok' || $prefix eq 'grok-oauth') {
         $bare =~ s/^x-ai\///i;
         return ('supergrok', $bare);
@@ -420,7 +420,7 @@ sub classify_prompt_for_routing {
         openrouter_over_daily => $or_over,
         supergrok_locked => $guard->{locked} ? 1 : 0,
         quota_warning => ($or_over || $guard->{locked}) ? 'Daily quota reached — switched to free/cheap tier' : '',
-        suggested_next_model => ($or_over || $guard->{locked}) ? 'openrouter/cohere/north-mini-code:free' : '',
+        suggested_next_model => ($or_over || $guard->{locked}) ? ('openrouter/' . Comserv::Util::AI::ModelChains->first_free_model($c, 'coding')) : '',
     };
 }
 
@@ -667,18 +667,18 @@ sub select_model {
     # (guard locked) or the caller may not use the override.
     if ($editor_read_phase) {
         if ($sg_ok) {
-            my $sg_model = ($cl->{domain} // '') =~ /code|programming/ ? 'grok-build-0.1' : 'grok-4.7';
+            my $sg_model = 'grok-4.7';   # Nov 22 2026 (Shanta): 4.7 only; grok-build is never used
             $cl->{selected} = "supergrok/$sg_model";
             return ('supergrok', $sg_model);
         }
-        return ('openrouter', 'cohere/north-mini-code:free');
+        return ('openrouter', Comserv::Util::AI::ModelChains->first_free_model($c, 'coding'));
     }
     if ($is_editor_agent && lc($phase // '') eq 'implement') {
         my $g = $self->supergrok_guard($c);
         if (!$g->{locked} && $self->_external_default_available($c, 'supergrok|grok-4.7')) {
             return ('supergrok', 'grok-4.7');
         }
-        return ('openrouter', 'cohere/north-mini-code:free');
+        return ('openrouter', Comserv::Util::AI::ModelChains->first_free_model($c, 'coding'));
     }
 
     if ($sg_ok && !$is_editor_agent) {
@@ -777,7 +777,7 @@ sub select_model {
     }
     if ($cl->{quota_warning} || $cl->{openrouter_over_daily} || $cl->{supergrok_locked}) {
         # Force free path with concrete model so aisystem auto-switches and warning can name it.
-        my $next = $cl->{suggested_next_model} || 'cohere/north-mini-code:free';
+        my $next = $cl->{suggested_next_model} || Comserv::Util::AI::ModelChains->first_free_model($c, 'coding');
         return ('openrouter', $next);
     }
     if ($cl->{tier} eq 'paid') {
@@ -802,7 +802,7 @@ sub select_model {
         return ('ollama', $installed{$cand}) if $installed{$cand};
         return ('ollama', $cand) if grep { $_ eq $cand } values %installed;
     }
-    return ('openrouter', 'cohere/north-mini-code:free');
+    return ('openrouter', Comserv::Util::AI::ModelChains->first_free_model($c, 'coding'));
 }
 
 # If SuperGrok OAuth is present, every grok-* hop uses it (weekly credits)
@@ -1400,8 +1400,13 @@ sub _skip_reason {
         return 'kill_switch';
     }
     return 'removed' if Comserv::Util::AI::ModelChains->is_removed($ld, $slug);
+    # Nov 22 2026 (Shanta): Super Grok's 7-day failures were quota 403s and a login expiry,
+    # which the guard and the circuit breaker already handle. While its guard is unlocked a
+    # "replace" verdict must not drop it (a skipped model never gets new calls to recover).
+    my $sg_unlocked = ($cand->{provider} // '') eq 'supergrok'
+        && !(($a{guard} || $self->supergrok_guard($c) || {})->{locked});
     return 'effectiveness_replace'
-        if $k->{exclude_replace_verdict} && ($cand->{verdict} // '') eq 'replace';
+        if $k->{exclude_replace_verdict} && ($cand->{verdict} // '') eq 'replace' && !$sg_unlocked;
     if ($cand->{provider} eq 'supergrok' && $k->{supergrok_respect_guard}) {
         my $g = $a{guard} || $self->supergrok_guard($c);
         return 'supergrok_locked' if $g->{locked};
@@ -1945,7 +1950,7 @@ sub _default_free_catalog {
         grep { /^(?:openrouter|external)\|.+:free$/ }
         map  { Comserv::Util::AI::ModelChains->chain($ld, $_) } @Comserv::Util::AI::ModelChains::PURPOSES;
     };
-    @slugs = ('cohere/north-mini-code:free', 'nvidia/nemotron-3.5-lightning:free',
+    @slugs = ('nvidia/nemotron-3.5-lightning:free',
               'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free') unless @slugs;
     return (
         (map { { name => $_, provider => 'openrouter', label => "OpenRouter: $_", local => 0, free => 1,

@@ -255,7 +255,7 @@ Comserv::Util::AI::ReviewGate - ordered reviewer-model attempts for the commit r
     # Free OpenRouter coding reviewers: chain_coding :free entries, then extras.
     my @free = Comserv::Util::AI::ReviewGate->free_models(
         root  => $c->path_to('')->stringify,
-        extra => [ 'cohere/north-mini-code:free' ],
+        extra => [ 'nvidia/nemotron-3.5-lightning:free' ],
     );
 
     # Ordered attempts: primary, primary retry, alternate, then free models.

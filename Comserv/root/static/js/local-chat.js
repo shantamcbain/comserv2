@@ -1915,11 +1915,11 @@
             // Delegate catalog fetch + dropdown rendering to the SHARED module
             // (ai-chat/model-select.js). Both the general widget and the editor
             // chat use the same code path now, so model selection can't diverge.
-            // Pin coding default (north-mini-code:free) to the top for this chat context.
+            // Pin coding default (nemotron-3.5-lightning:free; north-mini gone Nov 2026) to the top for this chat context.
             ComservChat.modelSelect.init({
                 selectEl: providerSelect,
                 context: 'chat',
-                pinModel: 'cohere/north-mini-code:free',
+                pinModel: 'nvidia/nemotron-3.5-lightning:free',
                 onReady: function (catalog) {
                     // Re-derive model tiers (used by auto-tier query routing).
                     (catalog || []).forEach(function (p) {
@@ -5322,7 +5322,7 @@
             ComservChat.modelSelect.init({
                 selectEl: modelSelectEl,
                 context: 'chat',
-                pinModel: 'cohere/north-mini-code:free',
+                pinModel: 'nvidia/nemotron-3.5-lightning:free',
                 onReady: function () {
                     modelSelectEl.addEventListener('change', _applyPageModelSelection);
                     _applyPageModelSelection();

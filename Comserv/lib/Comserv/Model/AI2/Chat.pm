@@ -835,7 +835,7 @@ sub process {
     $cl ||= {};
     my $quota_msg = '';
     if ($cl->{quota_warning}) {
-        my $next = $cl->{suggested_next_model} || 'a free/cheap model (e.g. openrouter/cohere/north-mini-code:free or local ollama)';
+        my $next = $cl->{suggested_next_model} || 'a free/cheap model (e.g. openrouter/' . Comserv::Util::AI::ModelChains->first_free_model($c, 'coding') . ' or local ollama)';
         # Plain message for web users (eval #31). Config steps stay in the log only.
         $quota_msg = "Today's allowance for the main AI model is used up, so this answer came from a free backup model. "
             . "It may be less detailed. The main model comes back after the daily reset (5:00 AM PT).";
