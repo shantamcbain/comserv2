@@ -5,9 +5,10 @@ package Comserv::Model::AI2::HelpDeskTicketCreate;
 # or get diverted into create_todo / "which project".
 #
 # Callers (must run BEFORE TodoCreate):
-#   * Controller::AI2  /ai2/chat short-circuit
+#   * Controller::AI2  /ai2/chat short-circuit (guests included)
 #   * Model::AI2::Chat process + chat_contract
 #   * AI2::Actions     create_helpdesk_ticket (write path stays there)
+#   * Controller::AI   /ai/action create_helpdesk_ticket
 use Moose;
 use namespace::autoclean -except => [qw(try catch finally)];
 use Try::Tiny;

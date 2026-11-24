@@ -29,7 +29,34 @@ is($skip->($sg->('replace'), { locked => 1 }), 'effectiveness_replace', 'guard l
 is($skip->($sg->('keep'),    { locked => 1 }), 'supergrok_locked', 'guard locked, good verdict: supergrok_locked');
 is($skip->($sg->('keep'),    { locked => 0 }), undef, 'guard unlocked, good verdict: tried');
 is($skip->({ provider => 'openrouter', model => 'a/b:free', source => 'chain', verdict => 'replace' }, { locked => 0 }),
-   'effectiveness_replace', 'other models with a replace verdict are still skipped');
+   undef, 'free OpenRouter models with a replace verdict are still tried');
+is($skip->({ provider => 'openrouter', model => 'openai/gpt-5.6-luna', source => 'chain', verdict => 'replace' }, { locked => 0 }),
+   'effectiveness_replace', 'paid models with a replace verdict are still skipped');
+is($skip->({ provider => 'openrouter', model => 'nvidia/nemotron-3.5-lightning:free', source => 'requested', verdict => 'replace' }, { locked => 0 }),
+   undef, 'a requested free model with a replace verdict is tried');
+is($skip->({ provider => 'ollama', model => 'gemma4-64k:latest', source => 'live_tail', verdict => 'replace' }, { locked => 0 }),
+   undef, 'Ollama with a replace verdict is tried as the local last resort');
+
+# pick_free_fallback must request the live Ollama list (include_ollama),
+# otherwise ollama|auto / live_tail expand to nothing mid-failover.
+my $catalog_opts;
+{
+    no warnings 'redefine';
+    *Comserv::Model::AI2::Router::get_available_models = sub {
+        my ($self, $c, %opts) = @_;
+        $catalog_opts = \%opts;
+        return [
+            { name => 'nvidia/nemotron-3.5-lightning:free', provider => 'openrouter', free => 1 },
+            { name => 'ollama_unreachable', provider => 'ollama', local => 1, unreachable => 1 },
+            { name => 'gemma4-64k:latest', provider => 'ollama', local => 1 },
+        ];
+    };
+}
+my ($free, $local) = $r->pick_free_fallback(undef);
+ok($catalog_opts && $catalog_opts->{include_ollama},
+   'pick_free_fallback asks get_available_models for the live Ollama list');
+is($free->{model}, 'nvidia/nemotron-3.5-lightning:free', 'free hop is an OpenRouter :free model');
+is($local->{model}, 'gemma4-64k:latest', 'local hop skips the unreachable sentinel and uses a chat model');
 
 # The candidate list the editor builds: Super Grok first, and it is not skipped.
 my @c = $r->failover_candidates(undef, 'supergrok', 'grok-4.7',

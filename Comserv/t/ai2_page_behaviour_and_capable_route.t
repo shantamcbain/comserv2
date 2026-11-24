@@ -42,16 +42,16 @@ ok  $sub->('why does the recipe list not show my herbs'), 'why-question substant
 # capable chain pick: cheapest non-weak step of chain_coding
 my $r = Comserv::Model::AI2::Router->new;
 my $chains = { data => { chain_coding => [ 'openrouter|nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free',
-    'openrouter|cohere/north-mini-code:free', 'openrouter|paid/x' ], removed => [] } };
+    'openrouter|nvidia/nemotron-3.5-lightning:free', 'openrouter|paid/x' ], removed => [] } };
 is_deeply $r->capable_chain_pick(undef, chains => $chains, health => undef, available => sub { 1 }),
-    [ 'openrouter', 'cohere/north-mini-code:free' ], 'weak nemotron nano skipped, cheapest capable chosen';
-is_deeply $r->capable_chain_pick(undef, chains => $chains, health => undef, paid_ok => 1, available => sub { $_[0] !~ /north-mini/ }),
+    [ 'openrouter', 'nvidia/nemotron-3.5-lightning:free' ], 'weak nemotron nano skipped, cheapest capable chosen';
+is_deeply $r->capable_chain_pick(undef, chains => $chains, health => undef, paid_ok => 1, available => sub { $_[0] !~ /lightning/ }),
     [ 'openrouter', 'paid/x' ], 'unavailable step skipped (admin may get paid)';
 
 # Code Guard regressions: paid steps need route_override_allowed (roles), not just availability
-my $paid_first = { data => { chain_coding => [ 'openrouter|anthropic/claude-x', 'openrouter|cohere/north-mini-code:free', 'ollama|qwen2.5-coder:14b' ], removed => [] } };
+my $paid_first = { data => { chain_coding => [ 'openrouter|anthropic/claude-x', 'openrouter|nvidia/nemotron-3.5-lightning:free', 'ollama|qwen2.5-coder:14b' ], removed => [] } };
 is_deeply $r->capable_chain_pick($member, chains => $paid_first, health => undef, available => sub { 1 }),
-    [ 'openrouter', 'cohere/north-mini-code:free' ], 'member: paid first step skipped to free';
+    [ 'openrouter', 'nvidia/nemotron-3.5-lightning:free' ], 'member: paid first step skipped to free';
 is_deeply $r->capable_chain_pick($member, chains => { data => { chain_coding => [ 'openrouter|anthropic/claude-x', 'ollama|qwen2.5-coder:14b' ], removed => [] } },
     health => undef, available => sub { 1 }, ollama_up => 1), [ 'ollama', 'qwen2.5-coder:14b' ], 'member: paid skipped to local';
 ok !$r->capable_chain_pick($member, chains => { data => { chain_coding => [ 'openrouter|anthropic/claude-x', 'openrouter|openai/gpt-y' ], removed => [] } },

@@ -989,7 +989,12 @@ sub fallback_hops {
 # No hardcoded model slugs — catalog is the source of truth.
 sub pick_free_fallback {
     my ($self, $c, $skip_provider, $skip_model) = @_;
-    my $catalog = try { $self->get_available_models($c) } catch {
+    # include_ollama: get_available_models skips the local probe on ordinary
+    # page renders (Ollama can block a worker when the host is down). This
+    # path only runs mid-failover, when we need a real local last resort.
+    # Without the flag, ollama|auto and live_tail expanded to nothing and
+    # Suggest message with AI reported all_exhausted (Nov 23 2026).
+    my $catalog = try { $self->get_available_models($c, include_ollama => 1) } catch {
         $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__, 'pick_free_fallback',
             "Catalog for fallback failed: $_");
         [];
@@ -1002,6 +1007,7 @@ sub pick_free_fallback {
         my $name = $m->{name} // '';
         my $svc  = $m->{provider} || '';
         next unless length $name;
+        next if $name =~ /^(?:ollama_empty|ollama_unreachable)$/;
         next if $name =~ /grok/i || $name =~ /^x-ai\//i;
         next if $svc eq ($skip_provider // '') && $name eq ($skip_model // '');
         next if $self->_model_is_killed($c, $svc, $name);
@@ -1405,8 +1411,21 @@ sub _skip_reason {
     # "replace" verdict must not drop it (a skipped model never gets new calls to recover).
     my $sg_unlocked = ($cand->{provider} // '') eq 'supergrok'
         && !(($a{guard} || $self->supergrok_guard($c) || {})->{locked});
-    return 'effectiveness_replace'
-        if $k->{exclude_replace_verdict} && ($cand->{verdict} // '') eq 'replace' && !$sg_unlocked;
+    # A "replace" verdict means prefer another hop, not "refuse to call".
+    # Skipping the only remaining :free model produced a false all_exhausted
+    # ("over budget") on Suggest message with AI (Nov 23 2026) with no HTTP
+    # call — Ollama also never appeared because pick_free_fallback omitted it.
+    # Paid chain models stay skipped so failover can reach a cheaper hop.
+    # :free OpenRouter models and Ollama are tried (Ollama is the local last
+    # resort). A requested *paid* model with this verdict is still skipped,
+    # so Super Grok stays under the unlocked-guard exception above and the
+    # locked-guard path can still drop it.
+    if ($k->{exclude_replace_verdict} && ($cand->{verdict} // '') eq 'replace' && !$sg_unlocked) {
+        my $prov = $cand->{provider} // '';
+        my $mod  = $cand->{model} // '';
+        my $free_or_local = ($prov eq 'ollama') || ($mod =~ /:free$/i);
+        return 'effectiveness_replace' unless $free_or_local;
+    }
     if ($cand->{provider} eq 'supergrok' && $k->{supergrok_respect_guard}) {
         my $g = $a{guard} || $self->supergrok_guard($c);
         return 'supergrok_locked' if $g->{locked};

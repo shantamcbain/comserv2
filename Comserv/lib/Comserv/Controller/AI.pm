@@ -6079,7 +6079,9 @@ sub _pick_ollama_tier {
         my $n = ref($_) ? ($_->{name} || '') : ($_ || '');
         $n && $n !~ /embed|rerank|bge|nomic|clip|whisper|tts/i
            && $n !~ /starcoder|coder|codellama/i
-           && $n !~ /:cloud$/i;
+           && $n !~ /:cloud$/i
+           && $n !~ /vl[:.\-]|vision/i   # never auto-pick a vision model (qwen2.5vl:3b) for general chat
+           && $n !~ /^(?:tev1|nimble|clef-flash)(?::|$)/i;  # same non-chat denylist as Router::_is_chat_model
     } @$installed_models;
 
     my @names = map { ref($_) ? ($_->{name} || '') : ($_ || '') } @chat_models;
@@ -6266,6 +6268,8 @@ ACTION
         return "You are a helpful assistant for guest (not logged in) users. "
              . "Provide: navigation help, general application guidance, public documentation, "
              . "and general knowledge answers for questions about software, tools, or processes. "
+             . "Answer ordinary general-knowledge and arithmetic questions directly. "
+             . "Do not say you don't know a page unless the user asked you to find or open an application page. "
              . "Do NOT access private data or APIs. "
              . "Never invent live application data (workshop schedules, user accounts, etc.) — say 'I don't have that live data; please log in or visit the relevant page'. "
              . "If the user needs account-specific help, ask them to log in. "
@@ -6567,6 +6571,7 @@ sub _build_navigation_command_guide {
          . "Present the full list as a numbered or bulleted list so nothing is missed.\n"
          . "Only use URLs from this list; do not invent others. "
          . "If no match exists for a navigation request, say: 'I don't know that page — visit $base_url to browse available options.'\n"
+         . "Use that sentence only for navigation requests, never for general-knowledge or arithmetic questions.\n"
          . "CONSIGNMENT QUICK REFERENCE (for consignment questions from any page):\n"
          . "Consignment = sending items to a partner store to sell on your behalf.\n"
          . "  List:      $base_url/Inventory/consignment\n"
@@ -9208,74 +9213,41 @@ sub action :Local :Args(0) {
     }
 
     # ── create_helpdesk_ticket ────────────────────────────────────────────────
+    # CSC-20261012-0420 / todo #2490: use the shared HelpDeskTicketCreate brain
+    # (honeypot + session/IP rate, guest priority clamp, quarantine) instead of
+    # an unguarded inline insert. Success/error JSON shape stays the legacy
+    # { success, message|error, ticket_id, ticket_number, ticket_url } contract.
     if ($action_name eq 'create_helpdesk_ticket') {
-        my $subject = $params->{subject};
-        unless ($subject) {
-            $c->response->status(400);
-            $c->response->body(encode_json({ success => JSON::false, error => 'subject required' }));
-            return;
-        }
-        my $description = $params->{description} || '';
-        my $category    = $params->{category}    || 'General';
-        my $priority    = $params->{priority}    || 'normal';
-        my $email       = $params->{email}       || $c->session->{email} || '';
-        my $site_name   = $c->stash->{SiteName} || $c->session->{SiteName} || 'CSC';
-        my $user_id     = $c->session->{user_id} || undef;
-        my $username    = $current_user;
-
-        if (Comserv::Controller::HelpDesk->_looks_like_spam_content($subject, $description)) {
-            $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__, 'action',
-                "AI create_helpdesk_ticket blocked as spam: subject=" . substr($subject // '', 0, 80));
-            $c->response->status(400);
-            $c->response->body(encode_json({ success => JSON::false, error => 'Your request was blocked by our spam filter.' }));
-            return;
-        }
-
-        my $ticket_number = uc($site_name) . '-' . DateTime->now->strftime('%Y%m%d') . '-' . sprintf('%04d', int(rand(9999)) + 1);
-        my $now_str = DateTime->now->strftime('%Y-%m-%d %H:%M:%S');
-
-        my $new_ticket;
-        eval {
-            $new_ticket = $schema->resultset('SupportTicket')->create({
-                ticket_number => $ticket_number,
-                site_name     => $site_name,
-                user_id       => $user_id,
-                username      => $username,
-                email         => $email,
-                subject       => $subject,
-                description   => $description,
-                category      => $category,
-                priority      => $priority,
-                status        => 'open',
-                created_at    => $now_str,
-                metadata      => eval { JSON->new->canonical->encode({ entry_path => "chat_ai", client_ip => (scalar($c->req->header("CF-Connecting-IP")) || $c->req->address), remote_addr => $c->req->address, user_agent => scalar($c->req->user_agent), sitename => $site_name }) },
-            });
-        };
-        if ($@ || !$new_ticket) {
+        require Comserv::Model::AI2::HelpDeskTicketCreate;
+        my $brain = eval { $c->model('AI2::HelpDeskTicketCreate') };
+        $brain = Comserv::Model::AI2::HelpDeskTicketCreate->new if !$brain || !ref $brain;
+        my $result = eval { $brain->create_from_params($c, $params) };
+        if ($@ || !$result) {
             $self->logging->log_with_details($c, 'error', __FILE__, __LINE__, 'action',
                 "create_helpdesk_ticket failed: $@");
             $c->response->status(500);
             $c->response->body(encode_json({ success => JSON::false, error => 'Ticket creation failed' }));
             return;
         }
-        my $ticket_id  = $new_ticket->id // '?';
-        my $ticket_num = $new_ticket->ticket_number // $ticket_number;
-        $self->logging->log_with_details($c, 'info', __FILE__, __LINE__, 'action',
-            "AI action create_helpdesk_ticket: id=$ticket_id num=$ticket_num sitename=$site_name by=$username subject='$subject'");
-        eval {
-            require Comserv::Util::HelpDeskWebhook;
-            Comserv::Util::HelpDeskWebhook->notify_ticket_change($c,
-                event  => 'ticket.created',
-                change => 'created',
-                ticket => $new_ticket,
-            );
-        };
+        if (!$result->{success} && ($result->{field} || '') eq 'subject') {
+            $c->response->status(400);
+            $c->response->body(encode_json({ success => JSON::false, error => 'subject required' }));
+            return;
+        }
+        if (!$result->{success}) {
+            my $err = $result->{error} || $result->{message} || 'Ticket creation failed';
+            my $http = ($err =~ /Submission failed|Too many submissions/i) ? 429 : 400;
+            $http = 500 if $err =~ /failed|not available/i;
+            $c->response->status($http);
+            $c->response->body(encode_json({ success => JSON::false, error => $err }));
+            return;
+        }
         $c->response->body(encode_json({
             success       => JSON::true,
-            message       => "Support ticket $ticket_num created: \"$subject\". An admin will be notified.",
-            ticket_id     => $ticket_id + 0,
-            ticket_number => $ticket_num,
-            ticket_url    => "/HelpDesk/ticket/$ticket_num",
+            message       => $result->{message},
+            ticket_id     => $result->{ticket_id},
+            ticket_number => $result->{ticket_number},
+            ticket_url    => $result->{ticket_url},
         }));
         return;
     }

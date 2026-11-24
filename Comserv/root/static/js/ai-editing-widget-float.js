@@ -2741,7 +2741,7 @@
         }
         setStatus((route.label || 'Comserv AI') + '…');
         q('#aew-send-btn').disabled = true;
-        return fetchAiJson('/ai/chat', {
+        return fetchAiJson('/ai2/chat', {
             prompt: prompt,
             agent_id: route.agent || 'coding',
             model: route.model || undefined,

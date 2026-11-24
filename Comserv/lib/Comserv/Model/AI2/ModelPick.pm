@@ -31,7 +31,7 @@ sub is_auto_pin {
     my ($class, $model) = @_;
     return 0 unless defined $model && length $model;
     $model =~ s/^[^|]+\|//;
-    return $model =~ /^(?:cohere\/north-mini-code:free|nimble|tev1(?::[\d.]+b)?)$/i ? 1 : 0;
+    return $model =~ /^(?:nimble|tev1(?::[\d.]+b)?)$/i ? 1 : 0;
 }
 
 sub task_is_hard {
@@ -493,6 +493,38 @@ sub available_groups {
             free     => $free,
             local    => $prov eq 'ollama' ? 1 : 0,
         };
+    }
+
+    # Retired slugs (north-mini-code:free, etc.) must not look "available".
+    my $ld;
+    if (eval { require Comserv::Util::AI::ModelChains; 1 }) {
+        $ld = eval { Comserv::Util::AI::ModelChains->load($c) };
+        if ($ld) {
+            for my $g (qw(supergrok openrouter ollama)) {
+                @{ $groups{$g} } = grep {
+                    !Comserv::Util::AI::ModelChains->is_removed($ld, "$_->{provider}|$_->{model}")
+                } @{ $groups{$g} };
+            }
+        }
+    }
+
+    my $n = 0;
+    $n += scalar @{ $groups{$_} || [] } for qw(supergrok openrouter ollama);
+    # Nov 22 2026: pick logged "No chat model available" and then fell through
+    # to a retired default. If the live catalog filtered everything, still
+    # offer the first non-removed free OpenRouter step so groups are never empty
+    # when a working free model exists.
+    if (!$n && $ld) {
+        my $step = eval { Comserv::Util::AI::ModelChains->first_free_step($c, 'chat') } || '';
+        if ($step && $step =~ /\|/ && !Comserv::Util::AI::ModelChains->is_removed($ld, $step)) {
+            my ($p, $m) = split /\|/, $step, 2;
+            $p = 'openrouter' if $p eq 'external';
+            if ($p eq 'openrouter' && $m && $m =~ /:free$/i) {
+                push @{ $groups{openrouter} }, { provider => $p, model => $m, free => 1, local => 0 };
+                $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__, 'available_groups',
+                    "Live catalog was empty; seeded $p|$m from ModelChains");
+            }
+        }
     }
 
     return \%groups;

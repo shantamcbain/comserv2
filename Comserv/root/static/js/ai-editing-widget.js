@@ -606,7 +606,7 @@
         };
         if (state.conversationId) body.conversation_id = state.conversationId;
 
-        fetch('/ai/chat', {
+        fetch('/ai2/chat', {
             method: 'POST',
             credentials: 'include',
             headers: { 'Content-Type': 'application/json' },

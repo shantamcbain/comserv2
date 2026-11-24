@@ -275,7 +275,7 @@ Comserv::Util::AI::ReviewGate - ordered reviewer-model attempts for the commit r
     }
 
     # Is this a free OpenRouter model?
-    my $free = Comserv::Util::AI::ReviewGate->is_free('cohere/north-mini-code:free');  # 1
+    my $free = Comserv::Util::AI::ReviewGate->is_free('nvidia/nemotron-3.5-lightning:free');  # 1
 
 =head1 DESCRIPTION
 
