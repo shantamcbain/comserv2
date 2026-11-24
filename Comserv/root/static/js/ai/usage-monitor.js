@@ -382,7 +382,7 @@
         var st = document.getElementById('usage-sg-status');
         if (!st) return;
         if (g.off_today || g.mode === 'free') {
-            st.textContent = 'SuperGrok off for today. New Hermes sessions → openrouter/cohere/north-mini-code:free. '
+            st.textContent = 'SuperGrok off for today. New Hermes sessions → the next free step of the Hermes chain. '
                 + (g.lock_reason || '')
                 + '. Restores grok-build-0.1 next PDT day only if week Build < ' + WEEK_OFF_AT + '%. This chat stays until a new session.'
                 + staleNote;

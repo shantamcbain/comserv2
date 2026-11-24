@@ -51,8 +51,8 @@ sub _detect_provider {
     elsif ($bare =~ s/^([^|]+)\|//) {
         $prefix = lc($1);
     }
-    # 2026-10-15: deepseek-v4-pro is never used; map to the free north-mini.
-    return ('openrouter', 'cohere/north-mini-code:free') if $bare =~ /deepseek-v4-pro/i;
+    # 2026-10-15: deepseek-v4-pro is never used; map to the coding chain's first free step.
+    return ('openrouter', Comserv::Util::AI::ModelChains->first_free_model(undef, 'coding')) if $bare =~ /deepseek-v4-pro/i;
     if ($prefix eq 'supergrok' || $prefix eq 'grok-oauth') {
         $bare =~ s/^x-ai\///i;
         return ('supergrok', $bare);
@@ -420,7 +420,7 @@ sub classify_prompt_for_routing {
         openrouter_over_daily => $or_over,
         supergrok_locked => $guard->{locked} ? 1 : 0,
         quota_warning => ($or_over || $guard->{locked}) ? 'Daily quota reached — switched to free/cheap tier' : '',
-        suggested_next_model => ($or_over || $guard->{locked}) ? 'openrouter/cohere/north-mini-code:free' : '',
+        suggested_next_model => ($or_over || $guard->{locked}) ? ('openrouter/' . Comserv::Util::AI::ModelChains->first_free_model($c, 'coding')) : '',
     };
 }
 
@@ -667,18 +667,18 @@ sub select_model {
     # (guard locked) or the caller may not use the override.
     if ($editor_read_phase) {
         if ($sg_ok) {
-            my $sg_model = ($cl->{domain} // '') =~ /code|programming/ ? 'grok-build-0.1' : 'grok-4.7';
+            my $sg_model = 'grok-4.7';   # Nov 22 2026 (Shanta): 4.7 only; grok-build is never used
             $cl->{selected} = "supergrok/$sg_model";
             return ('supergrok', $sg_model);
         }
-        return ('openrouter', 'cohere/north-mini-code:free');
+        return ('openrouter', Comserv::Util::AI::ModelChains->first_free_model($c, 'coding'));
     }
     if ($is_editor_agent && lc($phase // '') eq 'implement') {
         my $g = $self->supergrok_guard($c);
         if (!$g->{locked} && $self->_external_default_available($c, 'supergrok|grok-4.7')) {
             return ('supergrok', 'grok-4.7');
         }
-        return ('openrouter', 'cohere/north-mini-code:free');
+        return ('openrouter', Comserv::Util::AI::ModelChains->first_free_model($c, 'coding'));
     }
 
     if ($sg_ok && !$is_editor_agent) {
@@ -777,7 +777,7 @@ sub select_model {
     }
     if ($cl->{quota_warning} || $cl->{openrouter_over_daily} || $cl->{supergrok_locked}) {
         # Force free path with concrete model so aisystem auto-switches and warning can name it.
-        my $next = $cl->{suggested_next_model} || 'cohere/north-mini-code:free';
+        my $next = $cl->{suggested_next_model} || Comserv::Util::AI::ModelChains->first_free_model($c, 'coding');
         return ('openrouter', $next);
     }
     if ($cl->{tier} eq 'paid') {
@@ -802,7 +802,7 @@ sub select_model {
         return ('ollama', $installed{$cand}) if $installed{$cand};
         return ('ollama', $cand) if grep { $_ eq $cand } values %installed;
     }
-    return ('openrouter', 'cohere/north-mini-code:free');
+    return ('openrouter', Comserv::Util::AI::ModelChains->first_free_model($c, 'coding'));
 }
 
 # If SuperGrok OAuth is present, every grok-* hop uses it (weekly credits)
@@ -988,13 +988,13 @@ sub fallback_hops {
 # tries later free models and requests include_ollama.
 # No hardcoded model slugs — catalog is the source of truth.
 sub pick_free_fallback {
-    my ($self, $c, $skip_provider, $skip_model, $include_ollama) = @_;
-    # Failover hops (ollama|auto, live_tail) must see local tags. Ordinary
-    # catalog reads still omit Ollama — this flag is only set by
-    # _expand_placeholder, which runs during an actual chat, not a page render.
-    my $catalog = try {
-        $self->get_available_models($c, ($include_ollama ? (include_ollama => 1) : ()))
-    } catch {
+    my ($self, $c, $skip_provider, $skip_model) = @_;
+    # include_ollama: get_available_models skips the local probe on ordinary
+    # page renders (Ollama can block a worker when the host is down). This
+    # path only runs mid-failover, when we need a real local last resort.
+    # Without the flag, ollama|auto and live_tail expanded to nothing and
+    # Suggest message with AI reported all_exhausted (Nov 23 2026).
+    my $catalog = try { $self->get_available_models($c, include_ollama => 1) } catch {
         $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__, 'pick_free_fallback',
             "Catalog for fallback failed: $_");
         [];
@@ -1007,6 +1007,7 @@ sub pick_free_fallback {
         my $name = $m->{name} // '';
         my $svc  = $m->{provider} || '';
         next unless length $name;
+        next if $name =~ /^(?:ollama_empty|ollama_unreachable)$/;
         next if $name =~ /grok/i || $name =~ /^x-ai\//i;
         next if $svc eq ($skip_provider // '') && $name eq ($skip_model // '');
         next if $self->_model_is_killed($c, $svc, $name);
@@ -1405,8 +1406,26 @@ sub _skip_reason {
         return 'kill_switch';
     }
     return 'removed' if Comserv::Util::AI::ModelChains->is_removed($ld, $slug);
-    return 'effectiveness_replace'
-        if $k->{exclude_replace_verdict} && ($cand->{verdict} // '') eq 'replace';
+    # Nov 22 2026 (Shanta): Super Grok's 7-day failures were quota 403s and a login expiry,
+    # which the guard and the circuit breaker already handle. While its guard is unlocked a
+    # "replace" verdict must not drop it (a skipped model never gets new calls to recover).
+    my $sg_unlocked = ($cand->{provider} // '') eq 'supergrok'
+        && !(($a{guard} || $self->supergrok_guard($c) || {})->{locked});
+    # A "replace" verdict means prefer another hop, not "refuse to call".
+    # Skipping the only remaining :free model produced a false all_exhausted
+    # ("over budget") on Suggest message with AI (Nov 23 2026) with no HTTP
+    # call — Ollama also never appeared because pick_free_fallback omitted it.
+    # Paid chain models stay skipped so failover can reach a cheaper hop.
+    # :free OpenRouter models and Ollama are tried (Ollama is the local last
+    # resort). A requested *paid* model with this verdict is still skipped,
+    # so Super Grok stays under the unlocked-guard exception above and the
+    # locked-guard path can still drop it.
+    if ($k->{exclude_replace_verdict} && ($cand->{verdict} // '') eq 'replace' && !$sg_unlocked) {
+        my $prov = $cand->{provider} // '';
+        my $mod  = $cand->{model} // '';
+        my $free_or_local = ($prov eq 'ollama') || ($mod =~ /:free$/i);
+        return 'effectiveness_replace' unless $free_or_local;
+    }
     if ($cand->{provider} eq 'supergrok' && $k->{supergrok_respect_guard}) {
         my $g = $a{guard} || $self->supergrok_guard($c);
         return 'supergrok_locked' if $g->{locked};
@@ -1969,7 +1988,7 @@ sub _default_free_catalog {
         grep { /^(?:openrouter|external)\|.+:free$/ }
         map  { Comserv::Util::AI::ModelChains->chain($ld, $_) } @Comserv::Util::AI::ModelChains::PURPOSES;
     };
-    @slugs = ('cohere/north-mini-code:free', 'nvidia/nemotron-3.5-lightning:free',
+    @slugs = ('nvidia/nemotron-3.5-lightning:free',
               'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free') unless @slugs;
     return (
         (map { { name => $_, provider => 'openrouter', label => "OpenRouter: $_", local => 0, free => 1,

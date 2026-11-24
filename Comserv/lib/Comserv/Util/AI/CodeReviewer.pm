@@ -42,11 +42,17 @@ sub spend_file  { $_[0]->root . '/data/ai_reviewer_spend.json' }
 
 sub _read_json { my ($f) = @_; open my $fh, '<', $f or return undef; local $/; my $d = eval { $J->decode(<$fh>) }; close $fh; $d }
 
+# Nov 22 2026: default fixer = the coding chain's first free step (north-mini gone).
+sub _free_fixer {
+    return eval { require Comserv::Util::AI::ModelChains; Comserv::Util::AI::ModelChains->first_free_model(undef, 'coding') }
+        || 'nvidia/nemotron-3.5-lightning:free';
+}
+
 sub config {
     my ($s) = @_;
     my $c = _read_json($s->config_file) || {};
     return { enabled => 0, mode => 'warn', cap_usd_per_day => 0.50, primary => 'anthropic/claude-sonnet-5.5',
-             alternate => 'openai/gpt-6-sol', fixer => 'cohere/north-mini-code:free',
+             alternate => 'openai/gpt-6-sol', fixer => _free_fixer(),
              prices => {}, max_diff_chars => 60000, max_tokens => 8000, free_models => [], %$c };
 }
 
@@ -206,8 +212,8 @@ sub propose_fix {
     my ($s, $c, %a) = @_;
     my $cfg = $s->config;
     my ($spent) = $s->spent_today;
-    my $fixer = $cfg->{fixer} || 'cohere/north-mini-code:free';
-    $fixer = 'cohere/north-mini-code:free' if $fixer =~ /v4-pro/i;  # 2026-10-15: never v4-pro
+    my $fixer = $cfg->{fixer} || _free_fixer();
+    $fixer = _free_fixer() if $fixer =~ /v4-pro|north-mini/i;  # never v4-pro; north-mini gone from OpenRouter (Nov 22 2026)
     my %busy = map { vendor($_) => 1 } grep { defined && length } @{ $a{author_models} || [] };
     $busy{ vendor($a{reviewer_model}) } = 1 if $a{reviewer_model};
     return { ok => 0, skipped => 1, reason => 'no independent fixer: fixer vendor matches the author or the reviewer' }

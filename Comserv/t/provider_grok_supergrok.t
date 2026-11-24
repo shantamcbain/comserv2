@@ -58,10 +58,10 @@ subtest 'portable secret file wins over nothing' => sub {
     is($g->credential_source, 'supergrok_file', 'source is supergrok_file');
 };
 
-subtest 'fallback catalog pins grok-4.6' => sub {
+subtest 'fallback catalog pins grok-4.7' => sub {
     $g->{_last_cred_source} = 'supergrok_file';
-    my @m = $g->_label_models(qw(grok-4.3 grok-4.6 grok-imagine-image grok-build-0.1));
-    is($m[0]{id}, 'grok-4.6', 'grok-4.6 pinned first');
+    my @m = $g->_label_models(qw(grok-4.3 grok-4.6 grok-4.7 grok-imagine-image grok-build-0.1));
+    is($m[0]{id}, 'grok-4.7', 'grok-4.7 pinned first (Nov 22 2026: 4.6 only as a fallback)');
     ok((!grep { $_->{id} =~ /imagine-image/ } @m), 'image models excluded from chat list');
     like($m[0]{label}, qr/^SuperGrok:/, 'prepaid label');
 };
@@ -81,7 +81,8 @@ subtest 'detect_provider routes SuperGrok wire format' => sub {
     is($p, 'ollama', 'local llama3.1:8b is Ollama, not OpenRouter');
     is($m, 'llama3.1:8b', 'ollama tag kept intact');
     ($p, $m) = $r->_detect_provider('meta-llama/llama-3.1-8b-instruct');
-    is($p, 'external', 'org/model still OpenRouter');
+    is($p, 'openrouter', 'org/model still OpenRouter (concrete provider, not the old external bucket)');
+    is($m, 'meta-llama/llama-3.1-8b-instruct', 'org/model id kept intact');
 };
 
 subtest 'auth expiry counts as fallback-eligible' => sub {

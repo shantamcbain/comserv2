@@ -1,11 +1,13 @@
 package Comserv::Util::AI::PaidBlock;
 # 2026-10-15 (Shanta): never bill OpenRouter for any grok id, and never use
 # deepseek-v4-pro anywhere. Grok goes to Super Grok (prepaid) when it has
-# budget, otherwise to the free north-mini. Pure functions, no $c.
+# budget, otherwise to the coding chain's first free step. Pure functions, no $c.
 use strict;
 use warnings;
 
-our $FREE_MODEL = 'cohere/north-mini-code:free';
+# Nov 22 2026: read from data/ai_model_chains.json (north-mini gone from OpenRouter).
+our $FREE_MODEL = eval { require Comserv::Util::AI::ModelChains; Comserv::Util::AI::ModelChains->first_free_model(undef, 'coding') }
+    || 'nvidia/nemotron-3.5-lightning:free';
 
 sub is_grok_id   { my $m = $_[-1] // ''; return $m =~ /grok/i ? 1 : 0 }
 sub is_banned_id { my $m = $_[-1] // ''; return $m =~ /deepseek-v4-pro|v4-pro/i ? 1 : 0 }

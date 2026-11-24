@@ -1,0 +1,5 @@
+{
+  "_comment": "Unit-test cap fixture (Nov 23 2026). Official OpenRouter caps are $3 / $15 / $65 (Shanta, Oct 28 2026). x.ai direct cash stays off ($0) until a number is set in the shared caps file. Tests must use this path via COMSERV_AI_CAPS_FILE so the workstation ~/.comserv/ai_caps.json cannot leak in.",
+  "openrouter": { "day": 3, "week": 15, "month": 65 },
+  "xai_direct": { "day": 0, "week": 0, "month": 0 }
+}

@@ -401,7 +401,12 @@ sub grok_bot_pace {
     my $start = defined $reset ? $reset - 7 * 86400 : undef;
     my $lu    = used_of($latest);
     my $in_cycle = $latest && defined $start && $latest->{at} >= $start ? 1 : 0;
-    my $used  = defined $e->{estimate} ? $e->{estimate} : $in_cycle ? $lu : undef;
+    # used_pct is the last actual meter reading, never a burn projection.
+    # Using $e->{estimate} as used_pct turned a stale Sat Nov 21 67% reading
+    # into used_pct=100 by Mon Nov 23 (Nov 23 2026). Projection stays in
+    # projection_pct / the line's "projected ... at reset".
+    my $used  = $in_cycle ? $lu : undef;
+    my $stale = ($latest && defined $latest->{at} && ($now - $latest->{at}) > 24 * 3600) ? 1 : 0;
     my $elapsed = defined $start ? ($now - $start) / 86400 : undef;
     $elapsed = 1 / 24 if defined $elapsed && $elapsed < 1 / 24;
     my $days_left = defined $reset ? ($reset - $now) / 86400 : undef;
@@ -415,6 +420,8 @@ sub grok_bot_pace {
         ok => 1,
         latest_pct => $lu, latest_at_pt => ($latest ? $latest->{at_pt} // pt($latest->{at}) : undef),
         latest_in_cycle => $in_cycle,
+        stale => $stale,
+        stale_hours => ($latest && defined $latest->{at} ? 0 + sprintf('%.1f', ($now - $latest->{at}) / 3600) : undef),
         used_pct => (defined $used ? 0 + sprintf('%.1f', $used) : undef), left_pct => (defined $used ? 0 + sprintf('%.1f', 100 - $used) : undef),
         cycle_start_pt => pt($start), reset_pt => pt($reset), reset_at => $reset,
         days_left => (defined $days_left ? 0 + sprintf('%.1f', $days_left) : undef),
@@ -429,8 +436,10 @@ sub grok_bot_pace {
         burn_method => ($e->{bot_burn} ? $e->{bot_burn}{method} : undef),
         source => 'data/ai_usage_readings.jsonl consumer grok_bot via UsageEstimator',
     };
+    my $when = $o->{latest_at_pt} // '?';
+    $when .= ' (stale)' if $stale;
     $o->{line} = sprintf('Grok Bot %s%% used (latest reading %s%% at %s), reset %s (%s days left). Soft pace %s%%/day vs %s%%/day (%s, %s pts). Burn %s, projected %s%% at reset%s',
-        $f->($used), $f->($lu), $o->{latest_at_pt} // '?', $o->{reset_pt} // '?', $f->($days_left),
+        $f->($used), $f->($lu), $when, $o->{reset_pt} // '?', $f->($days_left),
         $f->($per_day), $o->{target_pct_per_day}, $pace, $o->{pace_delta} // '?',
         ($e->{burn_fmt} || '?'), $f->($e->{projection}), ($o->{over_at_reset} ? ' - OVER before reset' : ''));
     return $o;

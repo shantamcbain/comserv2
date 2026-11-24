@@ -1,4 +1,5 @@
 use strict; use warnings; use Test::More; use FindBin; use lib "$FindBin::Bin/../lib"; use JSON::PP;
+BEGIN { $ENV{COMSERV_AI_CAPS_FILE} = "$FindBin::Bin/data/ai_caps_unit.json" }
 use Comserv::Util::AI::ModelChains; use Comserv::Util::AI::ModelTrial;
 my $MC = 'Comserv::Util::AI::ModelChains'; my $T = 'Comserv::Util::AI::ModelTrial';
 # Oct 26 2026: Kimi k2.7-code trial (approved by Shanta 9:28 AM PT): validator, never a fallback, cap/stop logic.
@@ -197,7 +198,7 @@ $e = $ev->({ live_ok => 0 }); is $e->{action}, 'stop', 'no readable spend -> no 
     my $or = { ok => 1, day_usd => 2.9, week_usd => 14, month_usd => 52 };
     is $G->can('decide')->(thrash => 0, openrouter => $or, state => {}, caps => $c)->{action}, 'none', 'inside the new caps: no trip';
     like "@{ $G->can('decide')->(thrash => 0, openrouter => { %$or, month_usd => 65.2 }, state => {}, caps => $c)->{reasons} }", qr/month \$65\.\d+ over \$65\.00 cap/, 'trips at the new month cap';
-    is $G->can('decide')->(thrash => 0, openrouter => $or, state => {})->{action}, 'trip', 'old built-in caps would have tripped (so the guard must pass the file caps)';
+    is $G->can('decide')->(thrash => 0, openrouter => $or, state => {}, caps => { day => 1.65, week => 11.50, month => 50 })->{action}, 'trip', 'same spend would trip the old $1.65/$11.50/$50 caps (so the no-trip above is the file caps)';
 }
 
 # ---- trials.gpt_56_luna: PROBATION (approved by Shanta Oct 28 2026 9:29 AM PT; replaces the $3 / 6-task trial) ----
@@ -232,7 +233,8 @@ $e = $ev->({ live_ok => 0 }); is $e->{action}, 'stop', 'no readable spend -> no 
     ($o, $er) = $MC->validate_structure({ %pc, trials => { x => { %{ $lu }, probation => 0 } } }); ok !$o && "@$er" =~ /never be a fallback/, 'without probation the model may not be in the chain';
     ($o, $er) = $MC->validate_structure({ %pc, trials => { x => { %{ $lu }, hard_cap_usd => 0 } } }); ok !$o && "@$er" =~ /hard_cap_usd/, 'probation still needs a $ limit';
     ($o, $er) = $MC->validate_structure({ %pc, trials => { x => { %{ $lu }, selectable_by => 'fallback' } } }); ok !$o && "@$er" =~ /selectable_by/, 'selectable_by checked';
-    is_deeply $MC->channel_caps($ld, 'openrouter'), { day => 3, week => 15, month => 65 }, 'chain stays inside the OpenRouter caps $3 / $15 / $65';
+    my $orc = $MC->channel_caps($ld, 'openrouter');
+    is_deeply { map { $_ => $orc->{$_} } qw(day week month) }, { day => 3, week => 15, month => 65 }, 'chain stays inside the OpenRouter caps $3 / $15 / $65';
     like $ld->{data}{_hermes_comment}, qr/gpt-5\.6-luna.*PROBATION.*60% of the day cap and 90%/s, '_hermes_comment describes the chain and the probation';
 }
 # ---- the trial exclusion is applied ONCE per OpenRouter reading (the old guard re-applied it to its saved snapshot every minute) ----

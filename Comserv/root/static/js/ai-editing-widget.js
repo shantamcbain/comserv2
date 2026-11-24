@@ -590,7 +590,7 @@
         var aewSel = $('aew-provider');
         if (aewSel && aewSel.value) {
             // Shared module renders "provider|model"; the /ai2/chat endpoint
-            // accepts that format and routes correctly (e.g. openrouter|cohere/north-mini-code:free).
+            // accepts that format and routes correctly (e.g. openrouter|nvidia/nemotron-3.5-lightning:free).
             provider = aewSel.value;
         }
         setStatus('AI thinking…');
@@ -606,7 +606,7 @@
         };
         if (state.conversationId) body.conversation_id = state.conversationId;
 
-        fetch('/ai/chat', {
+        fetch('/ai2/chat', {
             method: 'POST',
             credentials: 'include',
             headers: { 'Content-Type': 'application/json' },
@@ -659,7 +659,7 @@
             ComservChat.modelSelect.init({
                 selectEl: sel,
                 context: 'code',
-                pinModel: 'cohere/north-mini-code:free',
+                pinModel: 'nvidia/nemotron-3.5-lightning:free',
                 onError: function () {
                     // Fallback: keep a minimal grok/ollama pair if the module fails.
                     sel.innerHTML = '';

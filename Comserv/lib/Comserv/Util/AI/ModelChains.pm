@@ -48,14 +48,14 @@ our %KNOB_DEFAULTS = (
     # Super Grok daily cap reached (guard locked): coding turns, and turns that
     # asked for Super Grok, go here first (paid, still behind the soft caps).
     # Flash stays for idle/title work only. Empty string = no switch.
-    supergrok_locked_coding_model  => 'openrouter|cohere/north-mini-code:free',  # was deepseek-v4-pro until 2026-10-15
+    supergrok_locked_coding_model  => '',  # Nov 22 2026: '' = no extra step; the coding chain (first free step) follows. north-mini gone from OpenRouter.
 );
 
 # Hermes fallback chain (2026-10-26, Shanta): when Super Grok is unavailable go to a good PAID coder
 # (within the OpenRouter caps) and only then to free north-mini, which is always the LAST step
 # (it is easily overwhelmed when it suddenly replaces a smarter model). The emergency list is used
 # only when every step of the chain is unusable. Both live in data/ai_model_chains.json.
-our @HERMES_CHAIN_DEFAULT     = ('supergrok|grok-4.7', 'openrouter|particle-ai/particle-1', 'openrouter|openai/gpt-5.6-luna', 'openrouter|baidu/ernie-5.5-flash-preview:free', 'openrouter|cohere/north-mini-code:free');   # Nov 12 2026: ernie ahead of north-mini; do not re-add xai|grok-4.7 (xai_direct cap is 0)
+our @HERMES_CHAIN_DEFAULT     = ('supergrok|grok-4.7', 'openrouter|particle-ai/particle-1', 'openrouter|openai/gpt-5.6-luna', 'openrouter|baidu/ernie-5.5-flash-preview:free');   # Nov 22 2026: north-mini dropped (gone from OpenRouter)   # Nov 12 2026: ernie ahead of north-mini; do not re-add xai|grok-4.7 (xai_direct cap is 0)
 our @HERMES_EMERGENCY_DEFAULT = ('ollama|gemma4-64k:latest', 'openrouter|nvidia/nemotron-3.5-lightning:free');
 our $HERMES_NORTH_RE          = qr/north-mini-code/i;
 our $HERMES_BANNED_RE         = qr/grok|glm|v4-pro/i;     # never as an openrouter step (grok only via Super Grok)
@@ -87,11 +87,18 @@ sub perl_default {
     no warnings 'once';
     my @free = @Comserv::Util::ModelCatalog::FREE_PREFERENCE;
     my $code = $Comserv::Util::ModelCatalog::CODING_DEFAULT;
+    # $CODING_DEFAULT is also in @FREE_PREFERENCE (nemotron-3.5-lightning:free since
+    # north-mini left OpenRouter). Keep it first, but do not list the slug twice —
+    # validate_structure rejects duplicate chain_coding entries.
+    my @coding = ($code);
+    for my $s (@free, $OLLAMA_AUTO) {
+        push @coding, $s unless grep { $_ eq $s } @coding;
+    }
     return {
         version      => 1,
         chain_chat   => [ @free, $OLLAMA_AUTO ],
         chain_docs   => [ @free, $OLLAMA_AUTO ],
-        chain_coding => [ $code, @free, $OLLAMA_AUTO ],
+        chain_coding => [ @coding ],
         chain_title  => [ @free, $OLLAMA_AUTO ],
         removed      => [],
         model_caps_usd_per_day => {},
@@ -446,6 +453,24 @@ sub load {
 }
 
 sub clear_cache { %CACHE = (); %LOGGED = (); return 1 }
+
+# first_free_step($c_or_loaded, $purpose) -> 'openrouter|<model>:free', the first free
+# OpenRouter step of that app chain (data/ai_model_chains.json). Nov 22 2026 (Shanta):
+# north-mini is gone from OpenRouter, so callers read the free default from the chain
+# instead of hard-coding a slug. $FREE_FALLBACK only when the file has no free step.
+our $FREE_FALLBACK = 'openrouter|nvidia/nemotron-3.5-lightning:free';
+sub first_free_step {
+    my ($class, $x, $purpose) = @_;
+    # Without a Catalyst context read the repo file next to lib/ (not the Perl defaults).
+    my @path = ($x && ref $x && eval { $x->can('path_to') }) ? () : (path => ($ENV{COMSERV_AI_CHAINS_FILE}
+        || do { require File::Basename; File::Basename::dirname(__FILE__) . '/../../../../data/ai_model_chains.json' }));
+    my $ld = (ref $x eq 'HASH') ? $x : eval { $class->load($x, @path) };
+    for my $s ($ld ? $class->chain($ld, $purpose || 'coding') : ()) {
+        return $s if $s =~ /^openrouter\|.+:free\z/;
+    }
+    return $FREE_FALLBACK;
+}
+sub first_free_model { my ($class, @a) = @_; (my $m = $class->first_free_step(@a)) =~ s/^[^|]+\|//; return $m }
 
 # chain($loaded, $purpose) -> list of slugs with removals applied.
 sub chain {

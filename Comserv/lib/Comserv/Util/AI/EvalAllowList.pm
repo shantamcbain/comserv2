@@ -13,7 +13,8 @@ package Comserv::Util::AI::EvalAllowList;
 # removal slugs must be known (catalog or existing chain-file entries) when
 # the caller supplies known_slugs (apply time); at ingest time only the
 # provider|model grammar is checked. OpenRouter soft caps may be lowered
-# from /ai/eval but never raised above $1.65/day, $11.50/week, $50/month.
+# from /ai/eval but never raised above $3/day, $15/week, $65/month
+# (Shanta, Oct 28 2026; was $1.65 / $11.50 / $50).
 # SuperGrok caps: root/config/ai_usage.json.
 #
 # Writes are atomic (temp file in the same dir + rename) and keep the file's
@@ -70,11 +71,11 @@ our %ALLOW = (
         help => 'Slugs removed from every chain (dead / fabricating models)',
     },
     'data/ai_model_chains.json:model_caps_usd_per_day' => {
-        type => 'caps_map', key_kind => 'slug', min => 0, max => 1.65,
+        type => 'caps_map', key_kind => 'slug', min => 0, max => 3,
         help => 'Per-model paid failover cap, USD/day ({"openrouter|vendor/model": 0.25})',
     },
     'data/ai_model_chains.json:chain_caps_usd_per_day' => {
-        type => 'caps_map', key_kind => 'purpose', min => 0, max => 1.65,
+        type => 'caps_map', key_kind => 'purpose', min => 0, max => 3,
         help => 'Per-chain paid failover cap, USD/day ({"coding": 0.50})',
     },
     'data/ai_model_chains.json:circuit_failure_threshold' => {
@@ -90,16 +91,16 @@ our %ALLOW = (
         help => 'Cooldown for 404/410 and dead_model circuits (hours)',
     },
     'data/ai_model_chains.json:openrouter_soft_cap_day_usd' => {
-        type => 'number', min => 0, max => 1.65,
-        help => 'OpenRouter paid failover soft cap, USD/day (max 1.65)',
+        type => 'number', min => 0, max => 3,
+        help => 'OpenRouter paid failover soft cap, USD/day (max 3)',
     },
     'data/ai_model_chains.json:openrouter_soft_cap_week_usd' => {
-        type => 'number', min => 0, max => 11.50,
-        help => 'OpenRouter paid failover soft cap, USD/week (max 11.50)',
+        type => 'number', min => 0, max => 15,
+        help => 'OpenRouter paid failover soft cap, USD/week (max 15)',
     },
     'data/ai_model_chains.json:openrouter_soft_cap_month_usd' => {
-        type => 'number', min => 0, max => 50,
-        help => 'OpenRouter paid failover soft cap, USD/month (max 50)',
+        type => 'number', min => 0, max => 65,
+        help => 'OpenRouter paid failover soft cap, USD/month (max 65)',
     },
     'data/ai_model_chains.json:supergrok_respect_guard' => {
         type => 'bool', help => 'Skip SuperGrok while the workstation daily guard is locked (0/1)',

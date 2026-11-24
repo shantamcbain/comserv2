@@ -1,4 +1,6 @@
 use strict; use warnings; use Test::More;
+use FindBin; use lib "$FindBin::Bin/../lib";
+BEGIN { $ENV{COMSERV_AI_CAPS_FILE} = "$FindBin::Bin/data/ai_caps_unit.json" }
 use Comserv::Util::AI::OpenRouterPrices;
 use Comserv::Util::AI::HermesOverrunGuard;
 my $P = { 'tencent/hy4-preview' => [1e-6, 2e-6, 1e-7], 'x/y' => [1e-6, 1e-6, undef] };
@@ -17,10 +19,11 @@ is($o[0]{default}, 'grok-4.7', 'caps + budget: grok-4.7 first');
 @o = $G->can('candidate_order')->('caps', undef, $sg_out);
 like($o[0]{default}, qr/:free/, 'caps no budget: free first (old behaviour)');
 @o = $G->can('candidate_order')->('thrash', undef, $sg_ok);
-is($o[0]{default}, 'grok-build-0.1', 'thrash unchanged');
+is($o[0]{default}, 'grok-4.7', 'thrash also uses grok-4.7 (grok-build dropped)');
 ok('tencent/hy4-preview' =~ $Comserv::Util::AI::HermesOverrunGuard::PAID_WATCH_RE, 'hy4-preview watched');
 ok('deepseek/deepseek-v4-pro' =~ $Comserv::Util::AI::HermesOverrunGuard::PAID_WATCH_RE, 'v4-pro still watched');
-my $d = $G->can('decide')->(openrouter => { ok => 1, day_usd => 1.2 }, v4pro_recent => 1, watch_model => 'tencent/hy4-preview', thrash_by_class => {}, limits => {}, thrash => {}, state => {});
+# $3 day cap, NEAR_CAP_FRAC 0.6 => near-cap starts at $1.80. thrash must be a number (a hashref numifies to an address on this Perl).
+my $d = $G->can('decide')->(openrouter => { ok => 1, day_usd => 2.0, week_usd => 4, month_usd => 10 }, v4pro_recent => 1, watch_model => 'tencent/hy4-preview', thrash_by_class => {}, limits => {}, thrash => 0, state => {}, caps => { day => 3, week => 15, month => 65 });
 ok(grep({ /OpenRouter tencent\/hy4-preview active near cap/ } @{ $d->{reasons} || [] }), 'reason names hy4-preview') or diag explain $d;
 ok($G->can('supergrok_budget_left')->({ mode => 'openrouter', deferred_mode => 'grok', remaining => 95, daily_budget => undef }), 'no pacing: deferred grok + remaining -> yes');
 ok(!$G->can('supergrok_budget_left')->({ mode => 'openrouter', remaining => 95 }), 'no pacing, guard wants openrouter -> no');

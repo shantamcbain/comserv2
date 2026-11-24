@@ -26,19 +26,25 @@ sub chains {
     $d->{removed} = [];
     return { data => $d, source => 'file' };
 }
-my $SW = 'openrouter|cohere/north-mini-code:free';  # was deepseek-v4-pro until 2026-10-15
-is(Comserv::Util::AI::ModelChains->knob(chains(), 'supergrok_locked_coding_model'), $SW, 'knob default: north-mini-code:free (never v4-pro)');
+# Nov 22 2026: north-mini gone from OpenRouter; the knob defaults to '' (off) and the
+# coding chain's first free step follows the locked Super Grok directly.
+my $SW = 'openrouter|cohere/north-mini-code:free';
+is(Comserv::Util::AI::ModelChains->knob(chains(), 'supergrok_locked_coding_model'), '', 'knob default: off (no extra step; never north-mini or v4-pro)');
 
 my @c = $router->failover_candidates(undef, 'supergrok', 'grok-4.6', chains => chains(), purpose => 'coding', guard => { locked => 1 });
-my ($i_sw) = grep { $c[$_]{slug} eq $SW } 0 .. $#c;
 my ($i_ch) = grep { ($c[$_]{source} // '') =~ /chain/ } 0 .. $#c;
-ok(defined $i_sw && defined $i_ch && $i_sw < $i_ch, 'locked + coding: deepseek-v4-pro inserted before the chain');
-is($c[$i_sw]{source}, 'guard_switch', '... source guard_switch');
+ok(!(grep { ($_->{source} // '') eq 'guard_switch' } @c) && defined $i_ch && $i_ch == 1, 'locked + coding: no switch step, the coding chain follows');
+is($c[1]{slug}, 'openrouter|google/gemma-4-31b-it:free', '... first chain step is next');
 is($c[0]{slug}, 'supergrok|grok-4.6', '... requested SuperGrok stays first (then skipped as supergrok_locked)');
 unlike(join(',', map { $_->{slug} } @c), qr/flash/, '... never flash');
 
 @c = $router->failover_candidates(undef, 'supergrok', 'grok-4.6', chains => chains(), purpose => 'chat', guard => { locked => 1 });
-ok((grep { $_->{slug} eq $SW } @c), 'locked + SuperGrok requested (chat): switch model offered');
+ok(!(grep { ($_->{source} // '') eq 'guard_switch' } @c) && (grep { $_->{slug} eq 'openrouter|a/one:free' } @c), 'locked + SuperGrok requested (chat): chain offered, no switch step');
+{   # an explicitly configured knob still inserts its step
+    my $ch = chains(); $ch->{data}{supergrok_locked_coding_model} = 'openrouter|a/two:free';
+    my @k = $router->failover_candidates(undef, 'supergrok', 'grok-4.7', chains => $ch, purpose => 'coding', guard => { locked => 1 });
+    is(join(',', map { $_->{source} // '' } @k[0,1]), 'requested,guard_switch', 'configured knob: switch step right after Super Grok');
+}
 
 @c = $router->failover_candidates(undef, 'openrouter', 'a/one:free', chains => chains(), purpose => 'chat', guard => { locked => 1 });
 ok(!(grep { $_->{slug} eq $SW } @c), 'locked but plain free chat: no paid switch model');

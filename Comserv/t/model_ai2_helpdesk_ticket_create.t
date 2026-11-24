@@ -331,5 +331,81 @@ like($m_contract, qr/reply_helpdesk_ticket/, 'member contract includes reply act
 unlike($m_contract, qr/close_helpdesk_ticket/, 'member contract has no close action');
 
 
+
+# Guest normal path: ask for email, or create via the brain with notify/DB stubbed
+# (no real ticket, no real webhook, no write to the shared public rate file).
+{
+    package t::CreateFakeTicketRow;
+    sub new { my ($c, %h) = @_; bless { %h }, $c }
+    sub id { $_[0]{id} }
+    sub ticket_number { $_[0]{ticket_number} }
+
+    package t::CreateFakeRS;
+    sub new { bless { created => undef }, shift }
+    sub create {
+        my ($self, $h) = @_;
+        $self->{created} = $h;
+        return t::CreateFakeTicketRow->new(%$h, id => 4242, ticket_number => $h->{ticket_number});
+    }
+
+    package t::CreateFakeSchema;
+    sub new { my ($c, $rs) = @_; bless { rs => $rs }, $c }
+    sub resultset { $_[0]{rs} }
+}
+
+{
+    my $rs = t::CreateFakeRS->new;
+    my $notify = 0;
+    my $recorded = 0;
+    no warnings 'redefine';
+    local *Comserv::Model::AI2::HelpDeskTicketCreate::_schema = sub {
+        return t::CreateFakeSchema->new($rs);
+    };
+    local *Comserv::Util::HelpDeskWebhook::notify_ticket_change = sub { $notify++; return 1; };
+    local *Comserv::Util::SpamGuard::record_submit = sub { $recorded++; return 1; };
+
+    my $created = $hd->try_chat_create(
+        local::FakeGuestC2->new(req => local::FakeReq2->new(website => '')),
+        prompt => 'Create a helpdesk ticket about the menu bar. Contact me at guest@example.com',
+    );
+    ok($created && $created->{handled}, 'guest+email create is handled by the ticket brain');
+    ok($created->{ticket_action} && $created->{ticket_action}{success},
+        'guest+email creates via stubbed brain');
+    ok($rs->{created}, 'SupportTicket->create was invoked on the stub, not a real DB');
+    is($rs->{created}{email}, 'guest@example.com', 'stubbed row keeps guest email');
+    is($rs->{created}{priority}, 'normal', 'guest priority stays normal');
+    is($notify, 1, 'notify stub called once (no real webhook)');
+    is($recorded, 1, 'rate record_submit stub called (shared budget untouched)');
+    like($created->{response} // '', qr/Support ticket .* created/i, 'response reports the new ticket');
+
+    # Guest + high/critical wording is clamped before the stubbed insert.
+    $rs = t::CreateFakeRS->new;
+    *Comserv::Model::AI2::HelpDeskTicketCreate::_schema = sub { return t::CreateFakeSchema->new($rs) };
+    my $hi = $hd->create_from_params(
+        local::FakeGuestC2->new(req => local::FakeReq2->new(website => '')),
+        { subject => 'Billing page is down', description => 'Cannot pay', email => 'guest@example.com', priority => 'critical' },
+    );
+    ok($hi && $hi->{success}, 'guest critical-priority still creates after clamp');
+    is($rs->{created}{priority}, 'normal', 'guest cannot set critical priority');
+}
+
+# Honeypot still fails closed with the same stubs in place (no insert, no notify).
+{
+    my $rs = t::CreateFakeRS->new;
+    my $notify = 0;
+    no warnings 'redefine';
+    local *Comserv::Model::AI2::HelpDeskTicketCreate::_schema = sub { return t::CreateFakeSchema->new($rs) };
+    local *Comserv::Util::HelpDeskWebhook::notify_ticket_change = sub { $notify++; return 1; };
+    local *Comserv::Util::SpamGuard::record_submit = sub { return 1; };
+    my $hp = $hd->create_from_params(
+        local::FakeGuestC2->new(req => local::FakeReq2->new(website => 'http://bot.example')),
+        { subject => 'Need help with billing', description => 'Please call me', email => 'guest@example.com' },
+    );
+    ok($hp && !$hp->{success}, 'stubbed honeypot still does not create');
+    ok(!$rs->{created}, 'honeypot never reaches SupportTicket->create');
+    is($notify, 0, 'honeypot does not notify');
+}
+
+
 done_testing();
 

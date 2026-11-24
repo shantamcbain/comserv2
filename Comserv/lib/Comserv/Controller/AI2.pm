@@ -1138,7 +1138,10 @@ sub chat :Local :Args(0) {
     my $editor_skip_writes = Comserv::Model::AI2::ChatIntent::is_editor_agent($agent_id)
         || Comserv::Model::AI2::ChatIntent::is_editor_agent($agent_id_requested)
         || ($editor_phase =~ /^(?:clarify|analyze|plan|verify|implement)$/);
-    my $hd_hit = (!$is_guest_chat && !$skip_role_prompt && !$editor_skip_writes) && eval {
+    # Guests may create HelpDesk tickets (public-form parity) through the
+    # shared SpamGuard honeypot + rate limit; the brain asks for an email.
+    # Todo intercepts below stay logged-in-only.
+    my $hd_hit = (!$skip_role_prompt && !$editor_skip_writes) && eval {
         require Comserv::Model::AI2::HelpDeskTicketCreate;
         my $hbrain = eval { $c->model('AI2::HelpDeskTicketCreate') };
         $hbrain = Comserv::Model::AI2::HelpDeskTicketCreate->new if !$hbrain || !ref $hbrain;

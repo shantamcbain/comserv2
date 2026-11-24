@@ -351,7 +351,7 @@ Comserv::Model::AI2::TodoRank — AI re-ranking of open todos (TODOAGENT plan Ph
     my $rank = $c->model('AI2::TodoRank');
     my ($rows, $rbid) = $rank->gather_todos($c, sitename => 'CSC');
     my ($system, $user) = $rank->build_prompt([ @$rows[0..14] ]);
-    my $res  = $rank->run_batch($c, { name => 'grok-4.6' }, $system, $user);
+    my $res  = $rank->run_batch($c, { name => 'grok-4.7' }, $system, $user);
     my $p    = $rank->parse_result($res, [ map { $_->{record_id} } @$rows ]);
     my $out  = $rank->apply_proposals($c, $rbid, $p->{proposals});   # dry-run
 

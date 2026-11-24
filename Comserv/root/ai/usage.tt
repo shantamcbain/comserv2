@@ -202,7 +202,7 @@
     [% END %]
     <form id="usage-kill-form" style="display:flex;gap:8px;flex-wrap:wrap;align-items:end;margin:8px 0;">
       <label>Provider<br><input name="provider" type="text" placeholder="grok" required></label>
-      <label>Model<br><input name="model" type="text" placeholder="grok-4.6" required></label>
+      <label>Model<br><input name="model" type="text" placeholder="grok-4.7" required></label>
       <label>Reason<br>
         <select name="reason">
           <option value="other">Other</option>

@@ -67,7 +67,9 @@ sub validator_excerpt {
     };
     return '' unless $abs && -f $abs;
     my $rules = $self->_read_lines($abs, 213, 262);
-    my $flash = $self->_read_lines($abs, 319, 326);
+    # Nov 23 2026: the flash string moved with dashboard_action (was 319-326,
+    # now the "Rejected unsafe or unknown path(s)" assignment at 350-355).
+    my $flash = $self->_read_lines($abs, 350, 355);
     return '' unless $rules && $flash;
     return "lib/Comserv/Controller/Admin/Git.pm _validate_paths:\n$rules\n\n"
          . "lib/Comserv/Controller/Admin/Git.pm flash (the exact string):\n$flash\n";

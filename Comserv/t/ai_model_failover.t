@@ -4,6 +4,7 @@ use utf8;
 use Test::More;
 use FindBin;
 use lib "$FindBin::Bin/../lib";
+BEGIN { $ENV{COMSERV_AI_CAPS_FILE} = "$FindBin::Bin/data/ai_caps_unit.json" }
 use File::Temp qw(tempdir);
 use File::Copy qw(copy);
 use JSON ();
@@ -202,17 +203,31 @@ for my $t (@types) {
     isnt(($h2->state_all->{models}{'openrouter|z/zero:free'} || {})->{state} // 'closed', 'open', 'non-circuit reasons (kill_switch) do not open it');
 }
 
-# ── 3. effectiveness verdicts: replace skipped, watch demoted ────────────
+# ── 3. effectiveness verdicts: paid replace skipped, free replace tried, watch demoted ────────────
 {
+    # Paid "replace" is skipped so failover can reach a cheaper hop.
+    %SCRIPT = map { $_ => $OK->($_) } qw(openrouter|a/one:free openrouter|b/two:free openrouter|c/three:free openrouter|paid/coder);
+    $SCRIPT{'openrouter|req/model:free'} = $FAIL->('503 Service Unavailable');
+    my $sig_paid = { anomalies => [], verdicts => {
+        'openrouter|paid/coder' => { verdict => 'replace' },
+        'openrouter|b/two:free' => { verdict => 'watch' },
+    } };
+    my $ch = chains(chain_chat => [ 'openrouter|paid/coder', 'openrouter|a/one:free', 'openrouter|c/three:free', 'openrouter|b/two:free' ]);
+    my ($r) = run(signals => $sig_paid, chains => $ch);
+    ok(!grep({ $_ eq 'openrouter|paid/coder' } @CALLS), 'paid replace-verdict model is never called');
+    is($r->{response}, 'openrouter|a/one:free', 'next free hop answers after paid replace is skipped');
+
+    # :free "replace" is still tried (Nov 23 2026: skipping it caused all_exhausted
+    # on Suggest message with AI). Watch stays demoted.
     %SCRIPT = map { $_ => $OK->($_) } qw(openrouter|a/one:free openrouter|b/two:free openrouter|c/three:free);
     $SCRIPT{'openrouter|req/model:free'} = $FAIL->('503 Service Unavailable');
     my $sig = { anomalies => [], verdicts => {
         'openrouter|a/one:free' => { verdict => 'replace' },
         'openrouter|b/two:free' => { verdict => 'watch' },
     } };
-    my ($r) = run(signals => $sig);
-    ok(!grep({ $_ eq 'openrouter|a/one:free' } @CALLS), 'replace-verdict model is never called');
-    is($r->{response}, 'openrouter|c/three:free', 'watch model demoted below c/three');
+    ($r) = run(signals => $sig);
+    ok(grep({ $_ eq 'openrouter|a/one:free' } @CALLS), 'free replace-verdict model is still called');
+    is($r->{response}, 'openrouter|a/one:free', 'free replace-verdict model may answer');
     my @order = $router->failover_candidates(undef, 'openrouter', 'req/model:free', chains => chains(),
         verdicts => $sig->{verdicts});
     is_deeply([ map { $_->{slug} } grep { !$_->{placeholder} } @order ],
@@ -225,14 +240,14 @@ for my $t (@types) {
     my $ch = chains(chain_chat => [ 'openrouter|paid/coder', 'openrouter|a/one:free' ]);
     %SCRIPT = ('openrouter|req/model:free' => $FAIL->('429 Too Many Requests'),
                'openrouter|paid/coder' => $OK->('paid answer'), 'openrouter|a/one:free' => $OK->('free answer'));
-    my ($r) = run(chains => $ch, spend => { ok => 1, day => 1.70, week => 2, month => 5, by_model_day => {} });
-    ok(!grep({ $_ eq 'openrouter|paid/coder' } @CALLS), 'over $1.65/day: paid model not called');
+    my ($r) = run(chains => $ch, spend => { ok => 1, day => 3.10, week => 2, month => 5, by_model_day => {} });
+    ok(!grep({ $_ eq 'openrouter|paid/coder' } @CALLS), 'over $3/day: paid model not called');
     is($r->{response}, 'free answer', '... next free step answered');
-    like(join(',', @{ $r->{fallover}{skipped} }), qr/paid\/coder:budget_cap_day/, '... skipped budget_cap_day');
-    ($r) = run(chains => $ch, spend => { ok => 1, day => 0.1, week => 11.60, month => 12, by_model_day => {} });
-    like(join(',', @{ $r->{fallover}{skipped} }), qr/budget_cap_week/, 'over $11.50/week blocked');
-    ($r) = run(chains => $ch, spend => { ok => 1, day => 0.1, week => 1, month => 50.01, by_model_day => {} });
-    like(join(',', @{ $r->{fallover}{skipped} }), qr/budget_cap_month/, 'over $50/month blocked');
+    like(join(',', @{ $r->{fallover}{skipped} || [] }), qr/paid\/coder:budget_cap_day/, '... skipped budget_cap_day');
+    ($r) = run(chains => $ch, spend => { ok => 1, day => 0.1, week => 15.10, month => 12, by_model_day => {} });
+    like(join(',', @{ $r->{fallover}{skipped} || [] }), qr/budget_cap_week/, 'over $15/week blocked');
+    ($r) = run(chains => $ch, spend => { ok => 1, day => 0.1, week => 1, month => 65.01, by_model_day => {} });
+    like(join(',', @{ $r->{fallover}{skipped} || [] }), qr/budget_cap_month/, 'over $65/month blocked');
     ($r) = run(chains => $ch, spend => { ok => 0 });
     like(join(',', @{ $r->{fallover}{skipped} }), qr/budget_unknown/, 'unknown spend blocks paid failover');
     ($r) = run(chains => $ch, spend => { ok => 1, day => 0.2, week => 1, month => 3, by_model_day => {} });
@@ -302,7 +317,10 @@ for my $t (@types) {
     ok($r->{success}, 'replace-verdict skip still reaches last resort');
     is($r->{response}, 'draft', '... SuperGrok answered');
     ok((grep { $_ eq 'supergrok|grok-4.7' } @CALLS), '... last resort was called');
-    ok(!(grep { /^openrouter\|/ } @CALLS), '... replace-verdict model was not called');
+    # aisystem: a :free replace verdict is tried, not skipped (Nov 23 all_exhausted).
+    # main's block still holds: after that hop fails, the last-resort tail answers.
+    ok((grep { $_ eq 'openrouter|nvidia/nemotron-3.5-lightning:free' } @CALLS),
+       '... free replace-verdict model is still tried before last resort');
 }
 
 # failover => 0 (Focus-Tune): requested model only.
@@ -339,7 +357,7 @@ for my $t (@types) {
     my @chat = Comserv::Util::AI::ModelChains->chain($ld, 'chat');
     ok(!grep({ $_ eq 'openrouter|nvidia/nemotron-3-nano-30b-a3b:free' } @chat), 'dead nemotron nano not in chat chain');
     ok(Comserv::Util::AI::ModelChains->is_removed($ld, 'openrouter|nvidia/nemotron-3-nano-30b-a3b:free'), '... and listed in removed');
-    is(Comserv::Util::AI::ModelChains->knob($ld, 'openrouter_soft_cap_day_usd'), 1.65, 'day cap 1.65 in file');
+    is(Comserv::Util::AI::ModelChains->knob($ld, 'openrouter_soft_cap_day_usd'), 3, 'day cap $3 from the shared caps file');
 }
 
 # ── 8. allow-list apply / revert on chain keys ──────────────────────────
@@ -370,7 +388,8 @@ for my $t (@types) {
     ok(!$al->apply($t, [ ('ollama|auto') x 2 ])->{ok}, 'duplicate slug rejected');
     my $rm = $al->apply('data/ai_model_chains.json:removed', [ 'openrouter|nvidia/nemotron-3-nano-30b-a3b:free' ]);
     ok($rm->{ok}, 'removed list apply (existing entry is a known slug)');
-    ok(!$al->apply('data/ai_model_chains.json:openrouter_soft_cap_day_usd', 2)->{ok}, 'day cap cannot exceed 1.65');
+    ok($al->apply('data/ai_model_chains.json:openrouter_soft_cap_day_usd', 2)->{ok}, 'day cap may be set to $2 (under the $3 max)');
+    ok(!$al->apply('data/ai_model_chains.json:openrouter_soft_cap_day_usd', 4)->{ok}, 'day cap cannot exceed $3');
     ok($al->apply('data/ai_model_chains.json:openrouter_soft_cap_day_usd', 1.00)->{ok}, 'day cap can be lowered');
     ok(!$al->apply('data/ai_model_chains.json:chain_caps_usd_per_day', { nosuch => 1 })->{ok}, 'chain cap needs a known purpose');
     ok($al->apply('data/ai_model_chains.json:circuit_failure_threshold', 4)->{ok}, 'threshold apply');

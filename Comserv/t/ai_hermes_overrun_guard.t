@@ -39,7 +39,7 @@ my $pick = $G->can('pick_target');
 is $pick->(health => {}, ollama_models => undef, or_ids => $IDS, kind => 'caps')->{name}, 'openrouter/baidu/ernie-5.5-flash-preview:free', 'cheapest free first (Nov 12: ernie ahead of north-mini)';
 is $pick->(health => {}, ollama_models => undef, or_ids => $IDS, kind => 'caps')->{default}, 'baidu/ernie-5.5-flash-preview:free', 'written id has no openrouter/ prefix';
 is $pick->(or_ids => $IDS, kind => 'caps', health => { 'openrouter|baidu/ernie-5.5-flash-preview:free' => { state => 'open' } })->{name},
-   'openrouter/cohere/north-mini-code:free', 'skip open circuit (ernie down -> north-mini)';
+   'openrouter/nvidia/nemotron-3.5-lightning:free', 'skip open circuit (ernie down -> nemotron; north-mini removed Nov 22 2026)';
 my $both_open = { 'openrouter|baidu/ernie-5.5-flash-preview:free' => { state => 'open' }, 'openrouter|cohere/north-mini-code:free' => { state => 'open' }, 'openrouter|nvidia/nemotron-3.5-lightning:free' => { state => 'open' } };
 is $pick->(or_ids => $IDS, health => $both_open, ollama_models => ['gemma4-64k:latest'])->{provider}, 'ollama-launch', 'ollama when OR free open';
 is $pick->(or_ids => $IDS, health => $both_open, ollama_models => undef), undef, 'none working -> undef (pause)';
@@ -71,7 +71,7 @@ like do { local (@ARGV, $/) = $r->{backup}; <> }, qr/deepseek-v4-pro/, 'backup h
 is $g->current_model->{default}, 'baidu/ernie-5.5-flash-preview:free', 'config now cheap (valid id, no double prefix)';
 unlike do { local (@ARGV, $/) = "$h/.hermes/config.yaml"; <> }, qr/v4-pro/, 'no v4-pro anywhere in config after trip';
 is_deeply [ map { "$_->{provider}/$_->{model}" } @{ $g->read_fallback_providers } ],
-    [ 'openrouter/baidu/ernie-5.5-flash-preview:free', 'openrouter/cohere/north-mini-code:free', 'ollama-launch/gemma4-64k:latest', 'openrouter/nvidia/nemotron-3.5-lightning:free' ], # Nov 12: ernie > north-mini > 64K Ollama > rest; qwen2.5-coder dropped: context < 64K (Oct 10 2026)
+    [ 'openrouter/baidu/ernie-5.5-flash-preview:free', 'ollama-launch/gemma4-64k:latest', 'openrouter/nvidia/nemotron-3.5-lightning:free' ], # Nov 22 2026: ernie > 64K Ollama > nemotron (north-mini removed); qwen2.5-coder dropped: context < 64K (Oct 10 2026)
     'trip wrote free/Ollama fallback chain (Super Grok unavailable)';
 my $st = $g->read_state;
 ok $st->{tripped}, 'state tripped'; is $st->{saved_model}{default}, 'openrouter/deepseek/deepseek-v4-pro', 'saved old model';
@@ -207,8 +207,8 @@ is $G->can('restore_model_decision')->(current_default => 'openrouter/cohere/nor
 
     my $fc = $G->can('fallback_chain')->(or_ids => $IDS, supergrok => $SG_OK, ollama_models => undef);
     is_deeply [ map { "$_->{provider}/$_->{model}" } @$fc ],
-        [ 'openrouter/baidu/ernie-5.5-flash-preview:free', 'openrouter/cohere/north-mini-code:free', 'ollama-launch/gemma4-64k:latest',
-          'openrouter/nvidia/nemotron-3.5-lightning:free' ], 'permanent chain (Nov 12: ernie > north-mini > 64K Ollama > nemotron)';
+        [ 'openrouter/baidu/ernie-5.5-flash-preview:free', 'ollama-launch/gemma4-64k:latest',
+          'openrouter/nvidia/nemotron-3.5-lightning:free' ], 'permanent chain (Nov 22: ernie > 64K Ollama > nemotron; north-mini removed)';
     ok !grep({ $_->{model} =~ /grok-build/ } @$fc), 'chain never grok-build';
     ok !grep({ $_->{model} =~ /v4-pro/ } @$fc), 'chain never v4-pro';
 

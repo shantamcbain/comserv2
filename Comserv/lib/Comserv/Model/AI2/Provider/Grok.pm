@@ -301,8 +301,12 @@ sub list_models {
 
     # eval #33: when the live list fails (OAuth often 403s /v1/models) the
     # page poll retried every ~20 s, waiting up to 8 s and logging a warning
-    # each time (1,846 warnings in 7 days). Remember the failure for 15 min.
+    # each time (1,846 warnings in 7 days). Cache the fallback catalog: 15 min
+    # after the first failure, then 6 hours on a repeated 403, and log only
+    # once per streak (Nov 23 2026).
     our %LIVE_FAIL_UNTIL;
+    our %LIVE_FAIL_STREAK;
+    our %LIVE_FAIL_LOGGED;
     my $fail_key = $mode . '|' . substr($api_key, -6);
     if (($LIVE_FAIL_UNTIL{$fail_key} || 0) > time && $self->is_prepaid_source) {
         my @out = $self->_label_models(@SUPERGROK_CHAT_FALLBACK);
@@ -328,6 +332,9 @@ sub list_models {
             my @ids = grep { $_ } map { $_->{id} } @{ $data->{data} || [] };
             my @out = $self->_label_models(@ids);
             if (@out) {
+                delete $LIVE_FAIL_STREAK{$fail_key};
+                delete $LIVE_FAIL_LOGGED{$fail_key};
+                delete $LIVE_FAIL_UNTIL{$fail_key};
                 return { success => 1, models => \@out, count => scalar @out,
                          source => $self->{_last_cred_source} || '' };
             }
@@ -338,11 +345,18 @@ sub list_models {
     # catalog). Still offer the Hermes SuperGrok chat set so the picker works.
     if ($self->is_prepaid_source) {
         my @out = $self->_label_models(@SUPERGROK_CHAT_FALLBACK);
-        $LIVE_FAIL_UNTIL{$fail_key} = time + 15 * 60;
-        $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__,
-            'grok_list_models',
-            'Live x.AI model list failed (HTTP ' . ($res ? $res->code : 'none')
-            . '); using SuperGrok prepaid fallback catalog for 15 min');
+        my $code = $res ? $res->code : 'none';
+        my $streak = ++$LIVE_FAIL_STREAK{$fail_key};
+        my $ttl = ($streak > 1 && "$code" eq '403') ? 6 * 3600 : 15 * 60;
+        $LIVE_FAIL_UNTIL{$fail_key} = time + $ttl;
+        unless ($LIVE_FAIL_LOGGED{$fail_key}) {
+            my $hrs = $ttl >= 3600 ? sprintf('%.0f hours', $ttl / 3600) : sprintf('%d min', $ttl / 60);
+            $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__,
+                'grok_list_models',
+                "Live x.AI model list failed (HTTP $code); using SuperGrok prepaid fallback catalog for $hrs"
+                . ($streak > 1 ? ' (repeated failure, further warnings suppressed until success or cache expiry)' : ''));
+            $LIVE_FAIL_LOGGED{$fail_key} = 1;
+        }
         return { success => 1, models => \@out, count => scalar @out,
                  source => $self->{_last_cred_source} || '', fallback => 1 };
     }

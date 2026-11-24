@@ -3,8 +3,10 @@ use warnings;
 use Test::More;
 use FindBin;
 use lib "$FindBin::Bin/../lib";
+use Cwd qw(abs_path);
 use File::Temp qw(tempdir);
 use JSON;
+my $APP_ROOT = abs_path("$FindBin::Bin/..");
 
 # ---------------------------------------------------------------------------
 # Todo #2564 — REAL path: ai2_chat's context (agent+phase) must survive every
@@ -49,13 +51,21 @@ my $CATALOG = [
       provider => 'ollama', local => 1 },
 ];
 
+{ package FakePath;
+  sub new { my ($c, $p) = @_; bless \$p, $c }
+  sub stringify { ${$_[0]} }
+}
 { package FakeC;
   sub new { my ($class, %o) = @_; bless { s => $o{session} || { username => 'Shanta', roles => ['admin'] },
-                                          st => $o{stash} || {}, catalog => $o{catalog} }, $class }
+                                          st => $o{stash} || {}, catalog => $o{catalog},
+                                          root => $o{root} // '/nonexistent' }, $class }
   sub session { $_[0]{s} }
   sub stash   { $_[0]{st} }
   sub req     { undef }
-  sub path_to { '/nonexistent' }
+  sub path_to {
+      my $self = shift;
+      return FakePath->new(join('/', $self->{root}, grep { defined && length } @_));
+  }
   sub model {
       my ($self, $name) = @_;
       return $main::ROUTER if defined $name && $name eq 'AI2::Router';
@@ -176,8 +186,8 @@ is($m4, 'baidu/ernie-5.5-flash-preview:free', 'particle-1 absent: ernie is next 
 unlike(log_find(qr/coding_chain_pick/), qr/chose=ollama\|qwen2\.5vl/, 'still never qwen2.5vl:3b') or diag(log_text());
 
 # ===========================================================================
-# 6. GitFix path (the "=== Router Analysis (...) ===" surface): its analysis
-#    model comes from select_model, so it must be particle-1 too.
+# 6. GitFix path-rejection: answers from the Admin/Git.pm validator source.
+#    It must not call a model (and therefore not name north-mini or a chain step).
 # ===========================================================================
 $GUARD = { locked => 1 };
 $SG_GUARD_LOCKED = 1;
@@ -196,21 +206,19 @@ my @DISPATCH;
 require Comserv::Model::AI2::GitFix;
 my $gitfix = Comserv::Model::AI2::GitFix->new;
 my $res = $gitfix->try_chat_fix(
-    FakeC->new(stash => { ai2_agent_ctx => { agent_id => 'programming', phase => 'analyze' } }),
+    FakeC->new(stash => { ai2_agent_ctx => { agent_id => 'programming', phase => 'analyze' } }, root => $APP_ROOT),
     prompt => 'Rejected unsafe or unknown path(s): data/ai_trials/particle_1.state.json',
 );
 ok($res && $res->{handled}, 'GitFix handled the git-rejection prompt');
-is($DISPATCH[0], 'particle-ai/particle-1',
-    'GitFix analysis model is particle-1 (its "=== Router Analysis (...) ===" header)')
-    or diag('dispatch got: ' . ($DISPATCH[0] // 'none'));
-like($res->{model} // '', qr/particle-ai\/particle-1/, 'the returned label names particle-1')
+ok(!@DISPATCH, 'GitFix answers a path rejection from the validator source (no model call)')
+    or diag('dispatch got: ' . join(',', map { $_ // 'none' } @DISPATCH));
+is($res->{model}, '(git-validator)', 'the returned label is the git-validator, not a chain model')
     or diag($res->{model} // '');
 unlike($res->{model} // '', qr/north-mini/, 'label no longer says north-mini') or diag($res->{model} // '');
-like($DISPATCH[1] // '', qr/^openrouter\|particle-ai\/particle-1$/,
-    'the decision stage now uses the chain too (the 0.8B local model echoed prompts)')
-    or diag('decision dispatch got: ' . ($DISPATCH[1] // 'none'));
-like($res->{response} // '', qr/Structured Recommendation \(particle-ai\/particle-1 via Router\)/,
-    'the recommendation header names the real decision model') or diag(substr($res->{response}//'',0,200));
+like($res->{response} // '', qr/Admin\/Git\.pm/, 'the reply cites Admin/Git.pm')
+    or diag(substr($res->{response}//'',0,200));
+like($res->{response} // '', qr/Rejected unsafe or unknown path/, 'the reply includes the flash string')
+    or diag(substr($res->{response}//'',0,200));
 
 
 done_testing();

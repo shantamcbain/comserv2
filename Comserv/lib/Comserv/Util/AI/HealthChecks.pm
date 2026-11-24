@@ -159,7 +159,9 @@ sub supergrok_estimate {
 sub guard_banner {
     my ($guard) = @_;
     return undef unless ref $guard eq 'HASH' && $guard->{locked};
-    my $model = $guard->{switch_model} || 'cohere/north-mini-code:free';  # was v4-pro until 2026-10-15
+    my $model = $guard->{switch_model}
+        || eval { require Comserv::Util::AI::ModelChains; Comserv::Util::AI::ModelChains->first_free_model(undef, 'coding') }
+        || 'nvidia/nemotron-3.5-lightning:free';   # Nov 22 2026: chain's first free step (north-mini gone)
     my $prov  = $guard->{switch_provider} || 'openrouter';
     my $reset = iso_epoch($guard->{reset_at});
     return sprintf('Super Grok daily cap reached — coding switched to %s (%s) for the app and Hermes until reset %s. Reason: %s',
