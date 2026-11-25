@@ -270,9 +270,37 @@ sub _cleanup_old_logs {
     }
 }
 
-# Helper function to generate a timestamp
+# Log line timestamp: always UTC, ISO 8601 with Z (e.g. 2026-11-25T18:27:33Z),
+# whatever TZ the process has (the server runs TZ=UTC, cron jobs run local time
+# and used to write local time into the same application.log). The log viewer
+# converts it to the user's time zone (Comserv::Util::AppTime).
 sub _get_timestamp {
-    return strftime("%Y-%m-%d %H:%M:%S", localtime);
+    return strftime("%Y-%m-%dT%H:%M:%SZ", gmtime);
+}
+
+# DB DATETIME value for log tables (system_log, access_log): UTC, no T or Z,
+# same storage rule as Comserv::Util::AppTime->now_utc.
+sub _get_db_timestamp {
+    return strftime("%Y-%m-%d %H:%M:%S", gmtime);
+}
+
+# For log viewers: rewrite each stored UTC stamp "[2026-11-25T18:27:33Z]" as
+# "[2026-11-25 11:27:33 MST]" in $tz (an IANA zone; default America/Vancouver
+# via Comserv::Util::AppTime). Older lines without the Z are left as written.
+sub localize_log_text {
+    my ($class, $text, $tz) = @_;
+    return $text unless defined $text && length $text;
+    require Comserv::Util::AppTime;
+    my %seen;
+    $text =~ s{\[(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z)\]}{
+        my $iso = $1;
+        $seen{$iso} //= do {
+            my $s = eval { Comserv::Util::AppTime->format_for_display($iso, $tz, '%Y-%m-%d %H:%M:%S %Z') };
+            (defined $s && length $s) ? $s : $iso;
+        };
+        "[$seen{$iso}]";
+    }ge;
+    return $text;
 }
 
 # Helper function to get the system identifier (Production, Workstation2, etc.)
@@ -565,6 +593,7 @@ sub log_with_details {
     # Format the log message with a timestamp
     my $timestamp = _get_timestamp();
     my $system_id = __PACKAGE__->get_system_identifier();
+    my $db_timestamp = _get_db_timestamp();
 
     # Make sure $line is numeric, default to 0 if not
     $line = 0 unless defined $line && $line =~ /^\d+$/;
@@ -629,7 +658,7 @@ sub log_with_details {
                 # The initial UPDATE is bounded to today via the timestamp index so
                 # it never full-scans the table.
                 my $sub = $subroutine // 'unknown';
-                my $day = substr($timestamp, 0, 10);   # YYYY-MM-DD
+                my $day = substr($db_timestamp, 0, 10);   # YYYY-MM-DD
                 my $affected = $dbh->do(
                     "UPDATE system_log
                         SET occurrence_count = occurrence_count + 1,
@@ -640,11 +669,11 @@ sub log_with_details {
                         AND timestamp >= ?
                         AND DATE(timestamp) = ?",
                     undef,
-                    $timestamp, $level, $sub, $message, "$day 00:00:00", $day
+                    $db_timestamp, $level, $sub, $message, "$day 00:00:00", $day
                 );
                 if (!defined $affected || $affected == 0) {
                     $c->model('DBEncy')->resultset('SystemLog')->create({
-                        timestamp         => $timestamp,
+                        timestamp         => $db_timestamp,
                         level             => $level,
                         file              => $file,
                         line              => $line,
@@ -654,8 +683,8 @@ sub log_with_details {
                         username          => $username,
                         system_identifier => $system_id,
                         occurrence_count  => 1,
-                        first_seen        => $timestamp,
-                        last_seen         => $timestamp,
+                        first_seen        => $db_timestamp,
+                        last_seen         => $db_timestamp,
                     });
                 }
             };
@@ -1273,7 +1302,7 @@ sub log_access {
 
     eval {
         $c->model('DBEncy')->resultset('AccessLog')->create({
-            timestamp          => _get_timestamp(),
+            timestamp          => _get_db_timestamp(),
             sitename           => ($c->stash ? ($c->stash->{SiteName} || 'CSC') : 'CSC'),
             path               => substr(_redact_path($c->req->path // ''), 0, 512),
             request_method     => $req{request_method},

@@ -260,6 +260,36 @@ sub psgi_app {
 
 # Session store is now properly configured in the plugin list above
 
+# Request watchdog (HelpDesk CSC-20260914-7464, :3001 spinning at 100% CPU).
+# A request that burns more than RequestWatchdog.cpu_seconds of CPU (default
+# 120, comserv.conf <RequestWatchdog>) gets its full Perl stack logged at ERROR
+# to application.log and is aborted with a 500. CPU time, not wall time, so
+# slow-but-waiting requests (AI, git, backups) and app alarm() calls are not
+# affected. Details and limits: Comserv::Util::RequestWatchdog.
+use Comserv::Util::RequestWatchdog ();
+around 'handle_request' => sub {
+    my ($orig, $class, @args) = @_;
+    my %a   = (@args % 2) ? () : @args;
+    my $env = ref $a{env} eq 'HASH' ? $a{env} : {};
+    my $conf = eval { $class->config->{RequestWatchdog} } || {};
+    return Comserv::Util::RequestWatchdog->guard(
+        code       => sub { $class->$orig(@args) },
+        conf       => $conf,
+        method     => $env->{REQUEST_METHOD},
+        path       => $env->{PATH_INFO},
+        referer    => $env->{HTTP_REFERER},
+        user_agent => $env->{HTTP_USER_AGENT},
+        purpose    => ($env->{HTTP_SEC_PURPOSE} // $env->{HTTP_PURPOSE}),
+        logger     => sub {
+            my ($msg) = @_;
+            eval {
+                Comserv::Util::Logging->instance->log_with_details(
+                    undef, 'error', __FILE__, __LINE__, 'request_watchdog', $msg);
+            };
+        },
+    );
+};
+
 # LAYER 3: Global Application Error Handler
 # Catches exceptions that escape individual controller error handling
 around 'finalize_error' => sub {

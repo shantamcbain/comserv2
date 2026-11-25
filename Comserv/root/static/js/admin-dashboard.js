@@ -48,6 +48,7 @@
     }
 
     // ── Lazy-load dashboard cards ───────────────────────────────────────────
+    var pageCardCache = {};
     // Cards marked with data-card are fetched on first expand and cached in
     // sessionStorage so they don't re-run their (potentially heavy) query on
     // every page reload. See Comserv::Util::AdminDashboard + /admin/api/card/*.
@@ -57,9 +58,11 @@
             var name = card.getAttribute('data-card');
             if (card.getAttribute('data-loaded') === '1') return;
 
+            var cached = Object.prototype.hasOwnProperty.call(pageCardCache, name) ? pageCardCache[name] : null;
             var cacheKey = 'comserv_card_' + name;
-            var cached = null;
-            try { cached = sessionStorage.getItem(cacheKey); } catch (e) {}
+            if (cached === null && name === 'remote_servers') {
+                try { cached = sessionStorage.getItem(cacheKey); } catch (e) {}
+            }
 
             if (cached) {
                 card.innerHTML = cached;
@@ -77,7 +80,10 @@
                 .then(function (html) {
                     card.innerHTML = html;
                     card.setAttribute('data-loaded', '1');
-                    try { sessionStorage.setItem(cacheKey, html); } catch (e) {}
+                    pageCardCache[name] = html;
+                    if (name === 'remote_servers') {
+                        try { sessionStorage.setItem(cacheKey, html); } catch (e) {}
+                    }
                     rebindCardWidgets(card);
                 })
                 .catch(function (err) {
@@ -92,7 +98,48 @@
     // The lazy card HTML is injected after page load, so re-bind any
     // delegation-based widgets it contains (e.g. hardware-agent install buttons
     // already use event delegation, so this is a no-op safety hook).
-    function rebindCardWidgets(card) { /* delegation handles these; nothing needed */ }
+    function rebindCardWidgets(card) {
+        if (card && card.querySelector('.banner-hosting[data-notify-level="danger"]')) {
+            fireSystemNotifications();
+        }
+    }
+
+    function dbUserSwitchSubmit(form) {
+        var result = form.querySelector('.db-user-result') || document.getElementById('db-user-result');
+        if (result) {
+            result.className = 'db-user-result';
+            result.textContent = 'Attempting switch…';
+            result.style.display = 'block';
+        }
+        var data = new FormData(form);
+        fetch(form.action, {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: { 'Accept': 'application/json' },
+            body: data
+        }).then(function(r) {
+            return r.json().catch(function() { return {}; }).then(function(resp) {
+                return { ok: r.ok, statusText: r.statusText, resp: resp };
+            });
+        }).then(function(res) {
+            if (res.ok) {
+                if (result) {
+                    result.className = 'db-user-result success';
+                    result.textContent = 'Switched to ' + (data.get('user') || 'new user') + '. Reloading…';
+                }
+                window.location.reload();
+            } else if (result) {
+                result.className = 'db-user-result error';
+                result.textContent = 'Switch failed: ' + (res.resp.error || res.statusText || 'unknown error');
+            }
+        }).catch(function() {
+            if (result) {
+                result.className = 'db-user-result error';
+                result.textContent = 'Switch failed: network error';
+            }
+        });
+        return false;
+    }
 
     // Also lazy-load any card whose section is opened via URL hash on load
     function lazyLoadOpenCards() {
@@ -150,6 +197,14 @@
             if (header) {
                 var section = header.closest('.admin-section');
                 if (section) toggleSection(section);
+            }
+        });
+
+        document.addEventListener('submit', function(e) {
+            var form = e.target.closest('.db-user-form');
+            if (form) {
+                e.preventDefault();
+                dbUserSwitchSubmit(form);
             }
         });
 

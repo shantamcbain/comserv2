@@ -41,6 +41,19 @@ if (-f "$_app_root/var/twiggy.enabled") {
 
 my $app = Comserv->psgi_app;
 
+# Twiggy (:3001): a client that disconnects while a big page is still being
+# sent (e.g. a cancelled browser prefetch of /admin) made AnyEvent::Handle
+# croak out of the event loop, which stopped the server and left it spinning
+# at 100% CPU. See Comserv::Util::TwiggyWriterGuard. No effect under Starman.
+if (($ENV{PLACK_SERVER_SOFTWARE} // '') eq 'Twiggy' || ($ENV{COMSERV_TWIGGY} // '') eq '1') {
+    require Comserv::Util::TwiggyWriterGuard;
+    Comserv::Util::TwiggyWriterGuard->install(logger => sub {
+        my ($msg) = @_;
+        eval { Comserv::Util::Logging->instance->log_with_details(
+            undef, 'info', __FILE__, __LINE__, 'twiggy_writer', $msg) };
+    });
+}
+
 # Only honour X-Forwarded-For when the TCP peer is a trusted proxy (nginx or
 # another local container). Without this, any client that can reach the port
 # can send "X-Forwarded-For: 127.0.0.1" and be treated as local by the /api
@@ -146,7 +159,9 @@ my $wrapped = builder {
 # output. This END is compiled after DBI's, so it runs first. The master
 # ("starman master") and non-Starman runs are unaffected.
 END {
-    if (($0 // '') =~ /^starman worker/) {
+    # Twiggy too: if its event loop ever dies, leave at once instead of
+    # spinning in global destruction while still holding the :3001 socket.
+    if (($0 // '') =~ /^starman worker/ || $INC{'Twiggy/Server.pm'}) {
         my $rc = $?;
         eval { require IO::Handle; STDOUT->flush; STDERR->flush; 1 };
         require POSIX;

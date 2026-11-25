@@ -280,11 +280,15 @@ sub view_log :Path('/admin/logging/view') :Args(0) {
         $c->flash->{error_msg} = "Error reading log file: $@";
         return $c->res->redirect($c->uri_for($self->action_for('index')));
     }
+    # application.log stores UTC (ISO 8601 with Z); show it in the viewer's zone.
+    my $display_tz = eval { require Comserv::Util::AppTime; Comserv::Util::AppTime->timezone_for($c) } || 'America/Vancouver';
+    $content = Comserv::Util::Logging->localize_log_text($content, $display_tz);
 
     $c->stash(
         log_path => $path,
         log_name => basename($path),
         content => $content,
+        display_tz => $display_tz,
         template => 'admin/Logging/AdminViewLogs.tt'
     );
 }
