@@ -3698,7 +3698,10 @@ sub chat :Local :Args(0) {
                     push @chat_trace, "💾 In-memory: " . join(', ', sort keys %in_mem);
                     if (!$in_mem{$chat_use_model}) {
                         my @inst_names = map { ref($_) ? ($_->{name} || '') : ($_ || '') } @$installed_models;
-                        my ($preferred) = grep { $in_mem{$_} } ($tier_large, @inst_names);
+                        # Nov 24 2026: skip non-chat decision models (clef-flash/tev1/nimble/embed)
+                        # that Focus ranking keeps loaded; guest chat hit "does not support chat" (Nov 23).
+                        my ($preferred) = grep { $in_mem{$_} && $_ !~ m{(?:^|/)(?:tev1|nimble|clef-flash)(?::|$)|embed}i }
+                            ($tier_large, @inst_names);
                         if ($preferred) {
                             push @chat_trace, "💾 Switched '$chat_use_model' → '$preferred' (already in memory)";
                             $chat_use_model = $preferred;

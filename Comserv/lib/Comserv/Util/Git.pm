@@ -54,7 +54,7 @@ my %ALLOWED_SUBCMD = map { $_ => 1 } qw(
 # Per-subcommand allow-list of flags (leading '-'). User values are NEVER flags.
 my %ALLOWED_FLAGS = (
     status   => { map { $_ => 1 } qw(--porcelain --short -s --no-color) },
-    log      => { map { $_ => 1 } qw(--oneline --no-color --stat -n) },
+    log      => { map { $_ => 1 } qw(--oneline --no-color --stat -n --format --date) },
     'rev-parse' => { map { $_ => 1 } qw(--abbrev-ref --symbolic-full-name --short --verify --quiet --show-prefix --show-toplevel --git-common-dir) },
     'rev-list'  => { map { $_ => 1 } qw(--left-right --count) },
     branch   => { map { $_ => 1 } qw(-r -a -D -d --list --show-current --no-color --format) },
@@ -1772,30 +1772,60 @@ in any worktree (e.g. a local-only branch with no worktree).
 
 =cut
 
-sub worktree_checkout_path_for_branch {
-    my ($self, $c, $branch) = @_;
+sub _read_worktree_head_branch {
+    my ($dir) = @_;
+    my $dotgit = "$dir/.git";
+    return undef unless -f $dotgit;
+    my $line = eval {
+        open my $fh, '<', $dotgit or die $!;
+        local $/ = "\n";
+        scalar <$fh>;
+    };
+    return undef unless defined $line && $line =~ /^gitdir:\s*(.+?)\s*$/;
+    my $gitdir = $1;
+    $gitdir = "$dir/$gitdir" unless $gitdir =~ m{^/};
+    my $head_file = "$gitdir/HEAD";
+    return undef unless -f $head_file;
+    my $head = eval {
+        open my $fh, '<', $head_file or die $!;
+        local $/ = "\n";
+        scalar <$fh>;
+    };
+    return $1 if defined $head && $head =~ m{^ref:\s*refs/heads/(.+?)\s*$};
+    return undef;
+}
 
-    # Primary strategy: scan the worktree base directory and check each
-    # checkout's ACTUAL current branch with `git branch --show-current`. This
-    # is robust even when `git worktree list --porcelain` has stale/corrupt
-    # metadata (e.g. a worktree whose directory was renamed but whose git
-    # bookkeeping still points at the old name — git-dev's porcelain entry
-    # drops its `worktree <path>` line, so list_worktrees records it with no
-    # path). Scanning the dirs directly always finds the real checkout.
+sub worktree_checkout_map {
+    my ($self, $c) = @_;
+    my %map;
     my $cfg  = eval { _worktree_config() } // { base_dir => "$ENV{HOME}/.comserv/worktrees" };
     my $base = $cfg->{base_dir} // "$ENV{HOME}/.comserv/worktrees";
     if ($base && -d $base) {
-        opendir(my $dh, $base) or return undef;
-        my @entries = grep { -e "$base/$_/Comserv/.git" } readdir($dh);
-        closedir($dh);
-        for my $name (@entries) {
-            my $dir = "$base/$name/Comserv";
-            my $b   = $self->_run($c, 'branch', '--show-current',
-                { repo => $dir })->{output};
-            chomp $b if defined $b;
-            return $dir if defined $b && length $b && $b eq $branch;
+        if (opendir(my $dh, $base)) {
+            my @entries = sort grep { $_ ne '.' && $_ ne '..' && -e "$base/$_/Comserv/.git" } readdir($dh);
+            closedir($dh);
+            for my $name (@entries) {
+                my $dir = "$base/$name/Comserv";
+                my $b   = _read_worktree_head_branch($dir);
+                if (!defined $b || !length $b) {
+                    $b = $self->_run($c, 'branch', '--show-current', { repo => $dir })->{output};
+                    chomp $b if defined $b;
+                }
+                $map{$b} //= $dir if defined $b && length $b;
+            }
         }
     }
+    return \%map;
+}
+
+sub worktree_checkout_path_for_branch {
+    my ($self, $c, $branch) = @_;
+    return undef unless defined $branch && length $branch;
+
+    # Primary strategy: single-pass scan of the worktree base directory,
+    # reading .git->gitdir->HEAD without spawning git when HEAD is symbolic.
+    my $map = $self->worktree_checkout_map($c);
+    return $map->{$branch} if $map && $map->{$branch};
 
     # Fallback: trust list_worktrees (works for well-formed worktree metadata).
     my $wts = $self->list_worktrees($c) or return undef;
