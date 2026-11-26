@@ -50,6 +50,7 @@ sub save_draft {
         description => substr($f->{description} // '', 0, 255),
         keywords    => substr($f->{keywords} // '', 0, 255),
         link_order  => ($f->{link_order} // '') =~ /^\d+$/ ? $f->{link_order} : 0,
+        page_type   => (($f->{page_type} // '') eq 'documentation' ? 'documentation' : 'standard'),
         status      => 'draft',                 # always draft
         roles       => 'admin',                 # hidden from visitors until published
         share_with  => '',
@@ -68,13 +69,13 @@ sub _is_page_admin {
     return $pages->_check_admin_access($c) ? $pages : 0;
 }
 
-# Chat: "create/make/write a page about X". Admins only; drafts only.
+# Chat: "create/make/write a page about X". Editor or above; drafts only.
 sub try_chat_create {
     my ($self, $c, %a) = @_;
     my $topic = looks_like_page_create($a{prompt}) or return;
     my $pages = $self->_is_page_admin($c);
     return { handled => 1, success => 1, model => '(page-create)', provider => 'ai2-page',
-             response => 'Only site admins with page edit rights can create pages from chat.' } unless $pages;
+             response => 'Only editors, developers, or admins can create pages from chat.' } unless $pages;
     my $site = $c->stash->{SiteName} || $c->session->{SiteName} || 'CSC';
     require Comserv::Model::AI2::PageAssist;
     my $w = eval { Comserv::Model::AI2::PageAssist->new->write_page($c, topic => $topic, notes => $a{prompt}, sitename => $site) };

@@ -194,6 +194,11 @@ sub create :Path('/pages/create') :Args(0) {
                 share_with => $params->{share_with} || '',
                 created_by => $c->session->{username} || 'admin'
             };
+
+            # Editors and developers may create pages but cannot publish.
+            unless ($self->_user_has_role($c, 'admin')) {
+                $page_data->{status} = 'draft';
+            }
             
             # Nov 5 2026: shared with the AI draft path (create_page_record).
             my $res = $self->create_page_record($c, $page_data);
@@ -253,9 +258,10 @@ sub create_page_record {
 
 # ------------------------------------------------------------------
 # AI help for the editor (phases 1-4). JSON only. Same rights as
-# /pages/create and /pages/edit: admin, and non-CSC admins only for their
-# own site. AI output is a preview; only ai_draft saves, and always as a
-# NEW page with status 'draft' (never overwrites an existing page).
+# /pages/create and /pages/edit: admin, developer, or editor, and non-CSC users only
+# for their own site. AI output is a preview; only ai_draft saves, and always
+# as a NEW page with status 'draft' (never overwrites an existing page).
+# Non-admins cannot publish (create POST is forced to draft; edit POST keeps the page's current status unless the user is an admin).
 # ------------------------------------------------------------------
 sub _ai_json {
     my ($self, $c, $data, $status) = @_;
@@ -421,6 +427,10 @@ sub edit :Path('/pages/edit') :Args(1) {
                     page => $page
                 );
             } else {
+                my $status = $params->{status};
+                unless ($self->_user_has_role($c, 'admin')) {
+                    $status = $page->status;
+                }
             eval {
                 $page->update({
                     sitename => $params->{sitename},
@@ -431,7 +441,7 @@ sub edit :Path('/pages/edit') :Args(1) {
                     keywords => $params->{keywords},
                     link_order => $params->{link_order},
                     ((($params->{page_type} // '') =~ /^(standard|documentation)$/) ? (page_type => $params->{page_type}) : ()),
-                    status => $params->{status},
+                    status => $status,
                     roles => $params->{roles},
                     share_with => $params->{share_with} || ''
                 });
@@ -470,26 +480,12 @@ sub edit :Path('/pages/edit') :Args(1) {
     );
 }
 
-# Check if user has admin access
+# Check if user can create/edit/AI-draft pages (editor or above).
 sub _check_admin_access {
     my ($self, $c) = @_;
-    
-    # Get roles from session
-    my $roles = $c->session->{roles};
-    
-    return 0 unless defined $roles;
-    
-    # Handle both array and string formats
-    if (ref($roles) eq 'ARRAY') {
-        # Check if 'admin' is in the roles array
-        foreach my $role (@$roles) {
-            return 1 if lc($role) eq 'admin';
-        }
-    } elsif (!ref($roles)) {
-        # Check if roles string contains 'admin' with word boundaries
-        return 1 if $roles =~ /\badmin\b/i;
-    }
-    
+    return 1 if $self->_user_has_role($c, 'admin');
+    return 1 if $self->_user_has_role($c, 'developer');
+    return 1 if $self->_user_has_role($c, 'editor');
     return 0;
 }
 
@@ -1098,8 +1094,9 @@ sub admin_page_form_extras {
 sub preview_body :Path('/admin/pages/preview') :Args(0) {
     my ($self, $c) = @_;
 
-    my $admin_auth = Comserv::Util::AdminAuth->new();
-    unless ($admin_auth->check_admin_access($c, 'pages')) {
+    # Same editor+ check as /pages/create and /pages/edit. Do not use AdminAuth
+    # here (admin-only); the rest of the /admin area stays on AdminAuth.
+    unless ($self->_check_admin_access($c)) {
         $c->response->status(403);
         $c->response->body('Access denied');
         return;
