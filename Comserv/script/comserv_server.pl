@@ -226,18 +226,66 @@ sub _apply_safe_restart_defaults {
 
 sub _strip_twiggy_flag {
     my @args = @_;
-    my $twiggy = ($ENV{COMSERV_TWIGGY} // '') eq '1';
+    my ($starman, $twiggy, @remaining) = _strip_server_flags(@args);
+    $twiggy ||= ($ENV{COMSERV_TWIGGY} // '') eq '1';
+    return ($twiggy, @remaining);
+}
 
+# --starman and --twiggy/-w are starter flags, not Catalyst::Script::Server options.
+sub _strip_server_flags {
+    my @args = @_;
+    my $twiggy  = 0;
+    my $starman = 0;
     my @remaining;
     for my $arg (@args) {
         if ($arg eq '--twiggy' || $arg eq '-w') {
             $twiggy = 1;
+        } elsif ($arg eq '--starman') {
+            $starman = 1;
         } else {
             push @remaining, $arg;
         }
     }
+    return ($starman, $twiggy, @remaining);
+}
 
-    return ($twiggy, @remaining);
+# CLI --starman wins; explicit --twiggy still starts Twiggy (WebSockets) even if
+# var/starman.enabled exists; otherwise starman.enabled beats twiggy.enabled.
+sub _select_server_mode {
+    my ($starman_cli, $twiggy_cli, $starman_flag, $twiggy_flag, $twiggy_env) = @_;
+    return 'starman' if $starman_cli;
+    return 'twiggy'  if $twiggy_cli;
+    return 'starman' if $starman_flag;
+    return 'twiggy'  if $twiggy_flag || $twiggy_env;
+    return 'catalyst';
+}
+
+sub _starman_workers      { 2 }
+sub _starman_max_requests { 500 }
+
+# Build the plackup/Starman argv. --preload-app is used only without -R:
+# plackup -R plus --preload-app loads the app in the restarter parent and
+# defeats copy-on-write, and this app opens DBI at load time (see the
+# POSIX::_exit worker-exit guard in script/comserv_server.psgi).
+sub _starman_command {
+    my ($port, $reload, $opts) = @_;
+    $opts ||= {};
+    my $plackup = $opts->{plackup} || 'plackup';
+    my @cmd = (
+        $plackup,
+        '-s', 'Starman',
+        '--host', '0.0.0.0',
+        '-p', $port,
+        '-E', 'development',
+        '-I', 'lib',
+        '-I', 'local/lib/perl5',
+        '-a', 'script/comserv_server.psgi',
+        '--workers',      _starman_workers(),
+        '--max-requests', _starman_max_requests(),
+    );
+    push @cmd, '--preload-app' unless $reload;
+    push @cmd, '-R', 'lib' if $reload;
+    return @cmd;
 }
 
 sub _parse_port_and_reload {
@@ -299,8 +347,49 @@ sub _run_twiggy_server {
     die "Failed to exec $plackup: $!";
 }
 
-my ($use_twiggy, @argv_without_twiggy) = _strip_twiggy_flag(@ARGV);
-@ARGV = _apply_safe_restart_defaults($use_twiggy ? @argv_without_twiggy : @ARGV);
+sub _run_starman_server {
+    my ($port, $reload) = @_;
+
+    my $root = $ENV{CATALYST_HOME} || "$FindBin::Bin/..";
+    my $plackup = -x "$root/local/bin/plackup" ? "$root/local/bin/plackup"
+                : -x "$ENV{HOME}/perl5/bin/plackup" ? "$ENV{HOME}/perl5/bin/plackup"
+                : 'plackup';
+
+    my @cmd = _starman_command($port, $reload, { plackup => $plackup });
+    my $workers = _starman_workers();
+    my $max_req = _starman_max_requests();
+
+    print "Starting Comserv with Starman ($workers workers, --max-requests $max_req) on port $port...\n";
+    if ($reload) {
+        print "Reload: plackup -R lib (watches lib/ only). Starman itself has no -R; the restarter\n";
+        print "replaces the whole master+workers on a lib/ change. .tt changes need a manual restart.\n";
+        print "--preload-app is off while reloading (would load the app in the restarter parent).\n";
+    } else {
+        print "Reload is off. App is preloaded in the master for copy-on-write memory savings.\n";
+        print "Pass -r to watch lib/ via plackup -R.\n";
+    }
+    print "Request timeout: RequestWatchdog (120s CPU, SIGPROF) runs in each worker.\n";
+    print "Starman 0.4017 has no --timeout; --read-timeout/--keepalive-timeout stay at defaults.\n";
+    print "Press Ctrl+C to stop\n" if $ENV{CATALYST_DEBUG};
+
+    $ENV{PLACK_SERVER_SOFTWARE} = 'Starman';
+    delete $ENV{COMSERV_TWIGGY};
+    require File::Path;
+    File::Path::make_path("$root/var");
+    open my $sf, '>', "$root/var/starman.enabled" or warn "Cannot write starman.enabled: $!";
+    close $sf if $sf;
+    my $twiggy_flag = "$root/var/twiggy.enabled";
+    unlink $twiggy_flag if -f $twiggy_flag;
+
+    chdir $root or die "Cannot chdir to $root: $!";
+    exec @cmd;
+    die "Failed to exec $plackup: $!";
+}
+
+my ($use_starman, $use_twiggy, @argv_without_server_flags) = _strip_server_flags(@ARGV);
+@ARGV = _apply_safe_restart_defaults(
+    ($use_starman || $use_twiggy) ? @argv_without_server_flags : @ARGV
+);
 
 # =========================================================================
 # Health Evaluation Daemon
@@ -650,12 +739,26 @@ my $_is_dev_worktree =
 # The port comes from this server's -p only (set in the child; an inherited COMSERV_GUARD_PORT never wins).
 _start_health_evaluator((_parse_port_and_reload(@ARGV))[0]) unless ($ENV{DISABLE_HEALTH_MONITOR} // '') eq '1' || $_is_dev_worktree;
 
-if ($use_twiggy) {
-    my ($port, $reload) = _parse_port_and_reload(@ARGV);
-    _run_twiggy_server($port, $reload);
+{
+    my $root = $ENV{CATALYST_HOME} || "$FindBin::Bin/..";
+    my $mode = _select_server_mode(
+        $use_starman,
+        $use_twiggy,
+        (-f "$root/var/starman.enabled" ? 1 : 0),
+        (-f "$root/var/twiggy.enabled"  ? 1 : 0),
+        (($ENV{COMSERV_TWIGGY} // '') eq '1' ? 1 : 0),
+    );
+    if ($mode eq 'starman' || $mode eq 'twiggy') {
+        my ($port, $reload) = _parse_port_and_reload(@ARGV);
+        if ($mode eq 'starman') {
+            _run_starman_server($port, $reload);
+        } else {
+            _run_twiggy_server($port, $reload);
+        }
+    }
 }
 
-# Starman/dev server without Twiggy — WebSocket terminal disabled.
+# Catalyst test server path — WebSocket terminal disabled.
 {
     my $root = $ENV{CATALYST_HOME} || "$FindBin::Bin/..";
     my $flag = "$root/var/twiggy.enabled";
@@ -719,6 +822,12 @@ comserv_server.pl [options]
                         (defaults to false)
    -w --twiggy          use Twiggy via plackup for WebSocket support
                         (e.g. coding CLI terminal on port 3001)
+   --starman            use Starman via plackup (prefork, 2 workers, request
+                        watchdog per worker). var/starman.enabled also selects
+                        this and takes priority over var/twiggy.enabled.
+                        Explicit --twiggy still starts Twiggy (WebSockets).
+                        With -r, plackup -R lib restarts master+workers when
+                        lib/ changes (Starman itself has no -R).
    -rd --restart_delay  delay between file checks
                         (ignored if you have Linux::Inotify2 installed)
    -rr --restart_regex  regex match files that trigger

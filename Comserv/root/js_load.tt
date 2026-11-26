@@ -145,8 +145,11 @@
 <script src="/static/js/consignment-count.js?v=[% cv %]" defer></script>
 [% END %]
 
-<!-- Schema Compare JS -->
-[% IF c.request.uri.match('/admin/schema_compare') %]
+<!-- Schema Compare JS
+     Both URLs render this page. The admin menu and /admin/compare_schema
+     alias do not contain the string /admin/schema_compare, so a match on
+     only that path leaves the cards with no click handler. -->
+[% IF c.request.uri.match('/admin/(?:compare_schema|schema_compare)') %]
 <script src="/static/js/schema-compare.js?v=[% cv %]" defer></script>
 [% END %]
 

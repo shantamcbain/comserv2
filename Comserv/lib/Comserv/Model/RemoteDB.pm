@@ -411,96 +411,195 @@ sub test_connection {
     return $result;
 }
 
-sub select_connection {
-    my ($self, $database_name) = @_;
-    
-    $self->_load_config();
-    my $config = $self->config;
-    
-    my @matching_connections = grep {
-        my $conn = $config->{$_};
-        $conn && ref $conn eq 'HASH' &&
-        ($conn->{database} && $conn->{database} eq $database_name
-            && ($conn->{db_type} // '') !~ /^sqlite$/i)
+# ---------------------------------------------------------------------------
+# Same-server-only fallback (todo 2836, 2026-11-26)
+#
+# 2026-11-25: prod 192.168.1.20:3307 was slow at startup, so selection fell
+# through to zerotier_ency (172.30.161.222 = legacy 192.168.1.198, stale schema)
+# and every project API call 500'd ("Unknown column me.priority").
+#
+# Rules now:
+#   * a connection with "disabled": true (or 1/"true") is never selected;
+#   * the PRIMARY is the highest-priority eligible connection for the database;
+#   * a fallback is only eligible when it is the SAME SERVER as the primary
+#     reached another way: same host:port, same server_group, or an explicit
+#     "same_server_as": "<connection name>" (e.g. .20's ZeroTier address);
+#   * anything else is rejected, logged, and if nothing eligible answers we
+#     die loudly instead of attaching to a different database.
+# ---------------------------------------------------------------------------
+our %SELECTION;   # per-process: database_name => info about the connection chosen
+
+sub _is_disabled {
+    my ($self, $conn) = @_;
+    my $d = ref $conn eq 'HASH' ? $conn->{disabled} : undef;
+    return 0 unless defined $d;
+    return ($d =~ /^(?:1|true|yes|on)$/i) ? 1 : 0;
+}
+
+# Resolve the "same_server_as" chain to a root connection name (cycle-safe).
+sub _server_root {
+    my ($self, $config, $name) = @_;
+    my %seen;
+    while (ref $config->{$name} eq 'HASH' && defined $config->{$name}{same_server_as}
+           && length $config->{$name}{same_server_as} && !$seen{$name}++) {
+        my $next = $config->{$name}{same_server_as};
+        last unless ref $config->{$next} eq 'HASH';
+        $name = $next;
+    }
+    return $name;
+}
+
+sub _same_server {
+    my ($self, $config, $a, $b) = @_;
+    return 1 if $a eq $b;
+    return 1 if $self->_server_root($config, $a) eq $self->_server_root($config, $b);
+    my ($ca, $cb) = @{$config}{$a, $b};
+    # compare against each side's root server too, so an alias inherits identity
+    my ($ra, $rb) = map { $config->{ $self->_server_root($config, $_) } } ($a, $b);
+    for my $x ($ca, $ra) {
+        for my $y ($cb, $rb) {
+            next unless ref $x eq 'HASH' && ref $y eq 'HASH';
+            return 1 if defined $x->{server_group} && length $x->{server_group}
+                     && defined $y->{server_group} && ($x->{server_group} eq $y->{server_group});
+            return 1 if defined $x->{host} && defined $y->{host} && lc $x->{host} eq lc $y->{host}
+                     && ($x->{port} // '') eq ($y->{port} // '');
+        }
+    }
+    return 0;
+}
+
+# An alias ("same_server_as") with no credentials of its own uses its target's.
+sub _inherit_same_server_settings {
+    my ($self, $config) = @_;
+    for my $name (keys %$config) {
+        my $c = $config->{$name};
+        next unless ref $c eq 'HASH' && defined $c->{same_server_as} && length $c->{same_server_as};
+        my $t = $config->{ $self->_server_root($config, $name) };
+        next unless ref $t eq 'HASH' && $t != $c;
+        for my $k (qw(username password database db_type port)) {
+            $c->{$k} = $t->{$k} if (!defined $c->{$k} || $c->{$k} eq '') && defined $t->{$k};
+        }
+    }
+    return $config;
+}
+
+# Pure planning step (no network): which connections may be tried, in order.
+# Returns { primary => name|undef, eligible => [names], rejected => [{name,reason}] }
+sub plan_candidates {
+    my ($self, $config, $database_name) = @_;
+    my (@valid, @rejected);
+    my @matching = sort {
+        ($config->{$a}{priority} // 999) <=> ($config->{$b}{priority} // 999) || $a cmp $b
+    } grep {
+        my $c = $config->{$_};
+        !/^_/ && ref $c eq 'HASH' && defined $c->{database} && $c->{database} eq $database_name
+            && ($c->{db_type} // '') !~ /^sqlite$/i
     } keys %$config;
 
-    @matching_connections = sort {
-        ($config->{$a}{priority} // 999) <=> ($config->{$b}{priority} // 999)
-    } @matching_connections;
-    
-    $self->logging->log_with_details(undef, 'debug', __FILE__, __LINE__, 'select_connection',
-        "RemoteDB Connection Selection for '$database_name' - candidates: " .
-        join(', ', map { "$_ (p" . ($config->{$_}{priority}//999) . ")" } @matching_connections));
+    for my $name (@matching) {
+        my $c = $config->{$name};
+        my $reason;
+        if    ($self->_is_disabled($c))                                   { $reason = 'disabled (discontinued or switched off in config)' }
+        elsif (!$c->{db_type} || $c->{db_type} !~ /^(mysql|mariadb|postgresql|postgres|pg)$/i) { $reason = 'Invalid db_type' }
+        elsif (!$c->{host} || $c->{host} =~ /^(YOUR_|PLACEHOLDER|EXAMPLE)/i) { $reason = 'Host is placeholder or missing' }
+        elsif ($c->{database} =~ /^(YOUR_|PLACEHOLDER|EXAMPLE)/i)         { $reason = 'Database name is placeholder or missing' }
+        if (defined $reason) { push @rejected, { name => $name, reason => $reason }; next }
+        push @valid, $name;
+    }
 
+    my $primary = $valid[0];
+    my @eligible;
+    for my $name (@valid) {
+        if (!defined $primary || $self->_same_server($config, $primary, $name)) {
+            push @eligible, $name;
+        } else {
+            my $c = $config->{$name};
+            my $p = $config->{$primary};
+            push @rejected, { name => $name, reason => sprintf(
+                'different server (%s:%s) than primary %s (%s:%s); fallback only allowed to the same server (set same_server_as to override)',
+                $c->{host} // '?', $c->{port} // '?', $primary, $p->{host} // '?', $p->{port} // '?') };
+        }
+    }
+    return { primary => $primary, eligible => \@eligible, rejected => \@rejected };
+}
+
+# Text for an admin banner when the connection in use is not the primary; undef when all is normal.
+sub selection_warning {
+    my ($class, $database_name) = @_;
+    my $s = $SELECTION{$database_name} or return undef;
+    return undef if $s->{is_primary};
+    return sprintf("Database '%s' is NOT on its primary connection. In use: %s (%s:%s%s). Primary: %s (%s:%s) did not answer at startup.",
+        $database_name, $s->{name}, $s->{host}, $s->{port}, ($s->{network} ? ", $s->{network}" : ''),
+        $s->{primary}, $s->{primary_host}, $s->{primary_port});
+}
+
+sub select_connection {
+    my ($self, $database_name) = @_;
+
+    $self->_load_config();
+    my $config = $self->config;
+    $self->_inherit_same_server_settings($config);
+
+    my $plan = $self->plan_candidates($config, $database_name);
     my @failed_attempts;
-    
-    foreach my $conn_name (@matching_connections) {
+
+    $self->logging->log_with_details(undef, 'debug', __FILE__, __LINE__, 'select_connection',
+        "RemoteDB Connection Selection for '$database_name' - primary: " . ($plan->{primary} // 'none') .
+        "; eligible: " . join(', ', map { "$_ (p" . ($config->{$_}{priority}//999) . ")" } @{$plan->{eligible}}));
+    for my $r (@{$plan->{rejected}}) {
+        $self->logging->log_with_details(undef, 'warn', __FILE__, __LINE__, 'select_connection',
+            "Not eligible for '$database_name': $r->{name}: $r->{reason}");
+    }
+
+    foreach my $conn_name (@{$plan->{eligible}}) {
         my $conn = $config->{$conn_name};
         my $host = $conn->{host} || 'N/A';
         my $port = $conn->{port} || 'N/A';
 
-        my $skip = 0;
-        my $skip_reason = '';
-        
-        # Application data is MariaDB (or Postgres where configured). SQLite is
-        # not a database in this system; an empty file would pass a connect test.
-        if (($conn->{db_type} // '') =~ /^sqlite$/i) {
-            $skip = 1;
-            $skip_reason = "SQLite is not an application database";
-        }
-        # Accept mysql/mariadb AND postgresql/postgres/pg (SCPG-REMOTEDB /
-        # todo #2325). get_connection already builds dbi:Pg for postgresql.
-        if (!$skip && (!$conn->{db_type} || $conn->{db_type} !~ /^(mysql|mariadb|postgresql|postgres|pg)$/i)) {
-            $skip = 1;
-            $skip_reason = "Invalid db_type";
-        }
-        if ($conn->{db_type} !~ /^sqlite$/i && (!$conn->{host} || $conn->{host} =~ /^(YOUR_|PLACEHOLDER|EXAMPLE)/i)) {
-            $skip = 1;
-            $skip_reason = "Host is placeholder or missing";
-        }
-        if ($conn->{db_type} !~ /^sqlite$/i && (!$conn->{database} || $conn->{database} =~ /^(YOUR_|PLACEHOLDER|EXAMPLE)/i)) {
-            $skip = 1;
-            $skip_reason = "Database name is placeholder or missing";
-        }
-        
-        if ($skip) {
-            my $priority = $conn->{priority} // 999;
-            $self->logging->log_with_details(undef, 'debug', __FILE__, __LINE__, 'select_connection',
-                "Skipping Priority $priority ($conn_name): $skip_reason");
-            next;
-        }
-
         $self->logging->log_with_details(undef, 'debug', __FILE__, __LINE__, 'select_connection',
             "Attempting Priority " . ($conn->{priority} // 999) . " ($conn_name): $host:$port");
-        
+
         if ($self->test_connection($conn_name)) {
             my $connection_info = {
                 connection_name => $conn_name,
                 config => $conn,
                 database_name => $database_name,
             };
-            
             $self->selected_connection->{$database_name} = $connection_info;
-            
-            $self->logging->log_with_details(undef, 'info', __FILE__, __LINE__, 'select_connection',
-                "SUCCESS: Selected connection '$conn_name' (Priority " . ($conn->{priority} // 999) . ") for database '$database_name'");
-            
-            return $connection_info;
-        } else {
-            push @failed_attempts, {
-                connection_name => $conn_name,
-                priority => $conn->{priority} // 999,
-                reason => "Connection test failed"
+
+            my $is_primary = ($conn_name eq $plan->{primary}) ? 1 : 0;
+            my $pc = $config->{ $plan->{primary} };
+            $SELECTION{$database_name} = {
+                name => $conn_name, host => $host, port => $port, network => $conn->{network},
+                is_primary => $is_primary, primary => $plan->{primary},
+                primary_host => $pc->{host}, primary_port => $pc->{port}, selected_at => time(),
             };
+            if ($is_primary) {
+                $self->logging->log_with_details(undef, 'info', __FILE__, __LINE__, 'select_connection',
+                    "SUCCESS: Selected connection '$conn_name' (Priority " . ($conn->{priority} // 999) . ") for database '$database_name'");
+            } else {
+                $self->logging->log_with_details(undef, 'error', __FILE__, __LINE__, 'select_connection',
+                    "FALLBACK ACTIVE for '$database_name': primary '$plan->{primary}' ($pc->{host}:$pc->{port}) did not answer; "
+                  . "using '$conn_name' ($host:$port), the same server reached another way.");
+            }
+            return $connection_info;
         }
+        push @failed_attempts, {
+            connection_name => $conn_name,
+            priority => $conn->{priority} // 999,
+            reason => "Connection test failed ($host:$port)",
+        };
     }
 
     my $error_msg = "Failed to find working connection for database '$database_name'. Attempted:\n";
     foreach my $attempt (@failed_attempts) {
         $error_msg .= "  Priority " . $attempt->{priority} . " ($attempt->{connection_name}): $attempt->{reason}\n";
     }
+    $error_msg .= "Refused (not the same server as primary '" . ($plan->{primary} // 'none') . "'): "
+        . join(', ', map { $_->{name} } grep { $_->{reason} =~ /^different server/ } @{$plan->{rejected}}) . "\n"
+        if grep { $_->{reason} =~ /^different server/ } @{$plan->{rejected}};
     $error_msg .= "No valid connections available for '$database_name'";
-    
+
     $self->logging->log_with_details(undef, 'error', __FILE__, __LINE__, 'select_connection', $error_msg);
     die $error_msg;
 }
@@ -565,7 +664,7 @@ sub select_connection_with_preference {
         $self->_load_config();
         my $config = $self->config;
         
-        if (exists $config->{$preferred}) {
+        if (exists $config->{$preferred} && !$self->_is_disabled($config->{$preferred})) {
             $self->logging->log_with_details($c, 'info', __FILE__, __LINE__, 'select_connection_with_preference',
                 "Using user preferred connection '$preferred' for database '$database_name'");
             

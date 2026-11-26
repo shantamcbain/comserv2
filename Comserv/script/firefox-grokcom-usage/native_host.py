@@ -56,14 +56,18 @@ def should_write(new, written, now, seen=None):
     """written: [(at, value), ...] oldest->newest; seen: values posted (written
     or not) as [(at, value)]. Pure. A lower value is skipped while any higher one
     was seen in the last DROP_S (stale second tab); real drops (weekly reset)
-    show on every tab, so they get through after DROP_S."""
+    show on every tab, so they get through after DROP_S. The same value is
+    re-appended when the last write is older than BOT_HEARTBEAT_S so the
+    pacing monitor gets a fresh timestamp."""
     if not isinstance(new, (int, float)):
         return False
     pool = list(written or []) + list(seen or [])
     if any(now - t < DROP_S and float(v) > float(new) for (t, v) in pool):
         return False
     if written and float(written[-1][1]) == float(new):
-        return False
+        # Nov 24 2026: BOT_HEARTBEAT_S was unused, so a stuck 67% never
+        # refreshed the jsonl timestamp and pacing treated it as stale/100%.
+        return (now - int(written[-1][0])) >= BOT_HEARTBEAT_S
     return True
 
 

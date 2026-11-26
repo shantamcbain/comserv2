@@ -922,99 +922,40 @@ sub system_shell_terminal :Path('/admin/system-shell-terminal') :Args(0) {
     $coding->_terminal_relay_child($io, $shell_env);
 }
 
+# Prefetch markers a browser sends: Sec-Purpose (Chrome/Edge, Firefox 115+),
+# Purpose (older Chrome/Safari), X-Moz (older Firefox).
+sub _request_purpose {
+    my ($self, $c) = @_;
+    my @v = grep { defined && length } map { scalar $c->req->header($_) } qw(Sec-Purpose Purpose X-Moz);
+    return join(' ', @v);
+}
+
 sub index :Path :Args(0) {
     my ($self, $c) = @_;
-    my $t0 = Time::HiRes::time();
-    my $step = sub { my $label = shift; $self->logging->log_with_details($c, 'info', __FILE__, __LINE__, 'index_timing', sprintf("%s: +%.2fs", $label, Time::HiRes::time() - $t0)); };
-    # Report this server's metrics (throttled) so infrastructure cards populate
-    eval { Comserv::Util::HardwareAgent->report_if_due($c, 300) };
-    $step->('hardware_report');
+    # Who asked for /admin? Shanta often had not opened it (Nov 25 2026): log
+    # referer, user agent and the browser's prefetch flag on every hit.
+    my $purpose = $self->_request_purpose($c);
+    $self->logging->log_with_details($c, 'info', __FILE__, __LINE__, 'index',
+        sprintf('Admin index request: referer=%s ua=%s purpose=%s',
+            ($c->req->referer // '-'), substr($c->req->user_agent // '-', 0, 160), ($purpose || '-')));
+    # Browser prefetch/prerender (hover, address-bar autocomplete): answer 204
+    # without the dashboard work; the real visit loads the page normally.
+    if ($purpose =~ /prefetch|prerender/i) {
+        $c->response->status(204);
+        $c->response->body('');
+        return;
+    }
 
-    # The two heavy / slow dashboard queries (remote-server hardware metrics scan
-    # and the per-request `git fetch` for software status) are served by
-    # Comserv::Util::AdminDashboard, which caches them per-worker. That kills the
-    # ~50s hardware_metrics full-scan that previously ran on every /admin load.
-    # The lighter queries (system stats, activity, notifications) stay in this
-    # controller. See Comserv::Util::AdminDashboard.
-    my $dash = Comserv::Util::AdminDashboard->new;
-
-    # Get system stats
-    my $stats = $self->get_system_stats($c);
-    $step->('system_stats');
-
-    # Remote server stats (the ~50s hardware_metrics scan) are NO LONGER computed
-    # here — they are lazy-loaded on first expand via /admin/api/card/remote_servers
-    # (cached per-worker in Comserv::Util::AdminDashboard). This keeps the initial
-    # /admin page load fast; the heavy query only runs when the card is opened.
-    my $remote_servers = [];   # placeholder; lazy card fills it via AJAX
-
-    # Get recent user activity
-    my $recent_activity = $self->get_recent_activity($c);
-    $step->('recent_activity');
-
-    # Get system notifications
-    my $notifications = $self->get_system_notifications($c);
-    $step->('notifications');
-
-    # Use the standard debug message system
     if ($c->session->{debug_mode}) {
         $c->stash->{debug_msg} = [] unless ref($c->stash->{debug_msg}) eq 'ARRAY';
         push @{$c->stash->{debug_msg}}, "Admin controller index view - Template: admin/index.tt";
     }
-    
-    my $pending_hosting = 0;
-    my $pending_hosting_sites = [];
-    my $outstanding_invoices = [];
-    eval {
-        my $site_name = $c->stash->{SiteName} || $c->session->{SiteName} || '';
-        if (lc($site_name) eq 'csc') {
-            my @pending = $c->model('DBEncy')->resultset('Accounting::HostingAccount')->search(
-                { status => 'pending' },
-                { order_by => { -asc => 'sitename' } }
-            )->all;
-            $pending_hosting = scalar @pending;
-            $pending_hosting_sites = \@pending;
-        } else {
-            my @inv = $c->model('DBEncy')->resultset('Accounting::InventorySupplierInvoice')->search(
-                { sitename => $site_name, status => 'outstanding' },
-                { join => 'supplier', prefetch => 'supplier', order_by => { -asc => 'me.due_date' } }
-            )->all;
-            $outstanding_invoices = \@inv;
-        }
-    };
-    if ($@) {
-        $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__, 'index',
-            "Outstanding invoices query error: $@");
-    }
 
-    my $helpdesk_open_tickets = [];
-    my $helpdesk_open_count   = 0;
-    eval {
-        my $site_name = $c->stash->{SiteName} || $c->session->{SiteName} || '';
-        my $is_csc    = lc($site_name) eq 'csc';
-        my %hd_where  = (status => [qw(open in_progress)]);
-        $hd_where{site_name} = $site_name unless $is_csc;
-        my @hd_tickets = $c->model('DBEncy')->resultset('SupportTicket')->search(
-            \%hd_where,
-            { order_by => [{ -desc => 'me.created_at' }], rows => 10 }
-        )->all;
-        $helpdesk_open_count   = $is_csc
-            ? $c->model('DBEncy')->resultset('SupportTicket')->search({ status => [qw(open in_progress)] })->count
-            : scalar @hd_tickets;
-        $helpdesk_open_tickets = \@hd_tickets;
-    };
-    if ($@) {
-        $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__, 'index',
-            "HelpDesk ticket query error: $@");
-    }
-
-    my $software_status = $self->_get_software_status($c);
-
+    # Navigation shell only: all heavy queries, git fetch, disk/uptime probes,
+    # DB secret scans, invoices, tickets, notifications and activity are
+    # lazy-loaded per collapsed container via /admin/api/card/<section>.
     my $site_name_idx = $c->stash->{SiteName} || $c->session->{SiteName} || '';
     my $is_csc        = (lc($site_name_idx) eq 'csc') ? 1 : 0;
-    my $db_user_info  = $self->_db_user_info($c);
-    # Opt-in only: CSC must enable the accounting site module like every other
-    # SiteName. A row that exists but is disabled is not opted in.
     my $has_accounting = 0;
     eval {
         $has_accounting = $c->model('DBEncy')->resultset('SiteModule')->search({
@@ -1029,30 +970,18 @@ sub index :Path :Args(0) {
     }
 
     $c->stash(
-        template              => 'admin/index.tt',
-        stats                 => $stats,
-        remote_servers        => $remote_servers,
-        recent_activity       => $recent_activity,
-        notifications         => $notifications,
-        pending_hosting        => $pending_hosting,
-        pending_hosting_sites  => $pending_hosting_sites,
-        outstanding_invoices   => $outstanding_invoices,
-        helpdesk_open_tickets  => $helpdesk_open_tickets,
-        helpdesk_open_count    => $helpdesk_open_count,
-        software_status        => $software_status,
-        is_csc                 => $is_csc,
-        has_accounting         => $has_accounting,
-        db_user_info           => $db_user_info,
+        template       => 'admin/index.tt',
+        is_csc         => $is_csc,
+        has_accounting => $has_accounting,
+        lazy_dashboard => 1,
     );
-    
+
     $self->logging->log_with_details($c, 'info', __FILE__, __LINE__, 'index',
         "Completed Admin index action");
 }
 
 # Lazy-load endpoint for the Infrastructure Servers card. Returns the rendered
-# card body HTML so admin-dashboard.js can inject it on first expand (and cache
-# it in sessionStorage). The heavy hardware_metrics query is served (cached
-# per-worker) by Comserv::Util::AdminDashboard.
+# card body HTML so admin-dashboard.js can inject it on first expand.
 sub api_card_remote_servers :Path('/admin/api/card/remote_servers') :Args(0) {
     my ($self, $c) = @_;
 
@@ -1065,9 +994,287 @@ sub api_card_remote_servers :Path('/admin/api/card/remote_servers') :Args(0) {
 
     my $dash = Comserv::Util::AdminDashboard->new;
     $c->stash(remote_servers => $dash->remote_server_stats($c));
-    $c->stash(stats         => $self->get_system_stats($c));
-    $c->stash(template      => 'admin/partials/remote_server_stats.tt');
+    $c->stash(stats          => $self->get_system_stats($c));
+    $c->stash(template       => 'admin/partials/remote_server_stats.tt');
     $c->forward('View::TT');
+}
+
+sub _html_esc {
+    my ($s) = @_;
+    require HTML::Entities;
+    return HTML::Entities::encode_entities(defined $s ? "$s" : '', '<>&"\'');
+}
+
+# Per-section lazy-load endpoints for the Admin Dashboard. Each container loads
+# its own details on first expand and caches the result in the page.
+sub api_card_section :Path('/admin/api/card') :Args(1) {
+    my ($self, $c, $section) = @_;
+
+    my $admin_auth = Comserv::Util::AdminAuth->new();
+    unless ($admin_auth->check_admin_access($c, 'admin_dashboard')) {
+        $c->response->status(403);
+        $c->response->content_type('text/plain; charset=utf-8');
+        $c->response->body('Access denied');
+        return;
+    }
+
+    $section //= '';
+    my $site_name = $c->stash->{SiteName} || $c->session->{SiteName} || '';
+    my $is_csc    = (lc($site_name) eq 'csc') ? 1 : 0;
+    my $html;
+
+    if ($section eq 'pending_hosting') {
+        if (!$is_csc) {
+            $html = '<p class="doc-muted">CSC admin only.</p>';
+        } else {
+            my @pending;
+            eval {
+                @pending = $c->model('DBEncy')->resultset('Accounting::HostingAccount')->search(
+                    { status => 'pending' },
+                    { order_by => { -asc => 'sitename' } }
+                )->all;
+            };
+            if ($@) {
+                $html = '<div class="stat-panel-error">Error loading pending hosting: ' . _html_esc($@) . '</div>';
+            } elsif (!@pending) {
+                $html = '<p class="msg-success">&#10003; No pending hosting registrations.</p>';
+            } else {
+                my $n = scalar @pending;
+                my $tags = join(' ', map { '<span class="banner-hosting-tag">' . _html_esc($_->sitename) . '</span>' } @pending);
+                my $url  = _html_esc($c->uri_for('/admin/site_provisioning'));
+                my $pl   = $n > 1 ? 's' : '';
+                my $verb = $n == 1 ? 'has' : 'have';
+                my $be   = $n == 1 ? 'is'  : 'are';
+                $html = qq{<div class="banner-hosting"><div>}
+                      . qq{<strong class="banner-hosting-title">&#9888; $n Hosting Registration$pl Awaiting Approval</strong>}
+                      . qq{<div class="banner-hosting-text">$tags $verb submitted a CSC hosting registration request and $be waiting for your approval.</div>}
+                      . qq{</div><a href="$url" class="banner-hosting-link">Review &amp; Provision &rarr;</a></div>};
+            }
+        }
+    } elsif ($section eq 'outstanding_invoices') {
+        if ($is_csc) {
+            $html = '<p class="doc-muted">Site supplier invoices apply to non-CSC sites.</p>';
+        } else {
+            my @inv;
+            eval {
+                @inv = $c->model('DBEncy')->resultset('Accounting::InventorySupplierInvoice')->search(
+                    { sitename => $site_name, status => 'outstanding' },
+                    { join => 'supplier', prefetch => 'supplier', order_by => { -asc => 'me.due_date' } }
+                )->all;
+            };
+            if ($@) {
+                $html = '<div class="stat-panel-error">Error loading invoices: ' . _html_esc($@) . '</div>';
+            } elsif (!@inv) {
+                $html = '<p class="msg-success">&#10003; No outstanding invoices.</p>';
+            } else {
+                $html = join('', map {
+                    my $num   = _html_esc($_->invoice_number);
+                    my $sup   = _html_esc(eval { $_->supplier->name } || 'Unknown');
+                    my $tot   = _html_esc($_->total_amount);
+                    my $due   = _html_esc($_->due_date);
+                    my $notes = $_->notes ? '<br><small>' . _html_esc($_->notes) . '</small>' : '';
+                    my $url   = _html_esc($c->uri_for('/Inventory/invoice/view/' . $_->id));
+                    qq{<div class="banner-invoice"><div><strong class="banner-invoice-title">&#128179; Invoice Due: $num</strong>}
+                    . qq{<div class="banner-invoice-text">From <strong>$sup</strong> &mdash; CAD $tot ($tot pts) &mdash; Due $due$notes</div>}
+                    . qq{</div><a href="$url" class="banner-invoice-link">View &amp; Pay &rarr;</a></div>};
+                } @inv);
+            }
+        }
+    } elsif ($section eq 'notifications') {
+        my $notes = eval { $self->get_system_notifications($c) };
+        if ($@) {
+            $html = '<div class="stat-panel-error">Error loading notifications: ' . _html_esc($@) . '</div>';
+        } elsif (!$notes || !@$notes) {
+            $html = '<p class="msg-success">&#10003; No active system notifications.</p>';
+        } else {
+            $html = join('', map {
+                my $t   = $_->{type} || 'info';
+                my $ico = $t eq 'danger' ? '&#9888; ' : $t eq 'success' ? '&#10003; ' : '&#9432; ';
+                my $msg = _html_esc($_->{message});
+                my $lnk = $_->{link} ? '<a href="' . _html_esc($_->{link}) . '" class="banner-hosting-link">Open &rarr;</a>' : '';
+                '<div class="banner-hosting" data-notify-level="' . _html_esc($t) . '">'
+                . "<div><strong class=\"banner-hosting-title\">$ico$msg</strong></div>$lnk</div>";
+            } @$notes);
+        }
+    } elsif ($section eq 'software_status') {
+        if (!$is_csc) {
+            $html = '<p class="doc-muted">CSC admin only.</p>';
+        } else {
+            my $sw = eval { $self->_get_software_status($c) };
+            if ($@ || !$sw) {
+                $html = '<div class="stat-panel-error">Software status unavailable' . ($@ ? ': ' . _html_esc($@) : '') . '</div>';
+            } else {
+                my $gs      = $sw->{git_status} || {};
+                my $ahead   = ($gs->{commits_ahead}  || 0) + 0;
+                my $behind  = ($gs->{commits_behind} || 0) + 0;
+                my $git_url = _html_esc($c->uri_for('/admin/git'));
+                my @parts;
+                if ($ahead > 0) {
+                    my $pl = $ahead == 1 ? '' : 's';
+                    push @parts, qq{<div class="push-banner-wrapper"><a href="$git_url" class="push-banner">}
+                               . qq{<i class="fas fa-upload"></i> Push $ahead commit$pl to remote</a></div>};
+                }
+                if (%$gs) {
+                    my @spans = ('<span><i class="fas fa-code-branch"></i> ' . _html_esc($gs->{current_branch} || 'Unknown') . '</span>');
+                    push @spans, '<span><i class="fas fa-link"></i> tracking ' . _html_esc($gs->{upstream_ref}) . '</span>' if $gs->{upstream_ref};
+                    push @spans, '<span><i class="fas fa-clock"></i> ' . _html_esc($gs->{last_commit} || 'No commits') . '</span>';
+                    if ($ahead > 0) {
+                        my $pl = $ahead == 1 ? '' : 's';
+                        push @spans, qq{<span class="section-info-warn"><i class="fas fa-upload"></i> $ahead unpushed commit$pl</span>};
+                    }
+                    if ($behind > 0) {
+                        push @spans, qq{<span class="section-info-warn"><i class="fas fa-exclamation-triangle"></i> $behind behind remote</span>};
+                    }
+                    if ($gs->{has_uncommitted_changes}) {
+                        push @spans, '<span class="section-info-warn"><i class="fas fa-pencil-alt"></i> Uncommitted changes</span>';
+                    }
+                    push @parts, '<div class="section-info">' . join(' &bull; ', @spans) . '</div>';
+                    my $unp = $gs->{unpushed_commits};
+                    if ($ahead > 0 && ref($unp) eq 'ARRAY' && @$unp) {
+                        my $codes = join(' ', map { '<code class="code-inline">' . _html_esc($_) . '</code>' } @$unp);
+                        my $more  = $ahead > scalar(@$unp) ? ' <span>&hellip;and ' . ($ahead - scalar(@$unp)) . ' more</span>' : '';
+                        push @parts, qq{<div class="section-info unpushed-info"><strong>Unpushed:</strong> $codes$more</div>};
+                    }
+                }
+                my $recs = $sw->{recommendations};
+                if (ref($recs) eq 'ARRAY' && @$recs) {
+                    my $lis = join('', map {
+                        my $ico = _html_esc($_->{icon} || 'fas fa-info-circle');
+                        my $msg = _html_esc($_->{message});
+                        my $lnk = $_->{link} ? ' &mdash; <a href="' . _html_esc($_->{link}) . '">' . _html_esc($_->{action} || 'Open') . '</a>' : '';
+                        qq{<li><i class="$ico"></i> $msg$lnk</li>};
+                    } @$recs);
+                    push @parts, qq{<ul class="section-recommendations">$lis</ul>};
+                }
+                $html = @parts ? join("\n", @parts) : '<p class="doc-muted">Repository up to date.</p>';
+            }
+        }
+    } elsif ($section eq 'db_user_info') {
+        if (!$is_csc) {
+            $html = '<p class="doc-muted">CSC admin only.</p>';
+        } else {
+            my $info  = $self->_db_user_info($c);
+            my $cur   = $info->{current_user} || 'unknown';
+            my $auth  = $info->{auth_source} ? '<span class="db-user-meta">(' . _html_esc($info->{auth_source}) . ')</span> ' : '';
+            my $hp    = _html_esc($info->{host} || '') . ($info->{port} ? ':' . _html_esc($info->{port}) : '') . '/' . _html_esc($info->{database} || '');
+            my $opts  = join('', map {
+                my $sel = ($_ eq $cur) ? ' selected' : '';
+                my $lbl = _html_esc($_) . ($_ eq $cur ? ' (current)' : '');
+                '<option value="' . _html_esc($_) . "\"$sel>$lbl</option>";
+            } sort @{ $info->{known_users} || [] });
+            my $ret_to = _html_esc($c->uri_for('/admin'));
+            $html = qq{<div class="admin-db-user-switcher">}
+                  . qq{<h4><i class="fas fa-user-cog"></i> Connected DB user</h4>}
+                  . qq{<p class="db-user-current"><strong>Current:</strong> } . _html_esc($cur) . qq{ $auth}
+                  . qq{<span class="db-user-meta">on $hp</span></p>}
+                  . qq{<form method="POST" action="/api/db/switch_user" class="db-user-form">}
+                  . qq{<input type="hidden" name="return_to" value="$ret_to">}
+                  . qq{<div class="db-user-field"><label for="db_user_select">Switch to</label>}
+                  . qq{<select id="db_user_select" name="user" required>$opts</select></div>}
+                  . qq{<div class="db-user-actions"><button type="submit" class="btn btn-primary"><i class="fas fa-exchange-alt"></i> Switch user</button></div>}
+                  . qq{<div id="db-user-result" class="db-user-result" style="display:none;"></div></form></div>};
+        }
+    } elsif ($section eq 'helpdesk_tickets') {
+        my (@tickets, $count);
+        eval {
+            my %where = (status => [qw(open in_progress)]);
+            $where{site_name} = $site_name unless $is_csc;
+            @tickets = $c->model('DBEncy')->resultset('SupportTicket')->search(
+                \%where, { order_by => [{ -desc => 'me.created_at' }], rows => 10 }
+            )->all;
+            $count = $is_csc
+                ? $c->model('DBEncy')->resultset('SupportTicket')->search({ status => [qw(open in_progress)] })->count
+                : scalar @tickets;
+        };
+        if ($@) {
+            $html = '<div class="stat-panel-error">Error loading HelpDesk tickets: ' . _html_esc($@) . '</div>';
+        } elsif (!@tickets) {
+            $html = '<p class="msg-success">&#10003; No open tickets.</p>';
+        } else {
+            my $rows = join('', map {
+                my $num  = _html_esc($_->ticket_number);
+                my $url  = _html_esc($c->uri_for('/HelpDesk/ticket/view/' . $_->ticket_number));
+                my $sub  = $_->subject // '';
+                $sub     = substr($sub, 0, 50) . '...' if length($sub) > 50;
+                my $prio = $_->priority || 'medium';
+                my $pcls = $prio eq 'critical' ? 'critical' : $prio eq 'high' ? 'high' : 'medium';
+                qq{<tr><td class="ticket-subject-mono"><a href="$url">$num</a></td>}
+                . '<td>' . _html_esc($sub) . '</td>'
+                . '<td>' . _html_esc($_->site_name) . '</td>'
+                . qq{<td><span class="ticket-priority-$pcls">} . _html_esc($prio) . '</span></td>'
+                . '<td class="date-muted">' . _html_esc($_->created_at) . '</td></tr>';
+            } @tickets);
+            $html = qq{<p class="doc-muted">Showing latest } . scalar(@tickets) . qq{ of $count open ticket(s).</p>}
+                  . qq{<table class="table-tickets"><thead><tr><th>Ticket</th><th>Subject</th><th>Site</th><th>Priority</th><th>Created</th></tr></thead>}
+                  . qq{<tbody>$rows</tbody></table>};
+        }
+    } elsif ($section eq 'hardware_report') {
+        my $stored = eval { Comserv::Util::HardwareAgent->report_if_due($c, 300) };
+        if ($@) {
+            $html = '<div class="stat-panel-error">Hardware report error: ' . _html_esc($@) . '</div>';
+        } else {
+            my $n   = defined $stored ? ($stored + 0) : 0;
+            my $url = _html_esc($c->uri_for('/admin/hardware_monitor'));
+            my $msg = $n > 0
+                ? "Collected and stored $n hardware metrics for this node."
+                : 'Hardware agent metrics are up to date (throttled within 5 min window).';
+            $html = qq{<p class="msg-success">&#10003; $msg</p>}
+                  . qq{<p><a href="$url" class="admin-link"><i class="fas fa-microchip"></i> <span>Open Hardware Monitor</span></a></p>};
+        }
+    } elsif ($section eq 'system_stats') {
+        my $st = eval { $self->get_system_stats($c) };
+        if ($@ || !$st) {
+            $html = '<div class="stat-panel-error">System stats error: ' . _html_esc($@ || 'unavailable') . '</div>';
+        } else {
+            my $u_url = _html_esc($c->uri_for('/admin/users'));
+            my $f_url = _html_esc($c->uri_for('/file/list'));
+            my $d_url = _html_esc($c->uri_for('/admin/hardware_monitor/disk_health'));
+            my $s_url = _html_esc($c->uri_for('/admin/system_info'));
+            my $dlvl  = _html_esc($st->{disk_level} || 'ok');
+            my $dpct  = ($st->{disk_pct} || 0) + 0;
+            my $dbar  = $dpct > 0
+                ? qq{<div class="stat-bar-wrap"><div class="stat-bar stat-bar-$dlvl" style="width:${dpct}%"></div></div>}
+                . '<div class="stat-sub-detail">' . _html_esc($st->{disk_used}) . ' / ' . _html_esc($st->{disk_total}) . '</div>'
+                : '';
+            my $nlvl = _html_esc($st->{nfs_level} || 'ok');
+            my $npct = ($st->{nfs_pct} || 0) + 0;
+            my $nblk = $npct > 0
+                ? qq{<div class="stat-value stat-disk-$nlvl">${npct}%</div>}
+                . qq{<div class="stat-bar-wrap"><div class="stat-bar stat-bar-$nlvl" style="width:${npct}%"></div></div>}
+                . '<div class="stat-sub-detail">' . _html_esc($st->{nfs_used}) . ' / ' . _html_esc($st->{nfs_total}) . '</div>'
+                : $st->{nfs_same_device} ? '<div class="stat-value stat-value-small">local bind<br>not NFS</div>'
+                : $st->{nfs_blended}     ? '<div class="stat-value stat-value-small">not mounted<br>separately</div>'
+                :                          '<div class="stat-value">&mdash;</div>';
+            $html = '<div class="stats-grid">'
+                  . qq{<a href="$u_url" class="stat-item stat-item-link"><div class="stat-value">} . ($st->{active_user_count}||0) . ' <span class="stat-sub">/ ' . ($st->{user_count}||0) . '</span></div><div class="stat-label">Active / Total Users</div></a>'
+                  . qq{<a href="$f_url" class="stat-item stat-item-link"><div class="stat-value">} . ($st->{file_count}||0) . '</div><div class="stat-label">Files in Database</div></a>'
+                  . qq{<a href="$d_url" class="stat-item stat-item-link"><div class="stat-value stat-disk-$dlvl">} . _html_esc($st->{disk_usage} || 'Unknown') . qq{</div>$dbar<div class="stat-label">App Server Disk</div></a>}
+                  . qq{<a href="$d_url" class="stat-item stat-item-link">${nblk}<div class="stat-label">NFS Storage</div></a>}
+                  . qq{<a href="$s_url" class="stat-item stat-item-link"><div class="stat-value stat-value-uptime">} . _html_esc($st->{uptime} || 'Unknown') . '</div><div class="stat-label">System Uptime</div></a>'
+                  . '</div>';
+        }
+    } elsif ($section eq 'recent_activity') {
+        my $act = eval { $self->get_recent_activity($c) };
+        if ($@) {
+            $html = '<div class="stat-panel-error">Error loading recent activity: ' . _html_esc($@) . '</div>';
+        } elsif (!$act || !@$act) {
+            $html = '<p class="doc-muted">No recent activity recorded.</p>';
+        } else {
+            my $rows = join('', map {
+                '<tr><td>' . _html_esc($_->{type}) . '</td><td>' . _html_esc($_->{user}) . '</td>'
+                . '<td class="date-muted">' . _html_esc($_->{time}) . '</td><td>' . _html_esc($_->{details}) . '</td></tr>';
+            } @$act);
+            $html = qq{<table class="table-tickets"><thead><tr><th>Type</th><th>User</th><th>Time</th><th>Details</th></tr></thead><tbody>$rows</tbody></table>};
+        }
+    } else {
+        $c->response->status(404);
+        $c->response->content_type('text/plain; charset=utf-8');
+        $c->response->body('Unknown dashboard section');
+        return;
+    }
+
+    $c->response->content_type('text/html; charset=utf-8');
+    $c->response->body($html);
 }
 
 sub _get_software_status {

@@ -165,6 +165,52 @@ sub _context_for {
 # with a classification prompt for structured mapping. This lets the router decide
 # initial model instead of client forcing the weakest free for "analyze"/evaluation.
 # Respects agent selection (analyze/programming/documentation from editor dropdown).
+# In-process LLM-classify cache (per Starman worker). Advisory only.
+my %_LLM_CL_CACHE;
+my $_LLM_CL_TTL = 600;
+
+# Short, clearly general questions do not need a blocking Ollama generate
+# to pick a routing tier. Intent intercepts (ticket / todo / page / nav)
+# are rule-based in ChatIntent and Controller::AI2 and run before model
+# select — this skip must not swallow those prompts. Callers that already
+# know the route (Git suggest_message, editor coding agents, a user-picked
+# model) also skip via no_llm_classify / coding_ctx / user_picked.
+sub _plain_general_skip_llm {
+    my ($self, $prompt, $ctx) = @_;
+    $ctx ||= {};
+    return 1 if $ctx->{user_picked};
+    my $p = defined $prompt ? $prompt : '';
+    $p =~ s/^\s+|\s+$//g;
+    return 0 unless length $p;
+    return 0 if length $p > 160;
+    require Comserv::Model::AI2::ChatIntent;
+    return 0 if Comserv::Model::AI2::ChatIntent::looks_like_todo_create($p);
+    return 0 if Comserv::Model::AI2::ChatIntent::looks_like_todo_open($p);
+    return 0 if Comserv::Model::AI2::ChatIntent::looks_like_helpdesk_ticket_create($p);
+    return 0 if Comserv::Model::AI2::ChatIntent::looks_like_page_create($p);
+    return 0 if $p =~ /\b(take me to|go to|navigate to|open the|show me the page|where is the)\b/i;
+    return 0 if $p =~ /\b(implement|refactor|patch|stack trace|traceback|pull request)\b/i;
+    return 1 if length $p <= 120 && $p =~ /\?/;
+    return 1 if length $p <= 80;
+    return 0;
+}
+
+sub _apply_llm_classify_data {
+    my ($self, $tier_r, $complexity_r, $domain_r, $use_sg_r, $notes_r, $data) = @_;
+    return unless $data && ref $data eq 'HASH';
+    if (($data->{tier} // '') =~ /^(supergrok|paid|free)$/) {
+        $$tier_r = $data->{tier};
+    }
+    my %rank = (low => 1, med => 2, high => 3);
+    my $want = lc($data->{complexity} // '');
+    if ($rank{$want} && $rank{$want} > $rank{$$complexity_r // 'med'}) {
+        $$complexity_r = $want;
+    }
+    $$domain_r = $data->{domain} if $data->{domain};
+    $$use_sg_r = $data->{use_sg} ? 1 : 0 if exists $data->{use_sg};
+    return;
+}
+
 sub classify_prompt_for_routing {
     my ($self, $c, $prompt, %ctx) = @_;
     my $p = lc($prompt // '');
@@ -314,16 +360,29 @@ sub classify_prompt_for_routing {
     # 125s of Ollama generate used to be spent here on an editor Send.
     require Comserv::Model::AI2::ModelPick;
     my $coding_ctx = Comserv::Model::AI2::ModelPick->is_coding_agent($agent) ? 1 : 0;
-    if ($ctx{no_llm_classify} || $coding_ctx) {
+    my $plain_general = (!$ctx{force_llm_classify} && $self->_plain_general_skip_llm($prompt, \%ctx)) ? 1 : 0;
+    if ($ctx{no_llm_classify} || $coding_ctx || $plain_general) {
         $notes .= $coding_ctx
             ? 'llm-classify skipped (coding agent ' . $agent . '); '
-            : 'llm-classify skipped (no_llm_classify); ';
+            : $ctx{no_llm_classify}
+                ? 'llm-classify skipped (no_llm_classify); '
+                : 'llm-classify skipped (short general prompt); ';
+    } else {
+    # In-process cache: identical prompt+agent+phase should not pay another
+    # Ollama generate in the same worker (Chat.pm used to call this twice).
+    my $ckey = join("\x1f", $agent, $phase, substr($prompt || '', 0, 400));
+    my $cached = (!$ctx{force_llm_classify} && $_LLM_CL_CACHE{$ckey} && (time - $_LLM_CL_CACHE{$ckey}{at}) < $_LLM_CL_TTL)
+        ? $_LLM_CL_CACHE{$ckey} : undef;
+    if ($cached) {
+        $self->_apply_llm_classify_data(\$tier, \$complexity, \$domain, \$use_sg, \$notes, $cached);
+        $notes .= 'llm-classify cache hit; ';
     } else {
     eval {
-        # Hard 5s ceiling: the classifier is advisory, the caller is not willing
-        # to wait minutes for it (todo #2564).
-        local $SIG{ALRM} = sub { die "classify timeout after 5s\n" };
-        alarm 5;
+        # Hard 2s ceiling: the classifier is advisory. The old 5s alarm still
+        # let a successful local generate cost ~5s (Nov 24 suggest_message
+        # ollama_classify_chat=4981ms). Safe default is the rule-based verdict.
+        local $SIG{ALRM} = sub { die "classify timeout after 2s\n" };
+        alarm 2;
         my $ollama = $c->model('AI2::Provider::Ollama');
         my ($host, $port) = $ollama->resolve_host($c) if $ollama && $ollama->can('resolve_host');
         $mark->('ollama_resolve');
@@ -350,7 +409,7 @@ sub classify_prompt_for_routing {
                 my $resp = $ollama->chat($c, messages => [
                     {role=>'system', content=>'You are a fast request classifier. Output only JSON.'},
                     {role=>'user', content=>$classify_prompt}
-                ], model => $clf_model, host=>$host, port=>$port);
+                ], model => $clf_model, host=>$host, port=>$port, timeout => 2);
                 alarm 0;   # classifier answered (or died) — never let the alarm fire later
                 $mark->('ollama_classify_chat');
                 if ($resp && $resp->{success} && $resp->{response}) {
@@ -376,6 +435,10 @@ sub classify_prompt_for_routing {
                         $use_sg = $data->{use_supergrok} ? 1 : 0;
                         $notes .= 'llm-classified(' . ($clf_model||'local') . '); ';
                         $used_llm_classify = 1;
+                        $_LLM_CL_CACHE{$ckey} = {
+                            at => time, tier => $tier, complexity => $complexity,
+                            domain => $domain, use_sg => $use_sg,
+                        };
                     }
                 }
             }
@@ -385,7 +448,8 @@ sub classify_prompt_for_routing {
     if ($@) {
         $notes .= 'llm-classify skipped (' . substr($@,0,60) . '); ';
     }
-    }   # end else: LLM-classifier branch (skipped for coding agents / no_llm_classify)
+    }   # end cache miss
+    }   # end else: LLM-classifier branch (skipped for coding / no_llm / short general)
 
     # Keep the rule-based SuperGrok decision for editor/code work: the local
     # classifier is a routing hint for paid-vs-free, not permission to drop Grok.

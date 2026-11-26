@@ -653,6 +653,35 @@ sub build_trip_plan {
     }
     my $paused = $target ? 0 : 1;
     $target ||= { %{ (grep { $_->{ollama} } @CANDIDATES)[0] }, placeholder => 1 };
+    # Todo #2759: when the trip is an OpenRouter cap, do not keep a paid target
+    # (e.g. cap-exempt particle-1) that the enforce gate would immediately block.
+    # GuardAutoMove is Comserv/lib/Comserv/Util/AI/GuardAutoMove.pm. A failed
+    # require or a die in safe_trip_target must be logged, not swallowed: this
+    # sub is pure and has no $s, so the audit log is the only trail.
+    my $have_move = eval { require Comserv::Util::AI::GuardAutoMove; 1 };
+    if ($@ || !$have_move) {
+        my $err = $@ || 'GuardAutoMove require returned false';
+        eval { require Comserv::Util::Logging; Comserv::Util::Logging->instance->log_with_details(undef, 'error', __FILE__, __LINE__, 'build_trip_plan', "GuardAutoMove require failed: $err") };
+    }
+    else {
+        my $safe = eval {
+            Comserv::Util::AI::GuardAutoMove->safe_trip_target($target,
+                reasons       => $in{reasons} || [],
+                allowed_paid  => $in{allowed_paid} || {},
+                trial_active  => $in{trial_active} || {},
+                trial_stopped => $in{trial_stopped} || {},
+                chain         => $in{chain} || [],
+                emergency     => $in{emergency} || [],
+                ($in{candidates} ? (candidates => $in{candidates}) : ()),
+                supergrok     => $in{supergrok},
+            );
+        };
+        if ($@) {
+            my $err = $@;
+            eval { require Comserv::Util::Logging; Comserv::Util::Logging->instance->log_with_details(undef, 'error', __FILE__, __LINE__, 'build_trip_plan', "safe_trip_target failed: $err") };
+        }
+        $target = $safe if ref $safe eq 'HASH';
+    }
     return {
         kind => $kind, target => $target, paused => $paused,
         model     => { map { ($_ => $target->{$_}) } @MODEL_KEYS },
@@ -2138,15 +2167,30 @@ sub run {
     $st->{caps}{thrash_per_15min} = $lims;
 
     my %ctx = $s->context;
+    # context() does not carry trial flags. safe_trip_target treats a missing
+    # hash as {}, which would let a stopped trial model stay the trip target.
+    $ctx{trial_active}  = $s->{trial_active}  || {};
+    $ctx{trial_stopped} = $s->{trial_stopped} || {};
     $ctx{paid_ok} = paid_room($or, ($ctx{channel_caps} && $ctx{channel_caps}{openrouter}) || shared_or_caps(), $d->{reasons}) ? 1 : 0;
     # Oct 26: sessions already running on a model that is not allowed right now. A guard trip only rewrites
     # config.yaml; a session pinned with /model keeps its model, so list them and gate them (see write_gate).
     my $recent = (ref $live eq 'HASH' && $live->{ok}) ? $live->{recent} : {};
+    # supergrok_budget_left is defined in this package. A die must not abort run.
+    my $sg_unavail = 1;
+    my $sg_left = eval { supergrok_budget_left($ctx{supergrok}) };
+    if ($@) {
+        my $err = $@;
+        $s->log_line("supergrok_budget_left failed: $err");
+        eval { require Comserv::Util::Logging; Comserv::Util::Logging->instance->log_with_details(undef, 'error', __FILE__, __LINE__, 'run', "supergrok_budget_left: $err") };
+    }
+    else {
+        $sg_unavail = $sg_left ? 0 : 1;
+    }
     my $offs = session_offenders($recent,
         tripped => (($st->{tripped} && !$shielded) || $d->{action} eq 'trip') ? 1 : 0,
         allowed_paid => $ctx{allowed_paid}, xai_direct_cap_day => (($ctx{channel_caps} || {})->{xai_direct} || {})->{day},
         or_over => (grep { /^OpenRouter .* over / } @{ $d->{reasons} }) ? 1 : 0,
-        sg_unavailable => supergrok_budget_left($ctx{supergrok}) ? 0 : 1,
+        sg_unavailable => $sg_unavail,
         trial_stopped => $s->{trial_stopped} || {}, trial_active => $s->{trial_active} || {});
     $d->{offenders} = $offs if @$offs;
     $d->{by_channel} = $live->{by_channel} if ref $live eq 'HASH' && $live->{ok};
@@ -2414,6 +2458,43 @@ sub run {
                 _append($s->{events_file}, $J->encode($ev));
                 $ev->{ledger} = $s->ledger($ev);
                 $s->log_line("ENFORCE $body");
+            }
+            # Todo #2759: actually move the session, don't just alert and leave it blocked.
+            # %pol uses the already-eval'd $sg_unavail. A die there must not abort run.
+            my $have_move = eval { require Comserv::Util::AI::GuardAutoMove; 1 };
+            if ($@ || !$have_move) {
+                my $err = $@ || 'GuardAutoMove require returned false';
+                $s->log_line("ENFORCE_MOVE require failed: $err");
+                eval { require Comserv::Util::Logging; Comserv::Util::Logging->instance->log_with_details(undef, 'error', __FILE__, __LINE__, 'run', "GuardAutoMove require failed: $err") };
+            }
+            else {
+                my $mv = eval {
+                    my %pol = (
+                        tripped            => (($st->{tripped} && !$shielded) || ($d->{action} // '') eq 'trip') ? 1 : 0,
+                        allowed_paid       => $ctx{allowed_paid} || {},
+                        xai_direct_cap_day => (($ctx{channel_caps} || {})->{xai_direct} || {})->{day},
+                        or_over            => (grep { /^OpenRouter .* over / } @{ $d->{reasons} || [] }) ? 1 : 0,
+                        sg_unavailable     => $sg_unavail,
+                        trial_stopped      => $s->{trial_stopped} || {},
+                        trial_active       => $s->{trial_active} || {},
+                    );
+                    Comserv::Util::AI::GuardAutoMove->enforce_move(
+                        $s,
+                        state     => $st,
+                        offenders => $offs,
+                        ctx       => \%ctx,
+                        pol       => \%pol,
+                        now       => $t,
+                    );
+                };
+                if ($@) {
+                    my $err = $@;
+                    $s->log_line("ENFORCE_MOVE failed: $err");
+                    eval { require Comserv::Util::Logging; Comserv::Util::Logging->instance->log_with_details(undef, 'error', __FILE__, __LINE__, 'run', "ENFORCE_MOVE failed: $err") };
+                }
+                elsif ($mv) {
+                    $d->{enforce_move} = $mv;
+                }
             }
         } elsif (ref $st->{last_notified} eq 'HASH' && ($st->{last_notified}{mode} // '') eq 'enforce') {
             # offenders gone: re-arm so a new offender alerts again (no desktop popup for the all-clear)

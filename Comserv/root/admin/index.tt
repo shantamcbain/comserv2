@@ -28,58 +28,45 @@
         <a href="#section-mail"><i class="fas fa-envelope"></i> Mail</a>
     </nav>
 
-    [% # ── Persistent action-required banners ──────────────────────── %]
-    [% IF pending_hosting > 0 %]
-    <div class="banner-hosting">
-      <div>
-        <strong class="banner-hosting-title">&#9888; [% pending_hosting %] Hosting Registration[% IF pending_hosting > 1 %]s[% END %] Awaiting Approval</strong>
-        <div class="banner-hosting-text">
-          [% FOREACH pa IN pending_hosting_sites %]
-            <span class="banner-hosting-tag">[% pa.sitename | html %]</span>
-          [% END %]
-          [% IF pending_hosting == 1 %]has[% ELSE %]have[% END %] submitted a CSC hosting registration request and [% IF pending_hosting == 1 %]is[% ELSE %]are[% END %] waiting for your approval.
+        [% # ── Lazy-loaded alert / summary containers (collapsed on initial load) ── %]
+    <div class="admin-sections admin-alert-sections">
+        [% IF is_csc %]
+        <div id="section-pending-hosting" class="admin-section theme-section">
+            <div class="section-header">
+                <h3><i class="fas fa-server"></i> Pending Hosting Registrations</h3>
+            </div>
+            <div class="section-content">
+                <div class="lazy-card" data-card="pending_hosting" data-loaded="0">
+                    <div class="stat-panel-loading"><i class="fas fa-spinner fa-spin"></i> Loading pending hosting requests…</div>
+                </div>
+            </div>
         </div>
-      </div>
-      <a href="[% c.uri_for('/admin/site_provisioning') %]" class="banner-hosting-link">
-        Review &amp; Provision →
-      </a>
-    </div>
-    [% END %]
-
-    [% # ── Outstanding invoices (non-CSC SiteNames) ────────────────── %]
-    [% IF outstanding_invoices.size %]
-    [% FOREACH inv IN outstanding_invoices %]
-    <div class="banner-invoice">
-      <div>
-        <strong class="banner-invoice-title">&#128179; Invoice Due: [% inv.invoice_number | html %]</strong>
-        <div class="banner-invoice-text">
-          From <strong>[% inv.supplier.name | html %]</strong>
-          — CAD [% inv.total_amount %]
-          ([% inv.total_amount %] pts)
-          — Due [% inv.due_date | html %]
-          [% IF inv.notes %]<br><small>[% inv.notes | html %]</small>[% END %]
+        [% ELSE %]
+        <div id="section-outstanding-invoices" class="admin-section theme-section">
+            <div class="section-header">
+                <h3><i class="fas fa-file-invoice-dollar"></i> Outstanding Invoices</h3>
+            </div>
+            <div class="section-content">
+                <div class="lazy-card" data-card="outstanding_invoices" data-loaded="0">
+                    <div class="stat-panel-loading"><i class="fas fa-spinner fa-spin"></i> Loading outstanding invoices…</div>
+                </div>
+            </div>
         </div>
-      </div>
-      <a href="[% c.uri_for('/Inventory/invoice/view/' _ inv.id) %]" class="banner-invoice-link">
-        View &amp; Pay →
-      </a>
-    </div>
-    [% END %]
-    [% END %]
+        [% END %]
 
-    [% # ── In-app system notifications (#2197) ──────────────────────── %]
-    [% IF notifications && notifications.size %]
-    [% FOREACH n IN notifications %]
-    <div class="banner-hosting" data-notify-level="[% n.type | html %]">
-      <div>
-        <strong class="banner-hosting-title">[% IF n.type == 'danger' %]&#9888; [% ELSIF n.type == 'success' %]&#10003; [% ELSE %]&#9432; [% END %][% n.message | html %]</strong>
-      </div>
-      [% IF n.link %]
-      <a href="[% n.link %]" class="banner-hosting-link">Open →</a>
-      [% END %]
+        <div id="section-notifications" class="admin-section theme-section">
+            <div class="section-header">
+                <h3><i class="fas fa-bell"></i> System Notifications</h3>
+            </div>
+            <div class="section-content">
+                <div class="lazy-card" data-card="notifications" data-loaded="0">
+                    <div class="stat-panel-loading"><i class="fas fa-spinner fa-spin"></i> Loading system notifications…</div>
+                </div>
+            </div>
+        </div>
     </div>
-    [% END %]
-    [% END %]
+
+
 
     <!-- Admin Sections -->
     <div class="admin-sections">
@@ -90,68 +77,16 @@
             </div>
             <div class="section-content">
                 <div class="admin-links">
-                    [%# Single Git entry point — all git operations live on /admin/git.
-                        Previously four separate links (Pull / Push / Commit / Branches); Push
-                        pointed at /admin/git_push which has no action and 404'd. %]
                     <a href="[% c.uri_for('/admin/git') %]" class="admin-link">
                         <i class="fas fa-code-branch"></i>
-                        <span>Git[% IF software_status.git_status.commits_ahead > 0 %] ([% software_status.git_status.commits_ahead %] to push)[% END %]</span>
+                        <span>Git</span>
                     </a>
                 </div>
-                [% IF software_status.git_status.commits_ahead > 0 %]
-                <div class="push-banner-wrapper">
-                    <a href="[% c.uri_for('/admin/git') %]" class="push-banner">
-                        <i class="fas fa-upload"></i>
-                        Push [% software_status.git_status.commits_ahead %] commit[% IF software_status.git_status.commits_ahead != 1 %]s[% END %] to remote
-                    </a>
+                <div class="lazy-card" data-card="software_status" data-loaded="0">
+                    <div class="stat-panel-loading"><i class="fas fa-spinner fa-spin"></i> Loading git status…</div>
                 </div>
-                [% END %]
-                [% IF software_status.git_status %]
-                <div class="section-info">
-                    <span><i class="fas fa-code-branch"></i> [% software_status.git_status.current_branch || 'Unknown' %]</span>
-                    [% IF software_status.git_status.upstream_ref %]
-                    &bull;
-                    <span><i class="fas fa-link"></i> tracking [% software_status.git_status.upstream_ref | html %]</span>
-                    [% END %]
-                    &bull;
-                    <span><i class="fas fa-clock"></i> [% software_status.git_status.last_commit || 'No commits' %]</span>
-                    [% IF software_status.git_status.commits_ahead > 0 %]
-                    &bull;
-                    <span class="section-info-warn"><i class="fas fa-upload"></i> [% software_status.git_status.commits_ahead %] unpushed commit[% IF software_status.git_status.commits_ahead != 1 %]s[% END %]</span>
-                    [% END %]
-                    [% IF software_status.git_status.commits_behind > 0 %]
-                    &bull;
-                    <span class="section-info-warn"><i class="fas fa-exclamation-triangle"></i> [% software_status.git_status.commits_behind %] behind remote</span>
-                    [% END %]
-                    [% IF software_status.git_status.has_uncommitted_changes %]
-                    &bull;
-                    <span class="section-info-warn"><i class="fas fa-pencil-alt"></i> Uncommitted changes</span>
-                    [% END %]
-                </div>
-                [% IF software_status.git_status.commits_ahead > 0 && software_status.git_status.unpushed_commits.size %]
-                <div class="section-info unpushed-info">
-                    <strong>Unpushed:</strong>
-                    [% FOREACH cmt IN software_status.git_status.unpushed_commits %]
-                    <code class="code-inline">[% cmt | html %]</code>
-                    [% END %]
-                    [% IF software_status.git_status.commits_ahead > software_status.git_status.unpushed_commits.size %]
-                    <span>…and [% software_status.git_status.commits_ahead - software_status.git_status.unpushed_commits.size %] more</span>
-                    [% END %]
-                </div>
-                [% END %]
-                [% IF software_status.recommendations.size %]
-                <ul class="section-recommendations">
-                    [% FOREACH rec IN software_status.recommendations %]
-                    <li>
-                        <i class="[% rec.icon %]"></i> [% rec.message | html %]
-                        [% IF rec.link %] — <a href="[% rec.link %]">[% rec.action | html %]</a>[% END %]
-                    </li>
-                    [% END %]
-                </ul>
-                [% END %]
             </div>
         </div>
-        [% END %]
         [% END %]
         [% # close is_csc %]
 
@@ -455,63 +390,9 @@
                     </a>
                 </div>
 
-                [% # ── DB-user switcher (inside the Database card) ── %]
-                <div class="admin-db-user-switcher">
-                    <h4><i class="fas fa-user-cog"></i> Connected DB user</h4>
-                    <p class="db-user-current">
-                        <strong>Current:</strong> [% db_user_info.current_user | html %]
-                        [% IF db_user_info.auth_source %]<span class="db-user-meta">([% db_user_info.auth_source | html %])</span>[% END %]
-                        <span class="db-user-meta">on [% db_user_info.host | html %][% IF db_user_info.port %]:[% db_user_info.port | html %][% END %]/[% db_user_info.database | html %]</span>
-                    </p>
-                    <form method="POST" action="/api/db/switch_user" class="db-user-form" onsubmit="return dbUserSwitchSubmit(this);">
-                        <input type="hidden" name="return_to" value="[% c.req.uri | html %]">
-                        <div class="db-user-field">
-                            <label for="db_user_select">Switch to</label>
-                            <select id="db_user_select" name="user" required>
-                                [% FOREACH u IN db_user_info.known_users.sort %]
-                                <option value="[% u | html %]"[% IF u == db_user_info.current_user %] selected[% END %]>[% u | html %][% IF u == db_user_info.current_user %] (current)[% END %]</option>
-                                [% END %]
-                            </select>
-                        </div>
-                        <div class="db-user-actions">
-                            <button type="submit" class="btn btn-primary"><i class="fas fa-exchange-alt"></i> Switch user</button>
-                        </div>
-                        <div id="db-user-result" class="db-user-result" style="display:none;"></div>
-                    </form>
+                <div class="lazy-card" data-card="db_user_info" data-loaded="0">
+                    <div class="stat-panel-loading"><i class="fas fa-spinner fa-spin"></i> Loading DB user info…</div>
                 </div>
-
-                <script>
-                function dbUserSwitchSubmit(form) {
-                    var result = document.getElementById('db-user-result');
-                    result.style.display = 'none';
-                    result.className = 'db-user-result';
-                    result.textContent = 'Attempting switch…';
-                    result.style.display = 'block';
-
-                    var data = new FormData(form);
-                    var xhr = new XMLHttpRequest();
-                    xhr.open('POST', form.action, true);
-                    xhr.setRequestHeader('Accept', 'application/json');
-                    xhr.onload = function() {
-                        if (xhr.status === 200) {
-                            result.className = 'db-user-result success';
-                            result.textContent = 'Switched to ' + (data.get('user') || 'new user') + '. Reloading…';
-                            window.location.reload();
-                        } else {
-                            var resp = {};
-                            try { resp = JSON.parse(xhr.responseText); } catch(e){}
-                            result.className = 'db-user-result error';
-                            result.textContent = 'Switch failed: ' + (resp.error || xhr.statusText || 'unknown error');
-                        }
-                    };
-                    xhr.onerror = function() {
-                        result.className = 'db-user-result error';
-                        result.textContent = 'Switch failed: network error';
-                    };
-                    xhr.send(data);
-                    return false;
-                }
-                </script>
             </div>
         </div>
         [% END %]
@@ -735,51 +616,17 @@
         [% END %]
 
         <div id="section-helpdesk" class="admin-section theme-section">
-            <div class="section-header section-header-row">
+            <div class="section-header">
                 <h3><i class="fas fa-life-ring"></i> HelpDesk</h3>
-                [% IF helpdesk_open_count > 0 %]
-                <span class="badge-open-count">
-                    [% helpdesk_open_count %] open
-                </span>
-                [% END %]
             </div>
             <div class="section-content">
-                [% IF helpdesk_open_tickets.size %]
-                <table class="table-tickets">
-                    <thead>
-                        <tr>
-                            <th>Ticket</th>
-                            <th>Subject</th>
-                            <th>Site</th>
-                            <th>Priority</th>
-                            <th>Created</th>
-                        </tr>
-                    </thead>
-                    <tbody>
-                    [% FOREACH t IN helpdesk_open_tickets %]
-                        <tr>
-                            <td class="ticket-subject-mono">
-                                <a href="[% c.uri_for('/HelpDesk/ticket/view/' _ t.ticket_number) %]">[% t.ticket_number %]</a>
-                            </td>
-                            <td>[% t.subject | truncate(50) %]</td>
-                            <td>[% t.site_name %]</td>
-                            <td>
-                                <span class="ticket-priority-[% t.priority == 'critical' ? 'critical' : t.priority == 'high' ? 'high' : 'medium' %]">
-                                    [% t.priority || 'medium' %]
-                                </span>
-                            </td>
-                            <td class="date-muted">[% t.created_at %]</td>
-                        </tr>
-                    [% END %]
-                    </tbody>
-                </table>
-                [% ELSE %]
-                <p class="msg-success">&#10003; No open tickets.</p>
-                [% END %]
+                <div class="lazy-card" data-card="helpdesk_tickets" data-loaded="0">
+                    <div class="stat-panel-loading"><i class="fas fa-spinner fa-spin"></i> Loading open tickets…</div>
+                </div>
                 <div class="admin-links helpdesk-links">
                     <a href="[% c.uri_for('/HelpDesk/admin/tickets/open') %]" class="admin-link">
                         <i class="fas fa-inbox"></i>
-                        <span>Open Tickets [% IF helpdesk_open_count > 0 %]([% helpdesk_open_count %])[% END %]</span>
+                        <span>Open Tickets</span>
                     </a>
                     <a href="[% c.uri_for('/HelpDesk/admin/tickets/all') %]" class="admin-link">
                         <i class="fas fa-list-alt"></i>
@@ -861,87 +708,50 @@
                 </div>
             </div>
         </div>
-    </div>
-
-    <!-- System Stats (if available) -->
-    [% IF stats %]
-    <div class="system-stats theme-section">
-        <div class="section-header">
-            <h3><i class="fas fa-chart-bar"></i> System Statistics</h3>
+        <div id="section-system-stats" class="admin-section theme-section">
+            <div class="section-header">
+                <h3><i class="fas fa-chart-bar"></i> System Statistics</h3>
+            </div>
+            <div class="section-content">
+                <div class="lazy-card" data-card="system_stats" data-loaded="0">
+                    <div class="stat-panel-loading"><i class="fas fa-spinner fa-spin"></i> Loading system statistics…</div>
+                </div>
+            </div>
         </div>
-        <div class="stats-grid">
 
-            [%# ── Users ── %]
-            <a href="[% c.uri_for('/admin/users') %]" class="stat-item stat-item-link"
-               title="[% stats.active_user_count %] active of [% stats.user_count %] total — click to manage users">
-                <div class="stat-value">[% stats.active_user_count || 0 %]
-                    <span class="stat-sub">/ [% stats.user_count || 0 %]</span>
+        <div id="section-recent-activity" class="admin-section theme-section">
+            <div class="section-header">
+                <h3><i class="fas fa-history"></i> Recent Activity</h3>
+            </div>
+            <div class="section-content">
+                <div class="lazy-card" data-card="recent_activity" data-loaded="0">
+                    <div class="stat-panel-loading"><i class="fas fa-spinner fa-spin"></i> Loading recent activity…</div>
                 </div>
-                <div class="stat-label">Active / Total Users</div>
-            </a>
-
-            [%# ── NFS Files ── %]
-            <a href="[% c.uri_for('/file/list') %]" class="stat-item stat-item-link"
-               title="Active files in the database — click to manage">
-                <div class="stat-value">[% stats.file_count || 0 %]</div>
-                <div class="stat-label">Files in Database</div>
-            </a>
-
-            [%# ── Local Disk Usage ── %]
-            <a href="[% c.uri_for('/admin/hardware_monitor/disk_health') %]" class="stat-item stat-item-link"
-               title="[% stats.disk_used %] used of [% stats.disk_total %] — click to manage disk space">
-                [% SET dlevel = stats.disk_level || 'ok' %]
-                <div class="stat-value stat-disk-[% dlevel %]">
-                    [% stats.disk_usage || 'Unknown' %]
-                </div>
-                [% IF stats.disk_pct > 0 %]
-                <div class="stat-bar-wrap">
-                    <div class="stat-bar stat-bar-[% dlevel %]" style="width:[% stats.disk_pct %]%"></div>
-                </div>
-                <div class="stat-sub-detail">[% stats.disk_used %] / [% stats.disk_total %]</div>
-                [% END %]
-                <div class="stat-label">App Server Disk</div>
-            </a>
-
-            [%# ── NFS Disk Usage ── %]
-            <a href="[% c.uri_for('/admin/hardware_monitor/disk_health') %]" class="stat-item stat-item-link"
-               title="NFS storage: [% stats.nfs_used %] used of [% stats.nfs_total %] — click to manage">
-                [% SET nlevel = stats.nfs_level || 'ok' %]
-                [% IF stats.nfs_pct > 0 %]
-                <div class="stat-value stat-disk-[% nlevel %]">[% stats.nfs_pct %]%</div>
-                <div class="stat-bar-wrap">
-                    <div class="stat-bar stat-bar-[% nlevel %]" style="width:[% stats.nfs_pct %]%"></div>
-                </div>
-                <div class="stat-sub-detail">[% stats.nfs_used %] / [% stats.nfs_total %]</div>
-                [% ELSIF stats.nfs_same_device %]
-                <div class="stat-value stat-value-small">local bind<br>not NFS</div>
-                [% ELSIF stats.nfs_blended %]
-                <div class="stat-value stat-value-small">not mounted<br>separately</div>
-                [% ELSE %]
-                <div class="stat-value">—</div>
-                [% END %]
-                <div class="stat-label">NFS Storage</div>
-            </a>
-
-            [%# ── Uptime ── %]
-            <a href="[% c.uri_for('/admin/system_info') %]" class="stat-item stat-item-link"
-               title="Click for full system information">
-                <div class="stat-value stat-value-uptime">[% stats.uptime || 'Unknown' %]</div>
-                <div class="stat-label">System Uptime</div>
-            </a>
-
+            </div>
         </div>
-    </div>
 
-    [% # ── Remote Server Stats (LAZY) ──
-       # The heavy hardware_metrics query is NOT run at page load. The card body
-       # is fetched on first expand by admin-dashboard.js (endpoint:
-       # /admin/api/card/remote_servers) and cached in sessionStorage so it does
-       # not reload on every page visit. The partial markup lives in
-       # admin/partials/remote_server_stats.tt (single source of truth).
-       # This card sits inside the [% IF is_csc %] block opened above. %]
-    <div class="lazy-card" data-card="remote_servers" data-loaded="0">
-        <div class="stat-panel-loading"><i class="fas fa-spinner fa-spin"></i> Loading infrastructure servers…</div>
+        <div id="section-hardware-report" class="admin-section theme-section">
+            <div class="section-header">
+                <h3><i class="fas fa-microchip"></i> Hardware Report</h3>
+            </div>
+            <div class="section-content">
+                <div class="lazy-card" data-card="hardware_report" data-loaded="0">
+                    <div class="stat-panel-loading"><i class="fas fa-spinner fa-spin"></i> Loading hardware report…</div>
+                </div>
+            </div>
+        </div>
+
+        [% IF is_csc %]
+        <div id="section-remote-servers" class="admin-section theme-section">
+            <div class="section-header">
+                <h3><i class="fas fa-network-wired"></i> Infrastructure Servers</h3>
+            </div>
+            <div class="section-content">
+                <div class="lazy-card" data-card="remote_servers" data-loaded="0">
+                    <div class="stat-panel-loading"><i class="fas fa-spinner fa-spin"></i> Loading infrastructure servers…</div>
+                </div>
+            </div>
+        </div>
+        [% END %]
     </div>
-    [% END %]  [%# close is_csc (the Infrastructure section wrapper) %]
 </div>

@@ -40,4 +40,6 @@ ok($empty->{allow} && !$empty->{blocking} && !$empty->{retry}, 'empty diff -> al
 # 3) add-on stabilizer (native_host.py)
 my $out = `python3 $FindBin::Bin/grokcom_stabilize_check.py $FindBin::Bin/../script/firefox-grokcom-usage/native_host.py 2>&1`;
 is($? >> 8, 0, 'native_host stabilize: flapping/jump cases') or diag $out;
+my $sw = `python3 $FindBin::Bin/grokcom_should_write_check.py $FindBin::Bin/../script/firefox-grokcom-usage/native_host.py 2>&1`;
+is($? >> 8, 0, 'native_host should_write: heartbeat and drop cases') or diag $sw;
 done_testing;

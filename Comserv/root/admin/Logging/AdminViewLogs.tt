@@ -24,7 +24,7 @@
         <div class="content-primary">
             
             <div class="content-section">
-                <p class="info-text">Showing last 500 lines of the log file.</p>
+                <p class="info-text">Showing last 500 lines of the log file. Times are shown in [% display_tz | html %] (stored in UTC); older lines without a Z were written as-is.</p>
                 <div class="code-block" style="background: var(--bg-secondary, #f8f9fa); padding: 15px; border: 1px solid #dee2e6; border-radius: 4px; max-height: 600px; overflow-y: auto; font-family: monospace; white-space: pre-wrap;">
                     [% content | html %]
                 </div>
