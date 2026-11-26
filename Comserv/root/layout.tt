@@ -29,6 +29,7 @@
     [% INCLUDE 'js_load.tt' %]
 [% ELSE %]
     [% INCLUDE 'pagetop.tt' %]
+    [% IF is_admin && c.stash.db_fallback_warning %]<div class="alert alert-danger text-center mb-0" role="alert" style="border-radius:0;font-weight:600;">&#9888; [% c.stash.db_fallback_warning | html %] Restart the server once the primary is back.</div>[% END %]
 [%# INCLUDE 'home.tt' %]
     [% TRY %][% INCLUDE 'mail/subscribe_banner.tt' %][% CATCH %][% END %]
     [% content %]

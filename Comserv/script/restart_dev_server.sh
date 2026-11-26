@@ -27,8 +27,8 @@ _stop_port_3001() {
 _stop_port_3001
 
 export CATALYST_DEBUG=1
-export CATALYST_FORCE_FORK=1
-nohup perl script/comserv_server.pl -p 3001 -r -f >> logs/dev_server.log 2>&1 &
+# Starman prefork (2 workers) — not Catalyst -f, which raced on session files.
+nohup perl script/comserv_server.pl --starman -p 3001 -r >> logs/dev_server.log 2>&1 &
 
 for i in 1 2 3 4 5 6 7 8 9 10; do
     if curl -sf -m 3 http://127.0.0.1:3001/ai/editor_config -H 'Host: dev.computersystemconsulting.ca' >/dev/null; then
@@ -38,7 +38,7 @@ for i in 1 2 3 4 5 6 7 8 9 10; do
 done
 
 if curl -sf -m 5 http://127.0.0.1:3001/ai/editor_config -H 'Host: dev.computersystemconsulting.ca' >/dev/null; then
-    echo "Dev server OK on :3001 (fork enabled for parallel AI requests)"
+    echo "Dev server OK on :3001 (Starman, 2 workers)"
 else
     echo "Dev server started but health check failed — see logs/dev_server.log"
     exit 1

@@ -525,6 +525,11 @@ sub auto :Private {
         $c->stash->{user_id} = $user_id;
         $c->stash->{user_roles} = $user_roles;
         $c->stash->{is_admin} = $is_admin;
+        # Admin-only banner when the app database is not on its primary connection
+        # (RemoteDB same-server fallback, todo 2836). Names connection + host, never a password.
+        $c->stash->{db_fallback_warning} = $is_admin
+            ? (eval { require Comserv::Model::RemoteDB; Comserv::Model::RemoteDB->selection_warning('ency') })
+            : undef;
         # Global admin by the STORED users.roles (session roles include site roles
         # merged at login). Used for links to global-only pages such as
         # /admin/role_permissions. One PK lookup, only for admins.
