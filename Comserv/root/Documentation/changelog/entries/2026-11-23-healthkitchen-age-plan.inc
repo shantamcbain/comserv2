@@ -1,0 +1,6 @@
+<div id="2026-11-23-healthkitchen-age-plan" class="cl-entry">
+<h3>2026-11-23 — Health Kitchen chart can bias suggestions by age band</h3>
+<p class="doc-body"><strong>What.</strong> The encrypted chart now accepts optional sex, height, weight, activity level and mobility notes. The history page groups those with goals, a symptoms link, conditions, food preferences and a meal-times link. Week plans and AI recipe prompts can prefer protein-forward breakfasts, and move fast-carb fruit later, only when <code>HealthKitchen.age_aware</code> is on (the default). A rebuild also rewrites ingredient lines on recipes this generator already saved, so an existing week plan follows the same setting. A missing birth year stays age-neutral.</p>
+<p class="doc-body"><strong>Why.</strong> Meal suggestions had no way to use age, activity or a fat-loss goal, and those facts must not become new columns or appear in logs and model prompts.</p>
+<p class="doc-body"><strong>Files.</strong> <code>lib/Comserv/Util/HealthKitchen/AgePlan.pm</code>, <code>lib/Comserv/Util/HealthKitchen.pm</code>, <code>lib/Comserv/Util/HealthKitchen/WeekPlan.pm</code>, <code>lib/Comserv/Controller/HealthKitchen.pm</code>, <code>root/healthkitchen/history.tt</code>, <code>t/hk_age_plan.t</code></p>
+</div>

@@ -691,18 +691,38 @@ sub week_plan :Local :Args(0) {
     my $start = $c->req->params->{start_date} // '';
     $start = '' unless $start =~ /^\d{4}-\d{2}-\d{2}$/;
     require Comserv::Util::HealthKitchen::WeekPlan;
+    require Comserv::Util::HealthKitchen::AgePlan;
+    my $flag = eval { $c->config->{HealthKitchen}{age_aware} };
+    my $on   = Comserv::Util::HealthKitchen::AgePlan::age_aware($flag);
+    my $chart = {};
+    if ( $self->hk->active_consent($c) ) {
+        $chart = eval { $self->hk->get_chart($c) } || {};
+        $chart = {} unless ref $chart eq 'HASH';
+    }
+    my $bias;
+    if ($on) {
+        my ($year) = $start =~ /^(\d{4})/;
+        $year ||= (localtime)[5] + 1900;
+        $bias = Comserv::Util::HealthKitchen::AgePlan::plan_bias( $chart, $year );
+    }
+    my $inputs = eval { $self->hk->user_matching_inputs($c) } || {};
+    my $allergens = ref $inputs eq 'HASH' ? ( $inputs->{allergens} || [] ) : [];
     my $res = eval {
         Comserv::Util::HealthKitchen::WeekPlan::build_week( $c->model('DBEncy')->schema,
             site => $self->hk->sitename($c), user_id => $c->session->{user_id},
-            username => $c->session->{username}, start_date => $start || undef );
+            username => $c->session->{username}, start_date => $start || undef,
+            allergens => $allergens, age_aware => $on, bias => $bias );
     };
     if ($res) {
         my @need = map { $_->{label} } grep { !$_->{optional} } @{ $res->{shopping} };
-        $c->flash->{success_msg} = "Week plan ready: $res->{recipes_created} new recipes, $res->{entries_created} meals."
+        $c->flash->{success_msg} = "Week plan ready: $res->{recipes_created} new recipes, "
+            . ( $res->{recipes_updated} || 0 ) . " updated, $res->{entries_created} meals."
             . ( @need ? ' Shopping list: ' . join( ', ', @need ) . '.' : '' );
     }
     else {
-        $self->logging->log_with_details( $c, 'error', __FILE__, __LINE__, 'week_plan', "failed: $@" );
+        my $err = Comserv::Util::HealthKitchen::AgePlan::redact_for_log( $@, $chart );
+        $self->logging->log_with_details( $c, 'error', __FILE__, __LINE__, 'week_plan',
+            'failed: ' . $err . ' ' . Comserv::Util::HealthKitchen::AgePlan::log_line($bias) );
         $c->flash->{error_msg} = 'Could not build the week plan.';
     }
     $c->response->redirect( $res && $res->{plan_id}
@@ -879,12 +899,13 @@ sub history :Local :Args(0) {
         my $act = $p->{hk_action} // '';
         my $res = $act eq 'consent'    ? $self->hk->grant_consent($c)
                 : $act eq 'revoke'     ? $self->hk->revoke_consent($c)
-                : $act eq 'chart'      ? $self->hk->save_chart( $c, $p )
+                : $act eq 'chart'      ? $self->_save_chart_form( $c, $p )
                 : $act eq 'delete'     ? $self->hk->delete_history( $c, $p->{id} )
                 : $act eq 'delete_all' ? $self->hk->delete_all_history( $c, $p->{confirm} )
                 :                        $self->hk->save_history( $c, $p );
         if ( $res->{ok} ) {
-            $c->flash->{success_msg} = $act eq 'delete_all' ? "Deleted all health history ($res->{deleted} entries) and consent."
+            $c->flash->{success_msg} = $res->{note}        ? $res->{note}
+                                     : $act eq 'delete_all' ? "Deleted all health history ($res->{deleted} entries) and consent."
                                      : $act eq 'revoke'     ? 'Consent revoked. Your history is no longer used. You can delete it below.'
                                      :                        'Saved.';
         }
@@ -900,16 +921,56 @@ sub history :Local :Args(0) {
     my $edit_id = $c->req->params->{edit};
     my $hist = $consent ? $self->hk->list_history($c) : [];
     my ($edit) = $edit_id ? grep { $_->{id} == $edit_id } @$hist : ();
+    my $chart = $consent ? $self->hk->get_chart($c) : {};
     $c->stash(
         hk_hist_ready => $ready,
         hk_consent    => $consent ? 1 : 0,
         hk_history    => $hist,
         hk_edit       => $edit,
-        hk_chart      => $consent ? $self->hk->get_chart($c) : {},
+        hk_chart      => $chart,
+        hk_chart_age  => $self->_chart_age($chart),
+        hk_profile       => $self->hk->get_profile($c),
+        hk_profile_ready => $self->hk->profile_ready($c) ? 1 : 0,
+        hk_prefs_ready   => $self->hk->prefs_cols_ready($c) ? 1 : 0,
         hk_types      => [@Comserv::Util::HealthKitchen::HISTORY_TYPES],
         hk_statuses   => [@Comserv::Util::HealthKitchen::HISTORY_STATUS],
         template      => 'healthkitchen/history.tt',
     );
+}
+
+# Chart save plus optional profile prefs. Does not log field values.
+sub _save_chart_form {
+    my ( $self, $c, $p ) = @_;
+    my $res = $self->hk->save_chart( $c, $p );
+    return $res unless $res->{ok};
+    return $res unless $self->hk->profile_ready($c) && exists $p->{diet_flags};
+    my $prof = $self->hk->get_profile($c);
+    my $prof_res = $self->hk->save_profile(
+        $c,
+        {
+            diet_flags => $p->{diet_flags},
+            allergies  => $prof->{allergies},
+            goals      => $prof->{goals},
+            ( $p->{prefs_submitted}
+                ? ( prefs_submitted => 1, map { $_ => $p->{$_} } qw(prefer_organic avoid_feedlot ethics_weight) )
+                : () ),
+        }
+    );
+    return $res if $prof_res->{ok};
+    $res->{note} = 'Suggestions saved. Diet flags did not save'
+        . ( $prof_res->{error} ? ': ' . $prof_res->{error} : '.' );
+    return $res;
+}
+
+# Derived age only. Never returns the birth year.
+sub _chart_age {
+    my ( $self, $chart ) = @_;
+    return undef unless ref $chart eq 'HASH';
+    my $year = $chart->{birth_year} // '';
+    return undef unless $year =~ /^(19|20)\d{2}$/;
+    my $age = ( (localtime)[5] + 1900 ) - $year;
+    return undef if $age < 0 || $age > 120;
+    return $age;
 }
 
 sub history_export :Local :Args(0) {

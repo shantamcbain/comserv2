@@ -155,9 +155,10 @@ sub match_item {
 
 # Pure: { key => item|undef } for all template ingredients plus the shopping gaps.
 sub plan_ingredients {
-    my ($items) = @_;
+    my ( $items, $recipes ) = @_;
+    $recipes ||= \@RECIPES;
     my ( %m, %gap );
-    for my $r (@RECIPES) {
+    for my $r (@$recipes) {
         for my $i ( @{ $r->{ing} } ) {
             my ( $k, undef, $opt ) = @$i;
             $m{$k} //= match_item( $k, $items );
@@ -224,34 +225,118 @@ sub ensure_food_bank_items {
     return \%out;
 }
 
+sub _write_lines {
+    my ( $schema, $recipe_id, $ing, $matched ) = @_;
+    my $n = 0;
+    my $o = 0;
+    for my $i ( @{ $ing || [] } ) {
+        my ( $k, $q, $opt ) = @$i;
+        my $it = $matched->{$k};
+        $schema->resultset('RecipeLine')->create( {
+            recipe_id         => $recipe_id,
+            sort_order        => ++$o,
+            ingredient_source => ( $it ? 'inventory' : 'ad_hoc' ),
+            inventory_item_id => ( $it ? $it->{id} : undef ),
+            name_raw          => $LABEL{$k} // $k,
+            quantity_text     => $q,
+            is_optional       => ( $opt ? 1 : 0 ),
+            notes             => ( $it ? undef : 'not in stock' ),
+        } );
+        $n++;
+    }
+    return $n;
+}
+
+# Generated week-plan recipes are ours to keep in line with the current setting.
+# A hand-made recipe that happens to share a code is left alone.
+sub _owned_week_recipe {
+    my ($recipe) = @_;
+    return ( $recipe && ( $recipe->source // '' ) eq 'healthkitchen_week_plan' ) ? 1 : 0;
+}
+
+sub _clone_recipes {
+    my ($recipes) = @_;
+    return [ map {
+        my %c = %$_;
+        $c{ing} = [ map { [@$_] } @{ $_->{ing} || [] } ];
+        \%c;
+    } @{ $recipes || [] } ];
+}
+
+# Drop a template whose ingredient label contains an allergen term. Runs before age bias.
+sub _without_allergens {
+    my ( $recipes, $allergens ) = @_;
+    my @terms = grep { length } map { my $t = lc( $_ // '' ); $t =~ s/^\s+|\s+$//g; $t } @{ $allergens || [] };
+    return $recipes unless @terms;
+    my @keep;
+    RECIPE: for my $r (@$recipes) {
+        for my $i ( @{ $r->{ing} || [] } ) {
+            my $label = lc( $LABEL{ $i->[0] } // $i->[0] );
+            for my $t (@terms) {
+                next RECIPE if length $t && index( $label, $t ) >= 0;
+            }
+        }
+        push @keep, $r;
+    }
+    return \@keep;
+}
+
+# Owned generated text that matches neither the biased copy nor the unbiased
+# template was edited by the user. Leave it. Empty text, or a fake with no
+# accessors, is still ours to refresh.
+sub _keep_user_recipe {
+    my ( $recipe, $biased, $plain ) = @_;
+    return 0 unless $recipe && $recipe->can('instructions') && $recipe->can('description');
+    my $steps = $recipe->instructions // '';
+    my $desc  = $recipe->description // '';
+    return 0 if $steps eq '' || $desc eq '';
+    my $match = sub {
+        my ($t) = @_;
+        return 0 unless $t;
+        return ( $steps eq ( $t->{steps} // '' ) && $desc eq ( $t->{desc} // '' ) ) ? 1 : 0;
+    };
+    return 0 if $match->($biased) || $match->($plain);
+    return 1;
+}
+
 # Build recipes + 7-day plan. args: site, user_id, username, start_date (YYYY-MM-DD), plan_name.
+# Optional: allergens (array), age_aware (bool), bias (AgePlan hash, no raw chart values).
+# Order: allergen filter, pantry match, then age bias. Bias off leaves template order alone.
 sub build_week {
     my ( $schema, %a ) = @_;
     my $site = $a{site} or die "site required\n";
-    my ( $m, $gaps ) = plan_ingredients( _items( $schema, $site ) );
+    my $recipes = _clone_recipes(\@RECIPES);
+    $recipes = _without_allergens( $recipes, $a{allergens} );
+    my $items = _items( $schema, $site );
+    my ( $m, $gaps ) = plan_ingredients( $items, $recipes );
+    my %plain = map { $_->{code} => $_ } @RECIPES;
+    if ( $a{age_aware} ) {
+        require Comserv::Util::HealthKitchen::AgePlan;
+        $recipes = Comserv::Util::HealthKitchen::AgePlan::apply_recipe_bias( $recipes, $a{bias} || {}, 1 );
+    }
     my %rid;
-    my %n = ( recipes_created => 0, lines_created => 0, entries_created => 0, plan_created => 0 );
+    my %n = ( recipes_created => 0, recipes_updated => 0, lines_created => 0, entries_created => 0, plan_created => 0 );
     $schema->txn_do( sub {
         my $R = $schema->resultset('Recipe');
         my $mb = $R->search( { sitename => $site, name => 'Morning beverage' } )->first;
         $rid{MORNING} = $mb->id if $mb;
-        for my $t (@RECIPES) {
+        for my $t (@$recipes) {
             my $r = $R->search( { sitename => $site, recipe_code => $t->{code} } )->first;
-            unless ($r) {
+            if ( !$r ) {
                 $r = $R->create( { sitename => $site, recipe_code => $t->{code}, name => $t->{name}, recipe_kind => 'food_recipe',
                     status => 'active', description => $t->{desc}, instructions => $t->{steps}, servings => $t->{servings},
                     source => 'healthkitchen_week_plan', username_of_poster => $a{username} } );
                 $n{recipes_created}++;
-                my $o = 0;
-                for my $i ( @{ $t->{ing} } ) {
-                    my ( $k, $q, $opt ) = @$i;
-                    my $it = $m->{$k};
-                    $schema->resultset('RecipeLine')->create( { recipe_id => $r->id, sort_order => ++$o,
-                        ingredient_source => ( $it ? 'inventory' : 'ad_hoc' ), inventory_item_id => ( $it ? $it->{id} : undef ),
-                        name_raw => $LABEL{$k} // $k, quantity_text => $q, is_optional => ( $opt ? 1 : 0 ),
-                        notes => ( $it ? undef : 'not in stock' ) } );
-                    $n{lines_created}++;
-                }
+                $n{lines_created} += _write_lines( $schema, $r->id, $t->{ing}, $m );
+            }
+            elsif ( _keep_user_recipe( $r, $t, $plain{ $t->{code} } ) ) {
+                $n{recipes_kept}++;
+            }
+            elsif ( _owned_week_recipe($r) ) {
+                $r->update( { description => $t->{desc}, instructions => $t->{steps}, servings => $t->{servings} } );
+                $r->lines->delete;
+                $n{lines_created} += _write_lines( $schema, $r->id, $t->{ing}, $m );
+                $n{recipes_updated}++;
             }
             $rid{ $t->{code} } = $r->id;
         }
@@ -272,6 +357,7 @@ sub build_week {
                 my $day = $WEEK[$i];
                 for my $slot (qw(breakfast lunch dinner)) {
                     for my $code ( ref $day->{$slot} ? @{ $day->{$slot} } : $day->{$slot} ) {
+                        # An allergen-filtered code is absent from %rid and is skipped, not written with an undefined id.
                         my $id = $rid{$code} or next;
                         my $date = $d->($i);
                         next if $plan->entries->search( { plan_date => $date, meal_slot => $slot, recipe_id => $id } )->count;

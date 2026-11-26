@@ -303,13 +303,21 @@
             fd.append('body', body);
             fd.append('sitename', sitename);
             fetch(previewUrl, { method: 'POST', body: fd, credentials: 'same-origin' })
-                .then(function(r) { return r.text(); })
+                .then(function(r) {
+                    var finalUrl = r.url || '';
+                    if (!r.ok || r.redirected || /\/user\/login(?:\?|$)/.test(finalUrl)) {
+                        throw new Error('preview-unavailable');
+                    }
+                    return r.text();
+                })
                 .then(function(html) {
                     editorSurface.innerHTML = html;
                     if (isVisualMode) enableVisualEditing();
                 })
                 .catch(function() {
-                    editorSurface.innerHTML = '<p style="padding:16px;color:#c00;">Preview unavailable — check you are logged in as admin.</p>';
+                    // Do not inject a login page (or other failure HTML) and
+                    // do not touch the body textarea.
+                    editorSurface.innerHTML = '<p style="padding:16px;color:#c00;">Preview unavailable. The page body was not changed.</p>';
                 });
         }, isVisualMode ? 80 : 280);
     }

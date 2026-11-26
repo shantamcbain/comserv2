@@ -237,7 +237,13 @@ sub auto :Private {
     # site (full Site Management), themetest, Weather configuration (+ related write/test
     # endpoints) — guests must never reach these (CSC-20260831-3242 / 6513 / 4599).
     if ($c->req->path =~ m{^(?:debug|setup|admin|log|proxmox|remotedb|ai/admin|ENCY/(?:edit|add)|site(?:/|$)|themetest|file/admin|Weather/(?:configuration|test_config|save_configuration|poll|test_location|lookup_postal)(?:/|$))}) {
-        unless ($c->user_exists && $c->check_user_roles('admin')) {
+        # Editors and developers use preview. Guests still hit the login redirect.
+        # Pages::preview_body checks the role again.
+        my $preview_ok = $c->req->path =~ m{^admin/pages/preview(?:/|$)}
+            && ( $c->check_user_roles('admin')
+              || $c->check_user_roles('developer')
+              || $c->check_user_roles('editor') );
+        unless ( $preview_ok || ( $c->user_exists && $c->check_user_roles('admin') ) ) {
             # A JSON/XHR caller (the Git dashboard's fetch handlers) must never be
             # answered with a 302 to an HTML login page: the browser follows it,
             # fetch().json() throws "Unexpected token '<'", and the button looks

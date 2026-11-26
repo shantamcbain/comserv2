@@ -1833,8 +1833,9 @@ sub ai_stock_foods {
     return \@out;
 }
 
-# $prefs carries ONLY non-identifying preferences: diet_flags and ingredients to avoid.
-# Never diagnoses, conditions, medications or notes.
+# $prefs carries ONLY non-identifying preferences: diet_flags, ingredients to avoid,
+# and an age_clause that may name an age band and a sanitized week goal.
+# Never diagnoses, conditions, medications, notes, birth year, height, or weight.
 sub ai_recipe_prompt {
     my ( $self, $foods, $count, $prefs ) = @_;
     $count ||= 3;
@@ -1843,6 +1844,11 @@ sub ai_recipe_prompt {
     if ( my $df = $prefs->{diet_flags} ) {
         $df =~ s/[^\w ,\-]//g;
         $pref .= 'Dietary style: ' . substr( $df, 0, 200 ) . ".\n" if length $df;
+    }
+    if ( my $age = $prefs->{age_clause} ) {
+        $age =~ s/[\x00-\x08\x0B\x0C\x0E-\x1F]//g;
+        $pref .= $age;
+        $pref .= "\n" unless $pref =~ /\n\z/;
     }
     my @avoid = grep { length } @{ $prefs->{avoid} || [] };
     $pref .= 'Exclude these ingredients entirely: ' . join( ', ', @avoid ) . ".\n" if @avoid;
@@ -1928,10 +1934,28 @@ sub generate_ai_recipes {
     return { ok => 0, error => 'No in-stock inventory foods found to build recipes from.' }
         unless @$foods >= 2;
     splice( @$foods, 60 ) if @$foods > 60;
+    require Comserv::Util::HealthKitchen::AgePlan;
+    my $age_flag = exists $opts->{age_aware}
+        ? $opts->{age_aware}
+        : eval { $c->config->{HealthKitchen}{age_aware} };
+    my $chart_for_log = {};
+    my $age_clause = '';
+    if ( Comserv::Util::HealthKitchen::AgePlan::age_aware($age_flag) ) {
+        my $chart = ref $opts->{chart} eq 'HASH' ? $opts->{chart} : eval { $self->get_chart($c) } || {};
+        $chart = {} unless ref $chart eq 'HASH';
+        $chart_for_log = $chart;
+        my $year = $opts->{this_year};
+        if ( !$year ) {
+            my $ymd = eval { $self->_plan_today($c) };
+            $year = $1 if $ymd && $ymd =~ /^(\d{4})/;
+            $year ||= (localtime)[5] + 1900;
+        }
+        $age_clause = Comserv::Util::HealthKitchen::AgePlan::clause_for_chart( $chart, $year, $age_flag );
+    }
     my $prompt = $self->ai_recipe_prompt( $foods, $opts->{count} || 3,
         { diet_flags => $profile->{diet_flags}, avoid => \@avoid,
           prefer_organic => $profile->{prefer_organic}, avoid_feedlot => $profile->{avoid_feedlot},
-          ethics_weight => $profile->{ethics_weight} } );
+          ethics_weight => $profile->{ethics_weight}, age_clause => $age_clause } );
     my $system = 'You are a careful home-cooking assistant for a wellness kitchen. '
                . 'Use only provided stock items. Output strict JSON.';
     my $res = $opts->{ai_call}
@@ -1940,6 +1964,7 @@ sub generate_ai_recipes {
                                                  page_path => '/healthkitchen/recipes' ) };
     unless ( $res && $res->{success} ) {
         my $err = ( $res && $res->{error} ) || $@ || 'AI service unavailable';
+        $err = Comserv::Util::HealthKitchen::AgePlan::redact_for_log( $err, $chart_for_log );
         $self->logging->log_with_details( $c, 'warning', __FILE__, __LINE__, 'generate_ai_recipes', "AI failed: $err" );
         return { ok => 0, error => "AI recipe suggestion failed: $err" };
     }
@@ -2178,7 +2203,7 @@ sub delete_all_history {
 
 # Chart body lives in one encrypted notes blob. The marker label is also ciphertext.
 # No practitioner grant table exists, so only the signed-in owner may read or write it.
-our @CHART_FIELDS = qw(birth_year allergies conditions medications avoided_foods week_goal);
+our @CHART_FIELDS = qw(birth_year sex height_cm weight_kg activity_level mobility_notes allergies conditions medications avoided_foods week_goal);
 
 sub chart_document {
     my ( $self, $a ) = @_;
@@ -2189,9 +2214,9 @@ sub chart_document {
         $v =~ s/^\s+|\s+$//g;
         $doc{$k} = substr( $v, 0, 2000 );
     }
-    if ( length $doc{birth_year} && $doc{birth_year} !~ /^(19|20)\d{2}$/ ) {
-        return { error => 'Birth year must be a four-digit year, or left blank.' };
-    }
+    require Comserv::Util::HealthKitchen::AgePlan;
+    my $err = Comserv::Util::HealthKitchen::AgePlan::validate_chart_fields(\%doc);
+    return { error => $err } if $err;
     return { doc => \%doc };
 }
 
@@ -2207,8 +2232,10 @@ sub get_chart {
     my ( $self, $c ) = @_;
     return {} unless $self->active_consent($c);
     my $row = eval { $self->_find_chart_row($c) };
-    if ($@) {
-        $self->logging->log_with_details( $c, 'error', __FILE__, __LINE__, 'get_chart', "failed: $@" );
+    if ( my $err = $@ ) {
+        require Comserv::Util::HealthKitchen::AgePlan;
+        $self->logging->log_with_details( $c, 'error', __FILE__, __LINE__, 'get_chart',
+            'failed: ' . Comserv::Util::HealthKitchen::AgePlan::redact_for_log( $err, {} ) );
         return {};
     }
     return {} unless $row;
@@ -2224,8 +2251,11 @@ sub save_chart {
     my $label = eval { $self->_enc('hk_chart') };
     my $notes = eval { $self->_enc( encode_json( $parsed->{doc} ) ) };
     if ( $@ || !$label || !$notes ) {
+        require Comserv::Util::HealthKitchen::AgePlan;
+        my $enc_err = Comserv::Util::HealthKitchen::AgePlan::redact_for_log(
+            $@ || 'empty ciphertext', $parsed->{doc} );
         $self->logging->log_with_details( $c, 'error', __FILE__, __LINE__, 'save_chart',
-            'encryption failed: ' . ( $@ || 'empty ciphertext' ) );
+            'encryption failed: ' . $enc_err );
         return { ok => 0, error => 'Could not encrypt the chart. Nothing was saved.' };
     }
     my $ok = eval {
@@ -2241,7 +2271,11 @@ sub save_chart {
         $self->_audit( $c, $c->session->{user_id}, 'chart_save', 1 );
         1;
     };
-    $self->logging->log_with_details( $c, 'error', __FILE__, __LINE__, 'save_chart', "failed: $@" ) unless $ok;
+    if ( !$ok ) {
+        require Comserv::Util::HealthKitchen::AgePlan;
+        $self->logging->log_with_details( $c, 'error', __FILE__, __LINE__, 'save_chart',
+            'failed: ' . Comserv::Util::HealthKitchen::AgePlan::redact_for_log( $@, $parsed->{doc} ) );
+    }
     return $ok ? { ok => 1 } : { ok => 0, error => 'Could not save the chart.' };
 }
 
@@ -3740,6 +3774,19 @@ sub build_today_plan {
         );
     my $tight = grep { ( $_->{basis} || '' ) eq 'tightened' } @$slots;
     my $from_schedule = @$schedule ? 1 : 0;
+    require Comserv::Util::HealthKitchen::AgePlan;
+    my $age_flag = eval { $c->config->{HealthKitchen}{age_aware} };
+    my $age_on   = Comserv::Util::HealthKitchen::AgePlan::age_aware($age_flag);
+    my $bias;
+    if ($age_on) {
+        my $chart = eval { $self->active_consent($c) ? $self->get_chart($c) : {} } || {};
+        $chart = {} unless ref $chart eq 'HASH';
+        my ($year) = $today =~ /^(\d{4})/;
+        $year ||= (localtime)[5] + 1900;
+        $bias = Comserv::Util::HealthKitchen::AgePlan::plan_bias( $chart, $year );
+    }
+    my $activities = Comserv::Util::HealthKitchen::AgePlan::activities_for(
+        $self->default_activities, $bias, $age_on );
     my $schema = $c->model('DBEncy');
     my $plan;
     try {
@@ -3758,7 +3805,12 @@ sub build_today_plan {
                 'General menu, tightened on %d slot(s) from the pantry match (%d active symptom(s)). Off-pantry items were not added. Not a diagnosis.',
                 $tight, scalar(@symptom_ids),
             )
-            : 'General menu. No chart age or active symptoms were applied. Add symptoms or history, then rebuild, to tighten it. Not a diagnosis.';
+            : ( $bias && $bias->{age_band}
+                ? 'General menu. Movement suggestion uses an age band, not a birth year. Not a diagnosis.'
+                : 'General menu. No chart age or active symptoms were applied. Add symptoms or history, then rebuild, to tighten it. Not a diagnosis.' );
+        $summary .= ' ' . $bias->{notice} if $bias && $bias->{notice};
+        $summary .= ' Protein-forward breakfasts are preferred. Informational only.'
+            if $bias && $bias->{protein_forward};
         $plan = $schema->resultset('HealthKitchen::UserHealthPlan')->create( {
             user_id       => $c->session->{user_id},
             sitename      => $self->sitename($c),
@@ -3784,7 +3836,7 @@ sub build_today_plan {
                 updated_at => $stamp,
             } );
         }
-        for my $text ( @{ $self->default_activities } ) {
+        for my $text (@$activities) {
             $plan->create_related( 'activities', {
                 plan_date     => $today,
                 activity_text => $text,
@@ -3800,7 +3852,8 @@ sub build_today_plan {
         return { ok => 0, error => 'Could not save today\'s plan.' };
     };
     $self->logging->log_with_details( $c, 'info', __FILE__, __LINE__, 'build_today_plan',
-        'built health plan ' . ( $plan ? $plan->id : '?' ) . " for $today" );
+        'built health plan ' . ( $plan ? $plan->id : '?' ) . " for $today "
+        . Comserv::Util::HealthKitchen::AgePlan::log_line($bias) );
     return { ok => 1, id => $plan->id, plan_date => $today };
 }
 

@@ -4,10 +4,10 @@
    roles = "user,admin"
    TemplateType = "Application"
    category = "HealthKitchen"
-   page_version = "0.02"
-   last_updated = "2026-10-29"
+   page_version = "0.03"
+   last_updated = "2026-11-23"
 %]
-[% PageVersion = 'healthkitchen/history.tt,v 0.02 2026/10/29 hermes-agent Exp shanta - owner chart, ciphertext only' %]
+[% PageVersion = 'healthkitchen/history.tt,v 0.03 2026/11/23 hermes-agent Exp shanta - suggestion groups on the encrypted chart' %]
 [% IF c.session.debug_mode == 1 %][% PageVersion %][% END %]
 
 <div class="app-container">
@@ -39,18 +39,78 @@
     [% ELSE %]
         [% e = hk_edit %]
         [% ch = hk_chart || {} %]
+        [% prof = hk_profile || {} %]
         <div class="content-section">
-            <h2>Chart</h2>
-            <p class="doc-muted">Only you can see this. It is stored encrypted. Fill what you know. Blank fields stay blank. This is not a diagnosis.</p>
+            <h2>Improve your suggestions</h2>
+            <p class="doc-muted">Only you can see this. It is stored encrypted. Everything is optional. Blank fields stay blank. This is not a diagnosis.</p>
             <form method="post" action="[% c.uri_for('/healthkitchen/history') %]">
                 <input type="hidden" name="hk_action" value="chart" />
-                <label>Birth year <input type="text" name="birth_year" maxlength="4" value="[% ch.birth_year | html %]" /></label>
-                <label>Allergies <textarea name="allergies" rows="2">[% ch.allergies | html %]</textarea></label>
-                <label>Conditions that change what you eat <textarea name="conditions" rows="2">[% ch.conditions | html %]</textarea></label>
-                <label>Medications <textarea name="medications" rows="2">[% ch.medications | html %]</textarea></label>
-                <label>Foods you do not eat <textarea name="avoided_foods" rows="2">[% ch.avoided_foods | html %]</textarea></label>
-                <label>What this week’s meals should do <textarea name="week_goal" rows="2">[% ch.week_goal | html %]</textarea></label>
-                <button type="submit" class="btn btn-primary">Save chart</button>
+                <fieldset>
+                    <legend>Basics</legend>
+                    <label>Birth year <input type="text" name="birth_year" maxlength="4" inputmode="numeric" value="[% ch.birth_year | html %]" /></label>
+                    [% IF hk_chart_age.defined %]<p>Age [% hk_chart_age %]</p>[% ELSE %]<p class="doc-muted">Add a birth year to show age.</p>[% END %]
+                    <label>Sex
+                        <select name="sex">
+                            <option value="">—</option>
+                            <option value="woman"[% IF ch.sex == 'woman' %] selected[% END %]>Woman</option>
+                            <option value="man"[% IF ch.sex == 'man' %] selected[% END %]>Man</option>
+                            <option value="prefer_not"[% IF ch.sex == 'prefer_not' %] selected[% END %]>Prefer not to say</option>
+                            <option value="self_describe"[% IF ch.sex == 'self_describe' %] selected[% END %]>Self-describe</option>
+                        </select>
+                    </label>
+                    <label>Height (cm, optional) <input type="text" name="height_cm" inputmode="decimal" maxlength="7" value="[% ch.height_cm | html %]" /></label>
+                    <label>Weight (kg, optional) <input type="text" name="weight_kg" inputmode="decimal" maxlength="7" value="[% ch.weight_kg | html %]" /></label>
+                </fieldset>
+                <fieldset>
+                    <legend>Goals</legend>
+                    <label>What this week's meals should do <textarea name="week_goal" rows="2">[% ch.week_goal | html %]</textarea></label>
+                </fieldset>
+                <fieldset>
+                    <legend>Activity and mobility</legend>
+                    <label>Activity level
+                        <select name="activity_level">
+                            <option value="">—</option>
+                            <option value="low"[% IF ch.activity_level == 'low' %] selected[% END %]>Low</option>
+                            <option value="moderate"[% IF ch.activity_level == 'moderate' %] selected[% END %]>Moderate</option>
+                            <option value="high"[% IF ch.activity_level == 'high' %] selected[% END %]>High</option>
+                        </select>
+                    </label>
+                    <label>Mobility notes <textarea name="mobility_notes" rows="2">[% ch.mobility_notes | html %]</textarea></label>
+                </fieldset>
+                <fieldset>
+                    <legend>Symptoms</legend>
+                    <p>Active symptoms stay on their own page. <a href="[% c.uri_for('/healthkitchen/symptoms') %]">Open symptoms</a></p>
+                </fieldset>
+                <fieldset>
+                    <legend>Conditions, medications and allergies</legend>
+                    <label>Allergies <textarea name="allergies" rows="2">[% ch.allergies | html %]</textarea></label>
+                    <label>Conditions that change what you eat <textarea name="conditions" rows="2">[% ch.conditions | html %]</textarea></label>
+                    <label>Medications <textarea name="medications" rows="2">[% ch.medications | html %]</textarea></label>
+                </fieldset>
+                <fieldset>
+                    <legend>Food preferences</legend>
+                    <label>Foods you do not eat <textarea name="avoided_foods" rows="2">[% ch.avoided_foods | html %]</textarea></label>
+                    [% IF hk_profile_ready %]
+                        <label>Diet flags <input type="text" name="diet_flags" value="[% prof.diet_flags | html %]" /></label>
+                        [% IF hk_prefs_ready %]
+                            <input type="hidden" name="prefs_submitted" value="1" />
+                            <label><input type="checkbox" name="prefer_organic" value="1"[% IF prof.prefer_organic %] checked[% END %] /> Prefer certified organic</label>
+                            <label><input type="checkbox" name="avoid_feedlot" value="1"[% IF prof.avoid_feedlot %] checked[% END %] /> Avoid feedlot animal products</label>
+                            <label>Ethics weight
+                                <select name="ethics_weight">[% FOREACH w IN [0,1,2,3,4,5] %]<option value="[% w %]"[% IF (prof.ethics_weight || 0) == w %] selected[% END %]>[% w %][% IF w == 0 %] (off)[% END %]</option>[% END %]</select>
+                            </label>
+                        [% ELSE %]
+                            <p class="doc-muted">Sourcing preferences need profile columns. Run Schema Compare for HealthKitchen::UserHealthProfile.</p>
+                        [% END %]
+                    [% ELSE %]
+                        <p class="doc-muted">Diet flags need the profile table. Run Schema Compare first. Foods you do not eat still save on this chart.</p>
+                    [% END %]
+                </fieldset>
+                <fieldset>
+                    <legend>Meal timing</legend>
+                    <p>Meal times stay in your slot settings. <a href="[% c.uri_for('/healthkitchen/slots') %]">Open meal times</a></p>
+                </fieldset>
+                <button type="submit" class="btn btn-primary">Save suggestions</button>
             </form>
         </div>
         <div class="content-section">

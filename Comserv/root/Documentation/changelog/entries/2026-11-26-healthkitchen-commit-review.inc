@@ -1,0 +1,6 @@
+<div id="2026-11-26-healthkitchen-commit-review" class="cl-entry">
+<h3>2026-11-26 — Health Kitchen commit review fixes</h3>
+<p class="doc-body"><strong>What.</strong> The healthkitchen commit was blocked by the reviewer, not the secret guard. History now sets the profile-ready flags itself. A chart save no longer reports failure when only the diet-flag save failed. Editors cannot change a page's status. Preview is no longer open to guests. A rebuild leaves a generated recipe alone when its text is no longer the template. A week goal that names a drug or a condition is not sent to the model. Chart failures log a redacted exception.</p>
+<p class="doc-body"><strong>Why.</strong> The diet-flag form depended on stash keys the action did not set. Edit could publish. Preview skipped the admin gate for anonymous requests. Rebuild wiped user edits. Goal text could carry a diagnosis into the recipe prompt.</p>
+<p class="doc-body"><strong>Files.</strong> <code>lib/Comserv/Controller/HealthKitchen.pm</code>, <code>lib/Comserv/Controller/Pages.pm</code>, <code>lib/Comserv/Controller/Root.pm</code>, <code>lib/Comserv/Util/HealthKitchen.pm</code>, <code>lib/Comserv/Util/HealthKitchen/AgePlan.pm</code>, <code>lib/Comserv/Util/HealthKitchen/WeekPlan.pm</code>, <code>t/hk_age_plan.t</code></p>
+</div>

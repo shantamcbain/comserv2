@@ -130,7 +130,8 @@
         if (d) d.addEventListener('click', function () {
             st.textContent = 'Saving draft…';
             post('/pages/ai_draft', { sitename: val('sitename'), title: val('title'), page_code: val('page_code'), body: wholeBody(),
-                description: val('description'), keywords: val('keywords'), menu: val('menu'), submenu: val('submenu'), link_order: val('link_order') })
+                description: val('description'), keywords: val('keywords'), menu: val('menu'), submenu: val('submenu'),
+                link_order: val('link_order'), page_type: val('page_type') })
                 .then(function (r) {
                     if (!r || !r.success) { st.textContent = (r && r.error) || 'Draft save failed'; return; }
                     st.innerHTML = ''; var a = document.createElement('a'); a.href = r.edit_url; a.textContent = 'Draft saved: open ' + r.page_code;
