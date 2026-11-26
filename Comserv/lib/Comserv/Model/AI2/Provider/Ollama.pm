@@ -193,7 +193,7 @@ sub chat {
             (ref $_ ? ($_->{name} // '') : $_ // '') eq $model
         } @$running;
     };
-    my $timeout = $is_cold ? 480 : 120;
+    my $timeout = $args{timeout} ? $args{timeout} : ($is_cold ? 480 : 120);
     $ollama->timeout($timeout);   # triggers UA rebuild via Connection role
 
     my $r = try {

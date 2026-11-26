@@ -3,7 +3,9 @@ package Comserv::Util::EditorFile;
 use strict;
 use warnings;
 use namespace::autoclean;
+use Cwd qw(abs_path);
 use File::Copy qw(copy);
+use File::Spec;
 use File::Temp qw(tempfile);
 use Encode qw(decode FB_CROAK);
 
@@ -48,8 +50,12 @@ via C<< $c->path_to('') >>.
 sub new {
     my ($class, $c) = @_;
     my $root = $c->path_to('');
+    $root = defined $root ? "$root" : '';
+    $root =~ s{/+$}{};
+    my $canon = $root ? abs_path($root) : undef;
+    $root = $canon if $canon;
     bless {
-        root => "$root",
+        root => $root,
         c    => $c,
     }, $class;
 }
@@ -66,19 +72,99 @@ sub root {
 }
 
 # ---------------------------------------------------------------------------
-# Internal: resolve a relative path to an absolute path under the project root
+# Internal: turn an editor path into an app-relative path under the project
+# root. The frontend may send a normal app-relative path, a leading
+# "Comserv/" repo-subdir prefix, or an absolute path (app dir or repo root).
+# Blindly joining those onto the root produced the doubled path
+# ".../Comserv/../home/.../Comserv/Comserv/..." and leftover nested writes.
 # ---------------------------------------------------------------------------
-sub _resolve_path {
+sub _normalize_rel {
     my ($self, $rel_path) = @_;
-    return "$self->{root}/$rel_path";
+    return unless defined $rel_path && !ref $rel_path;
+    my $p = "$rel_path";
+    $p =~ s/^\s+|\s+$//g;
+    $p =~ s#\\#/#g;
+    return if $p eq '' || $p =~ /\0/;
+
+    my $root = $self->{root} // '';
+    $root =~ s{/+$}{};
+    return unless length $root;
+
+    if ($p =~ m{^/}) {
+        $p =~ s{/+$}{} unless $p eq '/';
+        if ($p eq $root) {
+            return;
+        }
+        elsif ($p =~ m{^\Q$root\E/}) {
+            $p = substr($p, length($root));
+        }
+        else {
+            my $repo = $root;
+            $repo =~ s{/[^/]+$}{};
+            if (length $repo && $p =~ m{^\Q$repo\E/}) {
+                $p = substr($p, length($repo));
+            }
+            else {
+                return;
+            }
+        }
+    }
+
+    $p =~ s{^/+}{};
+    $p =~ s{^\./+}{};
+    # Same leading repo-subdir strip used by AI2::_ai2_repo_rel_path.
+    $p =~ s{^Comserv/}{};
+    $p =~ s{//+}{/}g;
+    $p =~ s{^/+}{};
+    $p =~ s{/$}{};
+    return if $p eq '' || $p eq '.';
+    return if $p =~ m{(^|/)\.\.(?:/|$)};
+    return $p;
 }
 
 # ---------------------------------------------------------------------------
-# Internal: check that the resolved path is under the project root
+# Internal: resolve a relative (or editor-supplied) path to an absolute path
+# under the project root. Returns undef when the path cannot be normalized.
+# ---------------------------------------------------------------------------
+sub _resolve_path {
+    my ($self, $rel_path) = @_;
+    my $rel = $self->_normalize_rel($rel_path);
+    return unless defined $rel && length $rel;
+    return "$self->{root}/$rel";
+}
+
+# ---------------------------------------------------------------------------
+# Internal: check that the resolved path is under the project root after
+# canonicalization (so "../" and prefix-sibling names cannot sneak through).
 # ---------------------------------------------------------------------------
 sub _path_allowed {
     my ($self, $full) = @_;
-    return $full =~ /^\Q$self->{root}\E/;
+    return 0 unless defined $full && length $full;
+    my $root = $self->{root} // '';
+    return 0 unless length $root;
+
+    # Dangling leaf symlink: -e is false, so only the parent would be checked,
+    # and a later write would create through the link outside the root.
+    return 0 if -l $full && !-e $full;
+
+    my $canon;
+    if (-e $full) {
+        $canon = abs_path($full);
+    }
+    else {
+        # Parent must already exist. write_file does not mkdir; refusing a
+        # missing parent is intentional (see t/util_editorfile.t).
+        my ($vol, $dir, $file) = File::Spec->splitpath($full);
+        my $parent = File::Spec->catpath($vol, $dir, '');
+        my $parent_abs = (-d $parent) ? abs_path($parent) : undef;
+        return 0 unless $parent_abs;
+        $canon = File::Spec->canonpath(File::Spec->catfile($parent_abs, $file));
+    }
+    return 0 unless defined $canon && length $canon;
+    $canon =~ s{/+$}{};
+    return 1 if $canon eq $root;
+    return 1 if $canon =~ m{^\Q$root\E/};
+    return 0;
 }
 
 =head2 read_file
@@ -102,7 +188,7 @@ sub read_file {
     my $full = $self->_resolve_path($rel_path);
 
     # Security: must be inside project root
-    unless ($self->_path_allowed($full)) {
+    unless ($full && $self->_path_allowed($full)) {
         return { error => 'Forbidden' };
     }
 
@@ -167,7 +253,11 @@ sub write_file {
     my $full = $self->_resolve_path($rel_path);
 
     # Security: must be inside project root
-    unless ($self->_path_allowed($full)) {
+    unless ($full && $self->_path_allowed($full)) {
+        return { success => 0, error => 'Forbidden' };
+    }
+    # Never write through a leaf symlink, including one swapped in after the check.
+    if (-l $full) {
         return { success => 0, error => 'Forbidden' };
     }
 
@@ -183,7 +273,7 @@ sub write_file {
     }
 
     # Validate Perl syntax before writing .pm / .pl files
-    if ($rel_path =~ /\.(pm|pl)$/i) {
+    if (($rel_path // '') =~ /\.(pm|pl)$/i || ($full // '') =~ /\.(pm|pl)$/i) {
         my ($tmp_fh, $tmp_path) = tempfile(
             SUFFIX => '.pl',
             UNLINK => 1,

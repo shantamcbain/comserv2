@@ -1,5 +1,6 @@
 /* Watch grok.com Settings -> Usage. Read visible %. Never touch cookies.
  * 1.4.6 (Oct 15 2026): settled Super Grok value only (see superGrokPct).
+ * 1.4.8 (Nov 24 2026): Grok Bot % uses the same section label/bar rule as SuperGrok.
  * 1.4.4 (Oct 14 2026): Super Grok overall % from the aria-label (e.g. "93%") under
  * "Weekly SuperGrok Limit"; Grok Bot % from aria-valuenow on the "Grok Bot usage"
  * bar; reset dates from the "Resets <date> at <time>" lines. Build/Voice sub-bars are extras. */
@@ -83,11 +84,40 @@
     }
 
     function botPct(root) {
+        // Nov 24 2026: SuperGrok already prefers the section number-flow
+        // aria-label and drops a read when the bar disagrees (1.4.6). Bot still
+        // returned the first [aria-valuenow] / progressbar whose label matched
+        // /grok bot/, so a stale bar could stay at 67 while the visible meter
+        // showed 84.6%. Same rule: label in the "Weekly Grok Bot Limit" section
+        // (after its heading, before "Extra Usage"), compare with the section bar.
+        var botLab = labelEl(root, 'Weekly Grok Bot Limit');
+        var stopLab = labelEl(root, 'Extra Usage');
+        var label = null;
+        var bar = null;
+        if (botLab) {
+            var nums = root.querySelectorAll('number-flow-react[aria-label], [role="img"][aria-label$="%"]');
+            for (var i = 0; i < nums.length && label == null; i++) {
+                var a = nums[i].getAttribute('aria-label') || '';
+                if (!/^\s*\d{1,3}(?:\.\d+)?\s*%\s*$/.test(a)) continue;
+                if (inSgSection(nums[i], botLab, stopLab)) label = pct(a);
+            }
+            var bars = root.querySelectorAll('[role="progressbar"][aria-valuenow], [aria-valuenow]');
+            for (var k = 0; k < bars.length && bar == null; k++) {
+                var bl = bars[k].getAttribute('aria-label') || '';
+                if (!/grok\s*bot/i.test(bl)) continue;
+                if (!inSgSection(bars[k], botLab, stopLab)) continue;
+                bar = pct(bars[k].getAttribute('aria-valuenow'));
+                if (bar == null) bar = pct((bl.match(/\d{1,3}(?:\.\d+)?\s*%/) || [])[0]);
+            }
+            if (label != null && bar != null && Math.abs(label - bar) > 1) return null;
+            if (label != null) return label;
+            if (bar != null) return bar;
+        }
         var els = root.querySelectorAll('[aria-valuenow], [role="progressbar"]');
-        for (var i = 0; i < els.length; i++) {
-            var lab = els[i].getAttribute('aria-label') || '';
+        for (var j = 0; j < els.length; j++) {
+            var lab = els[j].getAttribute('aria-label') || '';
             if (/grok\s*bot/i.test(lab)) {
-                var v = pct(els[i].getAttribute('aria-valuenow'));
+                var v = pct(els[j].getAttribute('aria-valuenow'));
                 if (v == null) v = pct((lab.match(/\d{1,3}(?:\.\d+)?\s*%/) || [])[0]);
                 if (v != null) return v;
             }

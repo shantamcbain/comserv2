@@ -367,9 +367,12 @@ sub select_provider_and_model {
         agent_id        => $ctx{agent_id},
         %ctx,
     );
-    # Also run classify to surface quota warning for system message
-    my $cl = $router->classify_prompt_for_routing($c, $ctx{prompt} || $ctx{user_prompt},
-        agent_id => $ctx{agent_id}, phase => $ctx{phase}, %ctx);
+    # select_model already ran classify_prompt_for_routing and stashed
+    # ai2_route_cl. A second call used to be another ~5s Ollama generate
+    # (Nov 24 /ai2/chat "What is 2+2?" was ~5s + 2.4s classify).
+    my $cl = (ref $c && $c->can('stash') && ref($c->stash) eq 'HASH' && $c->stash->{ai2_route_cl})
+        || $router->classify_prompt_for_routing($c, $ctx{prompt} || $ctx{user_prompt},
+            agent_id => $ctx{agent_id}, phase => $ctx{phase}, %ctx);
     return ($prov, $model, $cl);
 }
 

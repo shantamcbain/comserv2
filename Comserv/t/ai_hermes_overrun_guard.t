@@ -935,4 +935,47 @@ ok 'openrouter/qwen/qwen3-coder' =~ $Comserv::Util::AI::HermesOverrunGuard::PAID
     ok grep({ /openrouter_paid calls in 15 min \(limit 30\)/ } @{ $d->{reasons} || [] }), 'other paid models keep the 30 limit';
 }
 
+
+# Todo #2759: behavior of the GuardAutoMove wiring (not a source-text scan).
+{
+    my $part_cm = {
+        name     => 'openrouter/particle-ai/particle-1',
+        provider => 'openrouter',
+        default  => 'particle-ai/particle-1',
+        paid     => 1,
+        base_url => 'https://openrouter.ai/api/v1',
+        api_mode => 'chat_completions',
+    };
+    my $chain = [
+        { tier => 'paid', provider => 'openrouter', model => 'particle-ai/particle-1' },
+        { tier => 'free', provider => 'openrouter', model => 'baidu/ernie-5.5-flash-preview:free' },
+    ];
+    my $plan = $G->can('build_trip_plan')->(
+        reasons       => ['OpenRouter day $6.00 over $3.00 cap'],
+        current_model => $part_cm,
+        cap_exempt    => { 'particle-ai/particle-1' => 1 },
+        or_ids        => $IDS,
+        health        => {},
+        chain         => $chain,
+        emergency     => [],
+        supergrok     => { locked => 1 },
+        allowed_paid  => {},
+    );
+    is $plan->{target}{default}, 'baidu/ernie-5.5-flash-preview:free',
+        'OpenRouter cap trip does not keep cap-exempt particle-1 as the target';
+
+    my $thrash = $G->can('build_trip_plan')->(
+        reasons       => ['thrash: 40 calls'],
+        current_model => $part_cm,
+        cap_exempt    => { 'particle-ai/particle-1' => 1 },
+        or_ids        => $IDS,
+        health        => {},
+        chain         => $chain,
+        emergency     => [],
+        supergrok     => { locked => 1 },
+    );
+    is $thrash->{target}{default}, 'particle-ai/particle-1',
+        'thrash trip still keeps cap-exempt particle-1 (safe_trip_target only acts on OpenRouter caps)';
+}
+
 done_testing();

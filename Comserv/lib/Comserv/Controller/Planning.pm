@@ -46,6 +46,7 @@ sub daily :Path('/planning/daily') :Args {
     my $sitename = $c->stash->{SiteName} || $c->session->{SiteName} || 'CSC';
     my $is_csc   = (uc($sitename) eq 'CSC') ? 1 : 0;
     my $is_csc_admin = Comserv::Util::AdminAuth->new->is_csc_admin($c);
+    my $worktree_list = eval { _build_worktree_list($c) } || [];
 
     # Detect local/dev domain (.local, .zero, localhost) — shown branch servers panel
     my $req_host = $c->req->uri->host_port;
@@ -337,7 +338,7 @@ sub daily :Path('/planning/daily') :Args {
     my $day_branch = $c->stash->{app_workflow} // 'main';
     if ($day_branch ne 'main') {
         my $day_hint = '';
-        my $day_list = eval { _build_worktree_list($c) } || [];
+        my $day_list = $worktree_list;
         my ($day_wt) = grep { ($_->{name} || '') eq $day_branch } @$day_list;
         $day_hint = $day_wt->{project_id} if $day_wt;
         my @day_pids = eval {
@@ -693,7 +694,7 @@ sub daily :Path('/planning/daily') :Args {
         if (!$show_all_projects && $cur_branch ne 'main') {
             my $hint = ($filter_project && $filter_project =~ /^\d+$/) ? $filter_project : '';
             if (!$hint) {
-                my $list = _build_worktree_list($c);
+                my $list = $worktree_list;
                 my ($wt) = grep { ($_->{name} || '') eq $cur_branch } @$list;
                 $hint = $wt->{project_id} if $wt;
             }
@@ -1050,7 +1051,7 @@ sub daily :Path('/planning/daily') :Args {
         # source of truth) so the planning tab no longer carries a duplicated
         # static branch→port map. Each entry mirrors the old all_branches shape
         # (name, port, label, url, cmd) but is derived from the config.
-        worktree_list     => _build_worktree_list($c),
+        worktree_list     => $worktree_list,
 
         current_date_str  => $current_date_str,
         current_display   => $current_display,

@@ -6,6 +6,7 @@ use POSIX ();
 use Comserv::Util::Logging;
 use Comserv::Util::Git;
 use JSON qw(decode_json);
+use Scalar::Util qw(refaddr);
 
 =head1 NAME
 
@@ -32,11 +33,30 @@ normal todo UI.
 
 =cut
 
-use constant STALE_90_DAYS  => 90;
-use constant STALE_180_DAYS => 180;
+use constant STALE_90_DAYS       => 90;
+use constant STALE_180_DAYS      => 180;
+use constant ATTENTION_CACHE_TTL => 120;
 
 my $_wt_config;
 my $_wt_config_mtime;
+my %_CACHE;
+
+sub clear_cache {
+    %_CACHE = ();
+}
+
+sub _cache_get {
+    my ($key) = @_;
+    my $entry = $_CACHE{$key} or return undef;
+    return undef if (time() - $entry->{ts}) >= ATTENTION_CACHE_TTL;
+    return $entry->{data};
+}
+
+sub _cache_set {
+    my ($key, $data) = @_;
+    $_CACHE{$key} = { ts => time(), data => $data };
+    return $data;
+}
 
 =head2 _logging
 
@@ -156,10 +176,17 @@ per the 2026-10-26 decision on todo #2616.
 =cut
 
 sub branch_attention {
-    my ($self, $c) = @_;
+    my ($self, $c, $opts) = @_;
+    $opts //= {};
     my $cfg = _worktree_config();
+    my $ckey = 'branch_attention:' . ($_wt_config_mtime // 'none');
+    if (!$opts->{force}) {
+        my $cached = _cache_get($ckey);
+        return $cached if $cached;
+    }
     my $branches = $cfg->{branches} // {};
     my $git = Comserv::Util::Git->new;
+    my $wt_map = eval { $git->worktree_checkout_map($c) } || {};
     my @out;
 
     for my $name (sort keys %$branches) {
@@ -180,10 +207,13 @@ sub branch_attention {
             attention_reason => 'current',
         };
 
-        my $wt_path = eval { $git->worktree_checkout_path_for_branch($c, $name) };
-        if ($@) {
-            _logging()->log_with_details($c, 'warn', __FILE__, __LINE__,
-                'branch_attention', "worktree resolve failed for '$name': $@");
+        my $wt_path = $wt_map->{$name};
+        if (!defined $wt_path) {
+            $wt_path = eval { $git->worktree_checkout_path_for_branch($c, $name) };
+            if ($@) {
+                _logging()->log_with_details($c, 'warn', __FILE__, __LINE__,
+                    'branch_attention', "worktree resolve failed for '$name': $@");
+            }
         }
         if ($wt_path && -e "$wt_path/.git") {
             $row->{path}   = $wt_path;
@@ -203,19 +233,21 @@ sub branch_attention {
                         'branch_attention', "rev-list failed for '$name': " . ($lr->{error} // ''));
                 }
 
-                my $dr = $git->_run($c, 'diff', '--stat', '--no-color', 'main...HEAD',
-                    { repo => $wt_path });
-                if (defined $dr->{output}) {
-                    my @lines = split /\n/, $dr->{output};
-                    # Last line of --stat is summary like "X files changed, Y insertions..."
-                    # Count non-empty non-summary lines as changed files.
-                    my $count = 0;
-                    for my $l (@lines) {
-                        next if $l =~ /^\s*$/;
-                        next if $l =~ /files? changed/;
-                        $count++;
+                if ($row->{ahead_main} > 0) {
+                    my $dr = $git->_run($c, 'diff', '--stat', '--no-color', 'main...HEAD',
+                        { repo => $wt_path });
+                    if (defined $dr->{output}) {
+                        my @lines = split /\n/, $dr->{output};
+                        # Last line of --stat is summary like "X files changed, Y insertions..."
+                        # Count non-empty non-summary lines as changed files.
+                        my $count = 0;
+                        for my $l (@lines) {
+                            next if $l =~ /^\s*$/;
+                            next if $l =~ /files? changed/;
+                            $count++;
+                        }
+                        $row->{unique_files} = $count;
                     }
-                    $row->{unique_files} = $count;
                 }
             }
             else {
@@ -262,7 +294,7 @@ sub branch_attention {
         ($a->{last_commit} || '9999-99-99') cmp ($b->{last_commit} || '9999-99-99')
     } @out;
 
-    return \@out;
+    return _cache_set($ckey, \@out);
 }
 
 =head2 project_attention($c)
@@ -287,8 +319,14 @@ Return projects that need attention: open work but newest real activity older th
 =cut
 
 sub project_attention {
-    my ($self, $c) = @_;
+    my ($self, $c, $opts) = @_;
+    $opts //= {};
     my $schema = $c->model('DBEncy');
+    my $ckey = 'project_attention:' . (refaddr($schema) // 'none');
+    if (!$opts->{force}) {
+        my $cached = _cache_get($ckey);
+        return $cached if $cached;
+    }
     my $now_day = _now_epoch_day();
 
     my $todo_rs = $schema->resultset('Todo')->search({
@@ -347,9 +385,20 @@ sub project_attention {
             'project_attention', "Could not build cross-blocker map: $@");
     }
 
+    my %proj_by_id;
+    if (%proj_stats) {
+        eval {
+            my @prows = $schema->resultset('Project')->search(
+                { id => { -in => [keys %proj_stats] } },
+                { columns => [qw(id name project_code parent_id sitename)] }
+            )->all;
+            %proj_by_id = map { $_->id => $_ } @prows;
+        };
+    }
+
     my @out;
     for my $pid (sort { $a <=> $b } keys %proj_stats) {
-        my $project = eval { $schema->resultset('Project')->find($pid) };
+        my $project = $proj_by_id{$pid};
         next unless $project;
         my $stats = $proj_stats{$pid};
         my $newest_epoch = $stats->{newest_epoch};
@@ -384,7 +433,7 @@ sub project_attention {
         };
     }
 
-    return \@out;
+    return _cache_set($ckey, \@out);
 }
 
 =head2 stale_review_queue($c)
@@ -404,15 +453,22 @@ Return open/new todos untouched for 180+ days, with a suggested triage class:
 =cut
 
 sub stale_review_queue {
-    my ($self, $c) = @_;
+    my ($self, $c, $opts) = @_;
+    $opts //= {};
     my $schema = $c->model('DBEncy');
+    my $ckey = 'stale_review_queue:' . (refaddr($schema) // 'none');
+    if (!$opts->{force}) {
+        my $cached = _cache_get($ckey);
+        return $cached if $cached;
+    }
     my $now_day = _now_epoch_day();
 
     my $rs = $schema->resultset('Todo')->search({
         status => { -in => [1, 'NEW', 'open', 2, 'In-Process', 'in progress'] },
     });
 
-    my @out;
+    my @candidates;
+    my %needed_pids;
     while (my $todo = $rs->next) {
         my $activity = _activity_date({
             last_mod_date    => $todo->last_mod_date,
@@ -436,13 +492,13 @@ sub stale_review_queue {
             $class = 'done-not-closed';
         }
 
-        my $project = eval { $schema->resultset('Project')->find($todo->project_id) };
-        push @out, {
+        my $pid = $todo->project_id;
+        $needed_pids{$pid} = 1 if defined $pid && $pid ne '';
+        push @candidates, {
             record_id      => $todo->record_id,
             subject        => $subject,
-            project_id     => $todo->project_id // '',
-            project_name   => $project ? ($project->name // '') : '',
-            project_code   => $project ? ($project->project_code // '') : ($todo->project_code // ''),
+            project_id     => $pid // '',
+            todo_proj_code => $todo->project_code // '',
             status         => $todo->status // '',
             priority       => $todo->priority // 5,
             stale_days     => $stale_days,
@@ -451,9 +507,38 @@ sub stale_review_queue {
         };
     }
 
+    my %proj_by_id;
+    if (%needed_pids) {
+        eval {
+            my @prows = $schema->resultset('Project')->search(
+                { id => { -in => [keys %needed_pids] } },
+                { columns => [qw(id name project_code)] }
+            )->all;
+            %proj_by_id = map { $_->id => $_ } @prows;
+        };
+    }
+
+    my @out;
+    for my $item (@candidates) {
+        my $pid = $item->{project_id};
+        my $project = (defined $pid && $pid ne '') ? $proj_by_id{$pid} : undef;
+        push @out, {
+            record_id      => $item->{record_id},
+            subject        => $item->{subject},
+            project_id     => $pid,
+            project_name   => $project ? ($project->name // '') : '',
+            project_code   => $project ? ($project->project_code // '') : $item->{todo_proj_code},
+            status         => $item->{status},
+            priority       => $item->{priority},
+            stale_days     => $item->{stale_days},
+            suggested_class=> $item->{suggested_class},
+            activity_date  => $item->{activity_date},
+        };
+    }
+
     # Oldest first in the review queue so the worst staleness is at the top.
     @out = sort { $b->{stale_days} <=> $a->{stale_days} || $a->{record_id} <=> $b->{record_id} } @out;
-    return \@out;
+    return _cache_set($ckey, \@out);
 }
 
 1;
