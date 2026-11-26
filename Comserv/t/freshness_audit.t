@@ -202,6 +202,45 @@ ok $route{'main/docs'},       'an undocumented code surface stays with the trunk
 is $route{'main/docs'}{project_id}, 311, 'filed under Release Engineering';
 ok $route{'main/projects'},   'an unowned project stays with the trunk';
 
+my $docs_routed = $fa->route_findings(
+    $composed,
+    owner_map => { 100 => { branch => 'git',    project_id => 238 },
+                   238 => { branch => 'schema', project_id => 5 },
+                   300 => { branch => '3d',     project_id => 272 } },
+    fallback  => { branch => 'main', project_id => 311 },
+    docs_owner => { branch => 'Documentation', project_id => 47 },
+);
+my %docs_route = map { ($_->{branch} . '/' . $_->{group} => $_) } @$docs_routed;
+ok $docs_route{'Documentation/docs'}, 'docs findings file to the documentation master';
+is $docs_route{'Documentation/docs'}{project_id}, 47, 'documentation master project id';
+ok !$docs_route{'schema/docs'}, 'a page project_id does not steal the docs queue';
+ok !$docs_route{'main/docs'}, 'undocumented surfaces follow the docs owner when one is set';
+ok $docs_route{'git/todos'}, 'todo routing is unchanged by the docs owner';
+
+my $div = $fa->db_page_divergence(index_rows => [
+    { file_path => 'Comserv/root/Documentation/A.tt', content_hash => 'aaa', file_hash => 'bbb' },
+    { file_path => 'Comserv/root/Documentation/B.tt', content_hash => 'ccc', file_hash => 'ccc' },
+    { file_path => 'Comserv/root/Documentation/C.tt', content_hash => 'ddd', file_hash => '' },
+]);
+is $div->{counts}{findings}, 1, 'only a stored hash that differs from the file is divergence';
+is $div->{rows}[0]{action}, 'db_diverged', 'the action names the mismatch';
+
+SKIP: {
+    skip 'Template::Parser not installed', 2 unless eval { require Template::Parser; 1 };
+    require File::Temp;
+    my $dir = File::Temp::tempdir(CLEANUP => 1);
+    open my $bad, '>', "$dir/Bad.tt" or die $!;
+    print $bad "[% META title = \"x\" |%]\n";
+    close $bad;
+    open my $good, '>', "$dir/Good.tt" or die $!;
+    print $good "[% META title = \"x\" %]\n<p>ok</p>\n";
+    close $good;
+    my $parsed = $fa->tt_parse_findings($dir);
+    my @errs = grep { $_->{action} eq 'parse_error' } @$parsed;
+    is scalar @errs, 1, 'only the broken page is a parse error';
+    like $errs[0]{doc}, qr/Bad\.tt/, 'the finding names the file that does not parse';
+}
+
 # the audit's own todos are never counted as stale work
 my $own = $fa->todo_staleness(
     rows => [ { record_id => 9, project_id => 100, status => '2',

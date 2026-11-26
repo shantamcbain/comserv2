@@ -4,16 +4,19 @@
 #   script/workday_standard.pl --freshness           # stale docs/projects/todos only
 #   script/workday_standard.pl --raise-audit-todos   # one audit todo per finding group
 #   script/workday_standard.pl --end-of-day
-# --check and --freshness are read-only. --end-of-day stops every branch server
-# except :4006 and signals Hermes dashboard/gateway processes. It does not close
-# todo logs.
+# --check and --freshness are read-only. --end-of-day files the freshness audit
+# first (while the API is still up), then stops every branch server except :4006
+# and signals Hermes dashboard/gateway processes. It does not close todo logs.
 #
 # The freshness report is produced by GET /api/workday/check, because that is the
 # only process that holds the DB handle; this script renders and files it.
+# Parse errors are added here: the cron checkout has the .tt files, and a file
+# that does not parse is not the page the app rendered.
 use strict;
 use warnings;
 use FindBin;
 use lib "$FindBin::Bin/../lib";
+use lib "$FindBin::Bin/../local/lib/perl5";
 use JSON::PP ();
 use Time::Local ();
 use Comserv::Util::WorkdayStandard;
@@ -53,26 +56,28 @@ sub _plus_days {
     return sprintf('%04d-%02d-%02d', $g[5] + 1900, $g[4] + 1, $g[3]);
 }
 
-# --- freshness: report, or file it as one todo per group ----------------------
-if ($fresh || $raise) {
+# File one open todo per (owning branch, group). A second run updates that todo.
+# Does not exit: --end-of-day still has to stop servers if filing fails.
+sub _file_audit {
     my $check = _get("$base/api/workday/check");
     my $f = $check && $check->{freshness};
     unless ($f && $f->{success}) {
-        print $json->encode({ success => 0, error => ($f && $f->{error}) || 'freshness unavailable' });
-        exit 2;
-    }
-    if ($fresh) {
-        print $json->encode($f);
-        exit(($f->{totals}{findings} // 0) ? 2 : 0);
+        return { success => 0, error => ($f && $f->{error}) || 'freshness unavailable' };
     }
 
     require Comserv::Util::FreshnessAudit;
-    # One todo per (owning branch, group). The trunk keeps only what no branch owns,
-    # which is what an integration branch is for.
+    my $parsed = Comserv::Util::FreshnessAudit->tt_parse_findings(
+        "$FindBin::Bin/../root/Documentation");
+    if ($parsed && @$parsed) {
+        $f->{docs} ||= { rows => [], counts => {} };
+        push @{ $f->{docs}{rows} }, @$parsed;
+    }
+
     my $plan = Comserv::Util::FreshnessAudit->route_findings(
         $f,
-        owner_map => ($f->{owners} || {}),
-        fallback  => ($f->{fallback} || {}),
+        owner_map  => ($f->{owners} || {}),
+        fallback   => ($f->{fallback} || {}),
+        docs_owner => ($f->{docs_owner} || {}),
     );
     my $list = _get("$base/api/todos?limit=5000");
     my %open_subject;
@@ -100,8 +105,6 @@ if ($fresh || $raise) {
         my $r = _post('/api/todo/create', {
             subject => $p->{subject}, description => $p->{description},
             start_date => $today, due_date => $due, priority => 3, status => 1,
-            # The API resolves developer to a real user row; the audit is filed to
-            # the site owner, who is the one who acts on it.
             developer => ($ENV{WORKDAY_AUDIT_OWNER} || 'Shanta'),
             (defined $p->{project_id} ? (project_id => $p->{project_id}) : ()),
             actor => 'hermes-agent',
@@ -115,9 +118,28 @@ if ($fresh || $raise) {
                             error => ($r && $r->{error}) || 'create failed' };
         }
     }
-    print $json->encode({ success => @failed ? 0 : 1, branch => $f->{branch},
-                          created => \@created, updated => \@updated, failed => \@failed });
-    exit(@failed ? 1 : 0);
+    return { success => @failed ? 0 : 1, branch => $f->{branch},
+             created => \@created, updated => \@updated, failed => \@failed };
+}
+
+if ($fresh && !$raise && !$end) {
+    my $check = _get("$base/api/workday/check");
+    my $f = $check && $check->{freshness};
+    unless ($f && $f->{success}) {
+        print $json->encode({ success => 0, error => ($f && $f->{error}) || 'freshness unavailable' });
+        exit 2;
+    }
+    print $json->encode($f);
+    exit(($f->{totals}{findings} // 0) ? 2 : 0);
+}
+
+my $filed;
+if ($raise || $end) {
+    $filed = _file_audit();
+    unless ($end) {
+        print $json->encode($filed);
+        exit(($filed && $filed->{success}) ? 0 : 1);
+    }
 }
 
 my $ws = _get("$base/api/todo/work_status");
@@ -127,6 +149,7 @@ my $todo_note = $ws ? '' : "todo work_status unreachable at $base";
 my $report;
 if ($end) {
     $report = Comserv::Util::WorkdayStandard->end_of_day(confirm => 1, work_rows => $rows);
+    $report->{audit_todos} = $filed if $filed;
 } else {
     $report = Comserv::Util::WorkdayStandard->check(work_rows => $rows);
     # The cron runs --check, so the freshness totals have to reach this report or
