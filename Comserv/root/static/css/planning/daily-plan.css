@@ -607,6 +607,14 @@
     display: flex;
 }
 
+/* Start Day report sits above floating buttons and stays until a choice. */
+#start-day-report.branch-modal-overlay {
+    z-index: 2147483600;
+}
+#start-day-report .branch-modal-body a {
+    color: var(--link-color, var(--primary-color));
+}
+
 .branch-modal {
     background: var(--bg-color,#fff);
     border: 1px solid var(--border-color);

@@ -176,17 +176,24 @@ sub queue {
 
     my $mime = lc($a{mime} || 'image/jpeg');
     return _fail(415, 'not_an_image', 'Only image uploads can be read.') unless $mime =~ m{^image/[\w.+-]+$};
-    my ($ext) = $mime =~ m{^image/(jpe?g|png|webp|gif|heic)$};
-    $ext = 'jpg' if !$ext || $ext eq 'jpeg';
+    require Comserv::Util::ItemImage;
+    my $shrunk = Comserv::Util::ItemImage->shrink_to_jpeg($src);
+    unless ($shrunk && -s $shrunk) {
+        $self->_log($c, 'error', 'could not shrink photo before store');
+        return _fail(500, 'shrink_failed', 'Could not shrink the photo.');
+    }
 
     my $id  = $self->_new_id;
     my $dir = $self->_dir($site);
     eval { make_path($dir) unless -d $dir };
-    my $photo = "$dir/$id.$ext";
-    unless (eval { File::Copy::copy($src, $photo) } && -s $photo) {
+    my $photo = "$dir/$id.jpg";
+    unless (eval { File::Copy::copy($shrunk, $photo) } && -s $photo) {
+        unlink $shrunk;
         $self->_log($c, 'error', "could not store photo in $dir: " . ($@ || $!));
         return _fail(500, 'store_failed', 'Could not store the photo for reading.');
     }
+    unlink $shrunk;
+    $mime = 'image/jpeg';
     my $loc = $a{location_id};
     $loc = undef unless defined $loc && $loc =~ /^\d+$/;
     my $rec = {
@@ -219,8 +226,8 @@ sub _shape {
           . '"supplier":"seller name","supplier_contact":{"phone":"","email":"","address":"","website":""},'
           . '"invoice_number":"","date":"YYYY-MM-DD","subtotal":0.00,"tax":0.00,"shipping":0.00,"total":0.00,'
           . '"lines":[{"name":"product description","sku":"item code if printed, else empty","qty":1,"unit_price":0.00}]}'
-        : '{"raw_text":"all label / packaging text you can read",'
-          . '"lines":[{"name":"short product name","sku_or_label_text":"code or label text, else empty","qty":1}]}';
+        : '{"raw_text":"all text on the bin tag or labels",'
+          . '"lines":[{"name":"item name from the tag","sku_or_label_text":"code if printed, else empty","qty":1,"unit_price":0.00}]}';
 }
 
 sub prompt_for {
@@ -239,13 +246,14 @@ Use numbers for qty, unit_price and the totals. Empty string when a text value i
 END
     }
     return <<"END";
-This photo shows physical products (on a shelf, in a box, or on a table).
-First transcribe all label text you can read into raw_text.
-Then list each DISTINCT product you can see and how many of it are visible.
+This photo may be a bin tag, or products on a shelf.
+A bin tag prints the item name and the selling price. Put that name in lines[0].name and the selling price in lines[0].unit_price.
+First transcribe all text you can read into raw_text.
+Then list each distinct product. Do not invent a name or a price that is not printed.
 
 Reply with JSON only, exactly this shape:
 $shape
-Count only what you can see; never guess. No prose outside the JSON.
+Use a number for qty and unit_price. Empty string when a text value is not printed. No prose outside the JSON.
 END
 }
 
@@ -282,7 +290,7 @@ sub parse_text {
             name       => substr($name, 0, 250),
             sku        => substr($sku, 0, 100),
             qty        => $qty + 0,
-            unit_price => ($mode eq 'invoice' && defined $price) ? $price + 0 : undef,
+            unit_price => defined $price ? $price + 0 : undef,
         };
     }
     my $raw_text = _str($json->{raw_text});
@@ -543,6 +551,7 @@ sub view {
     my ($self, $c, $schema, %a) = @_;
     my $rec = $self->_load($a{sitename}, $a{read_id});
     return _fail(404, 'not_found', 'Photo read not found.') unless $self->_owned($rec, %a);
+    $self->_save_bin_tag_image($c, $schema, $rec) if $c && $schema;
     return { ok => 1, read => $self->_present($c, $schema, $rec) };
 }
 
@@ -615,6 +624,7 @@ sub _present {
         invoice   => $invoice,
         lines     => \@lines,
         error     => $rec->{error},
+        ($rec->{image_item_id} ? (image_item_id => 0 + $rec->{image_item_id}, image_path => $rec->{image_path}) : ()),
         ($rec->{result} ? (result => $rec->{result}) : ()),
     };
 }
@@ -728,6 +738,45 @@ sub create_item {
             if $row && !(defined $row->barcode && $row->barcode =~ /\S/);
     }
     return 0 + $made->{id};
+}
+
+# A bin tag prints the item name and the selling price. Text lookup is cheaper
+# than comparing the photo to stored item pictures. Save the shrunk photo on
+# the matched item once, when the phone polls a ready items read.
+sub _save_bin_tag_image {
+    my ($self, $c, $schema, $rec) = @_;
+    return unless ($rec->{mode} // '') eq 'items';
+    return unless ($rec->{status} // '') eq 'ready';
+    return if $rec->{image_saved};
+    return unless $rec->{photo} && -f $rec->{photo};
+    my $item;
+    for my $l (@{ $rec->{parsed}{lines} || [] }) {
+        next unless _str($l->{name}) =~ /\S{3}/;
+        my $m = $self->match_line($schema, $rec->{sitename}, undef, $l);
+        next unless $m;
+        my $price = _pos($l->{unit_price});
+        my $sell = eval { $m->selling_price };
+        if (defined $price && defined $sell && $sell =~ /\d/ && abs($price - $sell) > 0.05) {
+            $self->_log($c, 'info', "bin tag price $price does not match item " . $m->id . " selling price $sell");
+            next;
+        }
+        $item = $m;
+        last;
+    }
+    return unless $item;
+    $rec->{image_saved} = 1;
+    $self->_save($rec->{sitename}, $rec->{read_id}, $rec);
+    my $saved = $self->attach_photo($c, $rec, $item->id);
+    unless ($saved && $saved->{ok}) {
+        $rec->{image_saved} = 0;
+        $self->_save($rec->{sitename}, $rec->{read_id}, $rec);
+        $self->_log($c, 'warn', 'bin tag photo not saved: ' . (($saved && $saved->{error}) || 'failed'));
+        return;
+    }
+    $rec->{image_item_id} = 0 + $item->id;
+    $rec->{image_path} = $saved->{image_path};
+    $self->_save($rec->{sitename}, $rec->{read_id}, $rec);
+    $self->_log($c, 'info', "bin tag photo saved on item " . $item->id . " ($saved->{bytes} bytes)");
 }
 
 # Upload-shaped wrapper so a stored read photo goes through ItemImage->save

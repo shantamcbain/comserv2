@@ -4055,9 +4055,6 @@
                     if (_loadEl && _loadEl.parentNode) _loadEl.parentNode.removeChild(_loadEl);
                     var resp = d.response || d.error || (_isMorning ? 'Day started.' : 'Day closed.');
                     addMessage(resp, 'ai-message');
-                    if (d.success && window.location.pathname.includes('/planning/daily')) {
-                        setTimeout(function() { window.location.reload(); }, 800);
-                    }
                 })
                 .catch(function(e) {
                     if (_loadEl && _loadEl.parentNode) _loadEl.parentNode.removeChild(_loadEl);
