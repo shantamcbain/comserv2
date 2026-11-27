@@ -11,6 +11,14 @@
 *~
 *.orig
 
+# Credential-file backups and editor leftovers (also blocked by secret_guard
+# file-name rules). Covers db_config.json.backup.N and similar suffixes.
+db_config.json.*
+credentials.json.*
+auth.json.*
+.env.*
+!.env.example
+
 # Runtime data written by the app
 Comserv/data/ai_usage_readings.jsonl
 Comserv/data/*_cache.json

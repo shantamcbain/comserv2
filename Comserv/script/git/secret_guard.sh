@@ -105,7 +105,9 @@ while IFS= read -r -d '' status && IFS= read -r -d '' path; do
     case "$base" in
         *_encryption_key|.*_encryption_key|*.key|*.pem|*.p12|*.pfx|*.jks|*.kdbx|\
         id_rsa|id_rsa.*|id_rsa_*|id_ed25519|id_ed25519.*|id_ed25519_*|id_ecdsa*|id_dsa*|\
-        .env|.env.*|db_config.json|credentials.json|auth.json)
+        .env|.env.*|.env~|db_config.json|db_config.json.*|db_config.json~|\
+        credentials.json|credentials.json.*|credentials.json~|\
+        auth.json|auth.json.*|auth.json~)
             hit "$path" "file name matches a secret/key pattern"; continue ;;
     esac
     # Binary/entropy heuristic is for extensionless blobs and unknown types.

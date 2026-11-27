@@ -60,6 +60,15 @@ Comserv/speechfire/
 /Comserv/db_config.json.template
 /Comserv/config/api_credentials.json
 /Comserv/config/api/api_credentials.json
+# Credential-file backups and editor leftovers (AI/dev dumps). Never commit.
+# Covers .backup.N, .bak, .orig, .old, and any other suffix, in any directory.
+db_config.json.*
+credentials.json.*
+auth.json.*
+db_config.json~
+credentials.json~
+auth.json~
+*.json.bak
 /Comserv/config/api/ai_assistants.json
 /Comserv/config/database/*.json
 /config/dbi_config.json
@@ -67,6 +76,7 @@ Comserv/speechfire/
 # Environment variable files (NEVER commit these - contain secrets)
 .env
 .env.*
+.env~
 !.env.example
 
 # Logs
