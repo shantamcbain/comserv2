@@ -2399,23 +2399,33 @@
     }
     
     // Helper function to send AI request after context is ready
-    // Daily Planning (todo #2840 phase 1): ask the server for context=daily_plan
-    // when this page is /planning/daily* or the my-day mount point is present.
-    // Date comes from the mount point's data-date, else the URL date segment.
-    // Never send a todo list — the server loads it.
+    // Daily Planning (todo #2840): ask the server for context=daily_plan when
+    // the originating page is /planning/daily* or /planning/my_day*, or the
+    // my-day mount point is present (this document or the opener, for /ai/widget).
+    // Date comes from the mount data-date, else the URL date segment.
+    // Never send a todo list -- the server loads it.
     function attachDailyPlanContext(payload) {
         try {
-            var path = (window.location && window.location.pathname) || '';
+            var path = '';
+            try { path = _originatingPathname() || ''; } catch (e0) { path = ''; }
+            if (!path) path = (window.location && window.location.pathname) || '';
             var panel = document.getElementById('planning-my-day-ai-panel');
-            var onDaily = /^\/planning\/daily(?:\/|$)/.test(path);
-            if (!onDaily && !panel) return;
+            if (!panel) {
+                try {
+                    if (window.opener && !window.opener.closed && window.opener.document) {
+                        panel = window.opener.document.getElementById('planning-my-day-ai-panel');
+                    }
+                } catch (e1) { /* cross-origin opener: ignore */ }
+            }
+            var onPlan = /^\/planning\/(?:daily|my_day)(?:\/|$)/.test(path);
+            if (!onPlan && !panel) return;
             payload.context = 'daily_plan';
             var date = '';
             if (panel) {
                 date = (panel.getAttribute('data-date') || '').trim();
             }
             if (!date) {
-                var m = path.match(/^\/planning\/daily\/(\d{4}-\d{2}-\d{2})(?:\/|$)/);
+                var m = path.match(/^\/planning\/(?:daily|my_day)\/(\d{4}-\d{2}-\d{2})(?:\/|$)/);
                 if (m) date = m[1];
             }
             if (date && /^\d{4}-\d{2}-\d{2}$/.test(date)) {

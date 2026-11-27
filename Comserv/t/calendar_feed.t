@@ -53,6 +53,19 @@ my $CF = 'Comserv::Util::CalendarFeed';
     like($ics, qr/TRIGGER:-PT1H\r\n/, 'trigger');
     like($ics, qr/URL:https:\/\/csc\.example\/todo\/details\?record_id=1/, 'item links to todo');
     unlike($ics, qr/[^\r]\n/, 'no bare LF');
+
+    my $ics_r = $CF->build_ics(name => 'T', now => '2026-11-04 15:00:00', events => [
+        { uid => 'todo-3@comserv', summary => 'Daily meal',
+          start_dt => '2026-11-04 12:00:00', end_dt => '2026-11-04 12:30:00',
+          rrule => 'FREQ=DAILY', sitename => 'CSC' } ]);
+    like($ics_r, qr/RRULE:FREQ=DAILY\r\n/, 'build_ics emits RRULE');
+
+    my $ics_full = $CF->build_ics(name => 'T', now => '2026-11-04 15:00:00', events => [
+        { uid => 'todo-4@comserv', summary => 'Ordinal monthly',
+          start_dt => '2026-11-02 09:00:00', end_dt => '2026-11-02 10:00:00',
+          rrule => 'FREQ=MONTHLY;BYDAY=1MO,-1FR;BYMONTHDAY=15;COUNT=5', sitename => 'CSC' } ]);
+    like($ics_full, qr/RRULE:FREQ=MONTHLY;BYDAY=1MO,-1FR;BYMONTHDAY=15;COUNT=5\r\n/,
+        'build_ics emits the RRULE unchanged');
 }
 
 # ---------------------------------------------------------------- description scrubbing
@@ -202,7 +215,34 @@ SKIP: {
     is($by{'Sched date only'}{start_date}, '2026-11-20', 'all-day event uses scheduled_date, not start_date');
     ok($by{'Sched start only'}, 'todo dated only on scheduled_start is in the feed');
     is($by{'Sched start only'}{start_dt}, '2026-11-21 14:00:00', 'timed event uses scheduled_start');
+
+    # Recurring series whose stored start is before the feed window must still appear,
+    # with an RRULE so ICS clients can expand occurrences (including today).
+    $todo->(subject => 'Daily series', start_date => '2026-08-01', due_date => '2026-08-01',
+            is_recurring => 1, recurrence_rule => 'FREQ=DAILY',
+            scheduled_start => '2026-08-01 12:00:00', scheduled_end => '2026-08-01 12:30:00');
+    my $ev3 = $CF->feed_events($schema, user => $alice, sites => $CF->feed_sites($schema, $alice, $v->{scope}),
+        from => '2026-10-01', to => '2026-12-31', app_base => 'https://csc.example');
+    my %by3 = map { $_->{summary} => $_ } @$ev3;
+    ok($by3{'Daily series'}, 'recurring todo with a past anchor is in the feed window');
+    is($by3{'Daily series'}{rrule}, 'FREQ=DAILY', 'feed event carries RRULE');
+    is($by3{'Daily series'}{start_dt}, '2026-08-01 12:00:00', 'DTSTART stays on the series start');
+    $todo->(subject => 'Ordinal series', start_date => '2026-08-03', due_date => '2026-08-03',
+            is_recurring => 1, recurrence_rule => 'FREQ=MONTHLY;BYDAY=1MO,-1FR;BYMONTHDAY=15;COUNT=5',
+            scheduled_start => '2026-08-03 09:00:00', scheduled_end => '2026-08-03 10:00:00');
+    my $ev_ord = $CF->feed_events($schema, user => $alice, sites => $CF->feed_sites($schema, $alice, $v->{scope}),
+        from => '2026-10-01', to => '2026-12-31');
+    my %by_ord = map { $_->{summary} => $_ } @$ev_ord;
+    is($by_ord{'Ordinal series'}{rrule}, 'FREQ=MONTHLY;BYDAY=1MO,-1FR;BYMONTHDAY=15;COUNT=5',
+        'feed_events passes the stored RRULE through unchanged');
+    # Assigned via developer (case differs from the username) also belongs in the feed.
+    $todo->(subject => 'Assigned daily', start_date => '2026-11-27', due_date => '2026-11-27',
+            user_id => 2, owner => '', developer => 'alice', username_of_poster => 'bob');
+    my $ev4 = $CF->feed_events($schema, user => $alice, sites => $CF->feed_sites($schema, $alice, $v->{scope}),
+        from => '2026-10-01', to => '2026-12-31');
+    ok(grep({ $_->{summary} eq 'Assigned daily' } @$ev4), 'feed includes a todo assigned via developer');
 }
+
 
 
 # ---------------------------------------------------------------- description helper
