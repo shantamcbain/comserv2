@@ -9,7 +9,7 @@
 %]
 [% SET is_csc = is_csc || (c.stash.SiteName == 'CSC') || (c.session.SiteName == 'CSC') %]
 
-<link rel="stylesheet" href="/static/css/planning/daily-plan.css">
+<link rel="stylesheet" href="/static/css/planning/daily-plan.css?v=20261127">
 
 <div class="daily-index">
 
@@ -21,6 +21,8 @@
             <a href="/planning/daily/[% next_date %]" class="next-day-link">Next Day →</a>
             &nbsp;|&nbsp;
             <a href="/planning/daily/[% current_date_str %]">Today</a>
+            &nbsp;|&nbsp;
+            <a href="/planning/my_day/[% selected_date | html %]" class="my-day-toggle" title="Today's todos from every site in your user record">My day, all sites</a>
         </div>
     </div>
 

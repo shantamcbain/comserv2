@@ -73,9 +73,16 @@ sub save {
         return { ok => 0, status => 500, code => 'bad_type', error => 'Could not create the image directory.' };
     }
 
-    my $file = $item_id . '-' . time() . '.' . $ext;
+    my $shrunk = $class->shrink_to_jpeg($src);
+    unless ($shrunk && -s $shrunk) {
+        $class->logging->log_with_details($c, 'error', __FILE__, __LINE__, 'save',
+            "Could not shrink photo for item $item_id");
+        return { ok => 0, status => 500, code => 'shrink_failed', error => 'Could not shrink the photo.' };
+    }
+    my $file = $item_id . '-' . time() . '.jpg';
     my $dest = "$dir/$file";
-    my $copied = eval { $upload->can('copy_to') ? $upload->copy_to($dest) : copy($src, $dest) };
+    my $copied = eval { copy($shrunk, $dest) };
+    unlink $shrunk;
     unless ($copied && -f $dest) {
         $class->logging->log_with_details($c, 'error', __FILE__, __LINE__, 'save',
             "Photo copy failed for item $item_id: " . ($@ || $!));
@@ -88,7 +95,7 @@ sub save {
     }
 
     my $image_path = "/static/inventory_images/$site/$file";
-    my $ctype = $ext eq 'png' ? 'image/png' : $ext eq 'webp' ? 'image/webp' : 'image/jpeg';
+    my $ctype = 'image/jpeg';
     my $updated = eval {
         $item->update({ image_path => $image_path });
         1;
@@ -105,6 +112,26 @@ sub save {
         bytes        => 0 + ($bytes // 0),
         content_type => $ctype,
     };
+}
+
+# Long edge at most 1024 px, JPEG. Returns a temp path the caller must unlink.
+sub shrink_to_jpeg {
+    my ($class, $src) = @_;
+    return undef unless $src && -f $src && -s $src;
+    my $out = $src . '.1024.jpg';
+    unlink $out if -f $out;
+    my $rc = system(
+        '/usr/bin/ffmpeg', '-y', '-hide_banner', '-loglevel', 'error',
+        '-i', $src,
+        '-vf', q{scale='min(1024,iw)':-2},
+        '-q:v', '5',
+        $out,
+    );
+    if ($rc != 0 || !-s $out) {
+        unlink $out if -f $out;
+        return undef;
+    }
+    return $out;
 }
 
 sub _safe_site {

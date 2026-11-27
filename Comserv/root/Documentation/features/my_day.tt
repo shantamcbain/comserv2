@@ -1,0 +1,34 @@
+[% PageVersion = 'Documentation/features/my_day.tt,v 1.00 2026/11/27 Exp' %]
+[% IF c.session.debug_mode == 1 %][% PageVersion %][% END %]
+
+[% META title = 'My day, all sites' %]
+[% META description = 'User-specific Daily Planning view of one day across every SiteName in the user record, plus the JSON API and calendar feed.' %]
+[% META roles = 'admin developer' %]
+
+<h1>My day, all sites</h1>
+<p><em>Last updated: November 27, 2026</em></p>
+
+<p>
+The <a href="/planning/my_day">My day, all sites</a> view lists one day's todos from every SiteName
+in your user record (<code>user_site_roles</code>), using the same filter as calendar phase 1.
+Personal appointments are listed first, then the rest by time. Each row is tagged with its site
+and links to <code>/todo/details?record_id=ID</code> so you can check it off there.
+A "My day, all sites" control on <a href="/planning/daily">Daily Planning</a> opens this view.
+</p>
+
+<h2>JSON API</h2>
+<p>
+<code>GET /api/planning/my_day?date=YYYY-MM-DD</code> (date is optional; default is today).
+Authenticate with a session cookie or <code>Authorization: Bearer &lt;token&gt;</code>.
+A calendar-feed token works when its scope is <code>calendar,todo</code> / <code>read</code> / <code>own_only</code>.
+There is no LAN bypass. The same list is included in the existing
+<a href="/calendar/subscribe">calendar .ics feed</a>.
+</p>
+
+<h2>Secretary</h2>
+<p>
+Order and times are written through the existing todo API:
+<code>POST /api/todo/update</code> with <code>record_id</code>, <code>scheduled_start</code>,
+<code>scheduled_end</code>, <code>time_of_day</code>, <code>sort_order</code>, and <code>is_fixed</code>
+as needed. <code>PUT /api/todo/update/&lt;id&gt;</code> cannot set times.
+</p>

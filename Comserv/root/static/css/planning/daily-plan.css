@@ -607,6 +607,14 @@
     display: flex;
 }
 
+/* Start Day report sits above floating buttons and stays until a choice. */
+#start-day-report.branch-modal-overlay {
+    z-index: 2147483600;
+}
+#start-day-report .branch-modal-body a {
+    color: var(--link-color, var(--primary-color));
+}
+
 .branch-modal {
     background: var(--bg-color,#fff);
     border: 1px solid var(--border-color);
@@ -1737,3 +1745,74 @@
     text-decoration: none;
 }
 .attention-more a:hover { text-decoration: underline; }
+
+
+/* ── My day, all sites (/planning/my_day) ─────────────────── */
+
+.my-day-toggle {
+    color: var(--primary-color);
+    text-decoration: none;
+    font-weight: 600;
+}
+.my-day-toggle:hover { text-decoration: underline; }
+.my-day-toggle--active { color: var(--text-color); font-weight: 700; }
+
+.my-day-sites {
+    margin: 0 0 12px;
+    color: var(--text-muted-color);
+    font-size: 0.9em;
+}
+
+.my-day-list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    border: 1px solid var(--border-color, #ddd);
+    border-radius: 6px;
+    overflow: hidden;
+}
+.my-day-item {
+    display: grid;
+    grid-template-columns: 7.5em 8em 1fr auto;
+    gap: 10px;
+    align-items: baseline;
+    padding: 8px 12px;
+    border-bottom: 1px solid var(--border-color, #eee);
+}
+.my-day-item:last-child { border-bottom: none; }
+.my-day-item--personal { background: var(--bg-secondary, #f8f9fa); }
+.my-day-time {
+    font-variant-numeric: tabular-nums;
+    color: var(--text-muted-color);
+    font-size: 0.9em;
+}
+.my-day-site {
+    display: inline-block;
+    padding: 1px 8px;
+    border-radius: 10px;
+    background: var(--bg-secondary, #eef);
+    color: var(--text-color);
+    font-size: 0.8em;
+    font-weight: 600;
+}
+.my-day-subject { color: var(--primary-color); text-decoration: none; font-weight: 600; }
+.my-day-subject:hover { text-decoration: underline; }
+.my-day-flag {
+    font-size: 0.75em;
+    text-transform: uppercase;
+    letter-spacing: 0.03em;
+    color: var(--text-muted-color);
+}
+.my-day-empty { color: var(--text-muted-color); margin: 16px 0; }
+
+#planning-my-day-ai-panel:empty { display: none; }
+
+@media (max-width: 700px) {
+    .my-day-item {
+        grid-template-columns: 5.5em 1fr;
+        grid-template-areas: "time site" "time subject";
+    }
+    .my-day-time { grid-area: time; }
+    .my-day-site { grid-area: site; justify-self: start; }
+    .my-day-subject, .my-day-flag { grid-area: subject; }
+}
