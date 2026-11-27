@@ -315,6 +315,18 @@ ok $M->can('can_use_my_day_items'), 'can_use_my_day_items method exists';
     unlike $none->{context}, qr/Real server todo|#2840/, 'flag off does not leak todos';
 }
 
+# ---- request_wants_daily_plan / date_from_page_path (JS and /ai/widget fallback) ----
+ok $M->request_wants_daily_plan(context => 'daily_plan'), 'wants daily plan from context=';
+ok $M->request_wants_daily_plan(page_path => '/planning/my_day/2026-11-27'), 'wants daily plan from /planning/my_day';
+ok $M->request_wants_daily_plan(page_path => '/planning/daily/2026-11-27'), 'wants daily plan from /planning/daily';
+ok $M->request_wants_daily_plan(page_path => '/planning/my_day'), 'wants daily plan from /planning/my_day with no date';
+ok !$M->request_wants_daily_plan(page_path => '/ai/widget'), 'bare /ai/widget does not request daily plan';
+ok !$M->request_wants_daily_plan(page_path => '/workshop'), 'other pages do not request daily plan';
+is $M->date_from_page_path('/planning/my_day/2026-11-27'), '2026-11-27', 'date from my_day path';
+is $M->date_from_page_path('/planning/daily/2026-11-27?tab=1'), '2026-11-27', 'date from daily path with query';
+is $M->date_from_page_path('/planning/my_day'), '', 'no date on bare my_day path';
+is $M->date_from_page_path('/ai/widget'), '', 'no date on widget path';
+
 done_testing;
 
 # ---- helpers ----

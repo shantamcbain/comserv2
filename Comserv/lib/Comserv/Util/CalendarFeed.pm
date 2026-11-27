@@ -12,7 +12,7 @@ use Encode qw(encode_utf8 decode_utf8);
 use Digest::SHA qw(sha256_hex);
 use MIME::Base64 qw(encode_base64);
 use Comserv::Util::AccessCheck;
-use Comserv::Util::TodoTypes qw(is_calendar_fixture);
+use Comserv::Util::TodoTypes qw(is_calendar_fixture recurring_matches_date);
 
 our $TOKEN_NAME     = 'calendar-feed';
 our $SCOPE_MODULES  = 'calendar,todo';
@@ -268,6 +268,11 @@ sub build_ics {
         push @L, 'DESCRIPTION:' . $class->ics_escape($e->{description}) if defined $e->{description} && length $e->{description};
         push @L, 'URL:' . $e->{url} if $e->{url} && $e->{url} =~ m{^https?://[^\s"<>]+$};
         push @L, 'CATEGORIES:' . $class->ics_escape($e->{sitename}) if $e->{sitename};
+        if ($e->{rrule} && $e->{rrule} =~ /^FREQ=/) {
+            my $rr = $e->{rrule};
+            $rr =~ s/[^A-Z0-9=;,:_-]//g;
+            push @L, "RRULE:$rr" if $rr =~ /^FREQ=/;
+        }
         push @L, 'STATUS:' . ($e->{done} ? 'CANCELLED' : 'CONFIRMED');
         for my $o (@{ $e->{offsets} || [] }) {
             next unless defined $class->offset_minutes($o);
@@ -315,7 +320,7 @@ sub feed_events {
     my ($class, $schema, %a) = @_;
     my $user = $a{user}; my $sites = $a{sites} || [];
     return [] unless @$sites;
-    my $own = Comserv::Util::AccessCheck->own_where('todo', $user);
+    my $own = $class->_viewer_where($user);
     my @todos = eval { $schema->resultset('Todo')->search(
         { -and => [ $own, { sitename => { -in => $sites } },
                     $class->_in_date_window($a{from}, $a{to}),
@@ -343,6 +348,8 @@ sub feed_events {
         $desc .= ($desc ? "\n\n" : '') . "Todo #$id: $url" if $url;
         my %e = (uid => "todo-$id\@comserv", summary => $t->get_column('subject'), description => $desc,
                  url => $url, sitename => $t->get_column('sitename'), offsets => $rem->{$id} || []);
+        my $rr = $class->_event_rrule($t);
+        $e{rrule} = $rr if $rr;
         if ($ss && $ss =~ /^\d{4}-\d\d-\d\d[ T]\d\d:\d\d(:\d\d)?/ && substr($ss, 0, 10) ne '0000-00-00') {
             $ss =~ s/T/ /; $ss .= ':00' if length $ss == 16;
             $e{start_dt} = substr($ss, 0, 19);
@@ -412,6 +419,14 @@ sub _in_date_window {
             ] },
             { scheduled_date  => { -between => [ $from, $to ] } },
             { scheduled_start => { -between => [ "$from 00:00:00", "$to 23:59:59" ] } },
+            # Recurring series whose stored start is before the window still occur inside it.
+            { -and => [
+                { is_recurring => 1 },
+                { -or => [
+                    { start_date => { '<=', $to } },
+                    { start_date => undef },
+                ] },
+            ] },
         ],
     };
 }
@@ -427,7 +442,7 @@ sub my_day_items {
     my $sites = $class->feed_sites($schema, $user, $a{scope}, $a{visible});
     return { date => $date, sites => $sites, items => [] } unless $date && @$sites;
 
-    my $own = Comserv::Util::AccessCheck->own_where('todo', $user);
+    my $own = $class->_viewer_where($user);
     my @todos = eval { $schema->resultset('Todo')->search(
         { -and => [
             $own,
@@ -438,6 +453,13 @@ sub my_day_items {
                 { due_date        => $date },
                 { scheduled_date  => $date },
                 { scheduled_start => { -like => "$date%" } },
+                { -and => [
+                    { is_recurring => 1 },
+                    { -or => [
+                        { start_date => { '<=', $date } },
+                        { start_date => undef },
+                    ] },
+                ] },
             ] },
         ] },
         { order_by => ['scheduled_start', 'time_of_day', 'sort_order', 'record_id'], rows => 1000 }
@@ -450,7 +472,16 @@ sub my_day_items {
         next unless Comserv::Util::AccessCheck->owns('todo', $t, $user);
         my $id = eval { $t->record_id } or next;
         next if $seen{$id}++;
-        push @items, $class->_todo_to_my_day_item($t);
+        if (eval { $t->get_column('is_recurring') }) {
+            # A due_date / scheduled_date / scheduled_start / start_date on
+            # $date is kept even when the recurrence rule does not fire today.
+            unless ($class->_direct_date_match($t, $date)) {
+                my $sd = $class->ymd(eval { $t->get_column('start_date') });
+                next if $sd && $sd gt $date;
+                next unless recurring_matches_date($t, $date);
+            }
+        }
+        push @items, $class->_todo_to_my_day_item($t, $date);
     }
     @items = sort {
         ($b->{is_personal} <=> $a->{is_personal})
@@ -478,22 +509,102 @@ sub _norm_dt {
     return substr($s, 0, 19);
 }
 
-sub _todo_to_my_day_item {
+# Owner / assignee / poster match for this viewer. Todo has no assigned_to
+# column: assignment is developer (also owner, username_of_poster, user_id).
+# Plain column equality so indexes can be used. On the live ency.todo table
+# owner, developer, and username_of_poster are utf8mb4_unicode_520_ci, so
+# '=' already matches without regard to case (e.g. 'Shanta' = 'shanta').
+# AccessCheck::owns remains the case-insensitive Perl-side check.
+sub _viewer_where {
+    my ($class, $user) = @_;
+    my $uid = $user->{user_id};
+    my $un  = $user->{username} // '';
+    my @or;
+    push @or, { user_id => $uid } if defined $uid && "$uid" =~ /^\d+$/;
+    if (length $un) {
+        push @or, { owner => $un };
+        push @or, { developer => $un };
+        push @or, { username_of_poster => $un };
+    }
+    return @or ? { -or => \@or } : { user_id => -1 };
+}
+
+# True when a stored date column already equals the requested day.
+sub _direct_date_match {
+    my ($class, $t, $date) = @_;
+    return 0 unless $date;
+    return 1 if ($class->ymd(eval { $t->get_column('start_date') }) || '') eq $date;
+    return 1 if ($class->ymd(eval { $t->get_column('due_date') }) || '') eq $date;
+    return 1 if ($class->ymd(eval { $t->get_column('scheduled_date') }) || '') eq $date;
+    my $ss = _col_str($t, 'scheduled_start');
+    return 1 if $ss && $ss =~ /^\Q$date\E/;
+    return 0;
+}
+
+# Map a stored recurrence_rule to an ICS RRULE value, or undef.
+sub _event_rrule {
     my ($class, $t) = @_;
+    return unless eval { $t->get_column('is_recurring') };
+    my $rule = eval { $t->get_column('recurrence_rule') } // '';
+    $rule =~ s/^RRULE://i;
+    $rule =~ s/^\s+//;
+    $rule =~ s/\s+$//;
+    return unless length $rule;
+    my $lc = lc $rule;
+    my %map = (
+        daily    => 'FREQ=DAILY',
+        weekdays => 'FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR',
+        weekly   => 'FREQ=WEEKLY',
+        biweekly => 'FREQ=WEEKLY;INTERVAL=2',
+        monthly  => 'FREQ=MONTHLY',
+        yearly   => 'FREQ=YEARLY',
+    );
+    return $map{$lc} if $map{$lc};
+    if ($lc =~ /freq=/) {
+        $rule = uc $rule;
+        $rule =~ s/[^A-Z0-9=;,:_-]//g;
+        return $rule if $rule =~ /^FREQ=/;
+    }
+    return;
+}
+
+# Rebase a datetime onto $date, keeping the clock time (PT wall clock as stored).
+sub _rebase_dt {
+    my ($dt, $date) = @_;
+    return $dt unless $dt && $date && $date =~ /^\d{4}-\d{2}-\d{2}$/;
+    return $dt unless $dt =~ /^\d{4}-\d{2}-\d{2}[ T](\d{2}:\d{2}(?::\d{2})?)/;
+    my $clock = $1;
+    $clock .= ':00' if length $clock == 5;
+    return "$date $clock";
+}
+
+sub _todo_to_my_day_item {
+    my ($class, $t, $date) = @_;
     my $id    = $t->record_id;
     my $stype = lc(_col_str($t, 'todo_type') || 'task') || 'task';
     my $fixed = (eval { $t->get_column('is_fixed') } || 0) ? 1 : 0;
     my $tod   = _col_str($t, 'time_of_day');
     $tod = $1 if $tod && $tod =~ /^(\d{1,2}:\d{2}(?::\d{2})?)/;
     $tod = undef unless $tod;
+    my $start = _norm_dt(_col_str($t, 'scheduled_start'));
+    my $end   = _norm_dt(_col_str($t, 'scheduled_end'));
+    my $rec   = (eval { $t->get_column('is_recurring') } || 0) ? 1 : 0;
+    # Times are America/Vancouver (PT) wall-clock values as stored. Rebase
+    # only recurring series onto the requested date. A non-recurring todo
+    # that matched by due_date, scheduled_date, or a multi-day span keeps
+    # its real timestamps; do not invent a time on $date.
+    if ($date && $rec) {
+        $start = _rebase_dt($start, $date) if $start;
+        $end   = _rebase_dt($end,   $date) if $end;
+    }
     my $h = {
         record_id       => 0 + $id,
         subject         => scalar(_col_str($t, 'subject')),
         sitename        => scalar(_col_str($t, 'sitename')),
         todo_type       => $stype,
         is_fixed        => $fixed,
-        scheduled_start => _norm_dt(_col_str($t, 'scheduled_start')),
-        scheduled_end   => _norm_dt(_col_str($t, 'scheduled_end')),
+        scheduled_start => $start,
+        scheduled_end   => $end,
         time_of_day     => $tod,
         sort_order      => 0 + (eval { $t->get_column('sort_order') } || 0),
         status          => scalar(_col_str($t, 'status')),
@@ -501,14 +612,24 @@ sub _todo_to_my_day_item {
         url             => "/todo/details?record_id=$id",
     };
     $h->{is_personal} = $class->is_personal_item($h);
+    my $start_day = $start ? substr($start, 0, 10) : '';
+    my $end_day   = $end   ? substr($end,   0, 10) : '';
+    # Recurring clocks have been rebased onto $date. Non-recurring times
+    # count only when they fall on $date, or the stored span covers $date.
+    # Otherwise show no time (do not reuse another day's clock or invent one).
+    my $times_on_date = 1;
+    if ($date && !$rec && $start_day) {
+        $times_on_date = ($start_day eq $date)
+                      || ($end_day && $start_day le $date && $end_day ge $date);
+    }
     my $time_lbl = '';
-    if (($h->{scheduled_start} // '') =~ /(?:[ T])(\d{1,2}:\d{2})/) {
+    if ($times_on_date && ($h->{scheduled_start} // '') =~ /(?:[ T])(\d{1,2}:\d{2})/) {
         $time_lbl = $1;
         if (($h->{scheduled_end} // '') =~ /(?:[ T])(\d{1,2}:\d{2})/) {
             $time_lbl .= "-$1";
         }
     }
-    elsif (($h->{time_of_day} // '') =~ /^(\d{1,2}:\d{2})/) {
+    elsif ($times_on_date && ($h->{time_of_day} // '') =~ /^(\d{1,2}:\d{2})/) {
         $time_lbl = $1;
     }
     $h->{time_lbl} = $time_lbl;
