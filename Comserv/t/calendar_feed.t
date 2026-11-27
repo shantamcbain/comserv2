@@ -189,7 +189,21 @@ SKIP: {
     $usr->(4, 'dave', 'user'); $usr_site->(4, 10, 'user');
     is_deeply($CF->feed_sites($schema, { user_id => 3, username => 'carol', roles => 'normal,member' }, $v->{scope}), [], 'normal/member without planning grant: no feed sites');
     is_deeply($CF->feed_sites($schema, { user_id => 4, username => 'dave', roles => 'user' }, $v->{scope}), [], 'user role: no feed sites');
+
+    # scheduled_date / scheduled_start only (start_date and due_date outside the window)
+    $todo->(subject => 'Sched date only', start_date => '2026-01-15', due_date => '2026-01-15',
+            scheduled_date => '2026-11-20');
+    $todo->(subject => 'Sched start only', start_date => '2026-01-16', due_date => '2026-01-16',
+            scheduled_start => '2026-11-21 14:00:00', scheduled_end => '2026-11-21 15:00:00');
+    my $ev2 = $CF->feed_events($schema, user => $alice, sites => $CF->feed_sites($schema, $alice, $v->{scope}),
+        from => '2026-10-01', to => '2026-12-31', app_base => 'https://csc.example');
+    my %by = map { $_->{summary} => $_ } @$ev2;
+    ok($by{'Sched date only'}, 'todo dated only on scheduled_date is in the feed');
+    is($by{'Sched date only'}{start_date}, '2026-11-20', 'all-day event uses scheduled_date, not start_date');
+    ok($by{'Sched start only'}, 'todo dated only on scheduled_start is in the feed');
+    is($by{'Sched start only'}{start_dt}, '2026-11-21 14:00:00', 'timed event uses scheduled_start');
 }
+
 
 # ---------------------------------------------------------------- description helper
 {

@@ -15,6 +15,8 @@ use JSON qw(encode_json);
 use Time::Piece;
 use DateTime;
 use Comserv::Util::AppTime;
+use Comserv::Util::CalendarFeed;
+use Comserv::Util::UserPreferences;
 use DateTime::Format::ISO8601;
 use POSIX ();
 
@@ -1303,6 +1305,83 @@ sub daily :Path('/planning/daily') :Args {
         ],
     );
 
+    return;
+}
+
+=head2 my_day
+
+User-specific "My day, all sites" view.
+Route: /planning/my_day and /planning/my_day/:date.
+
+Lists the day's todos from every SiteName in the user's user_site_roles,
+using the same filter as calendar phase 1 (CalendarFeed::feed_sites).
+Personal appointments (is_fixed or appointment/meeting/event/reminder)
+sort first, then by time. No worktree branch filter — this is the
+person's real day across sites.
+
+=cut
+
+sub my_day :Path('/planning/my_day') :Args {
+    my ($self, $c, @args) = @_;
+    my ($requested_date) = @args;
+
+    my $user_roles = $c->stash->{user_roles} || $c->session->{roles} || [];
+    $user_roles = [$user_roles] unless ref $user_roles eq 'ARRAY';
+    my $has_access = $c->stash->{is_admin}
+        || grep { lc($_) =~ /^(admin|developer|devops|editor|user|normal|helpdesksupport|helpdesk|staff)$/ } @$user_roles;
+    unless ($has_access) {
+        $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__, 'my_day',
+            "Access denied for user: " . ($c->session->{username} || 'Guest'));
+        $c->res->redirect($c->uri_for('/user/login', { return_to => $c->req->uri }));
+        $c->detach;
+    }
+
+    my $current_date_str = Comserv::Util::AppTime->today_ymd_for($c);
+    my $selected_date = $requested_date || $current_date_str;
+    unless ($selected_date && $selected_date =~ /^\d{4}-\d{2}-\d{2}$/) {
+        $selected_date = $current_date_str;
+    }
+    my $selected_tp = eval { Time::Piece->strptime($selected_date, '%Y-%m-%d') };
+    if ($@ || !$selected_tp) {
+        $selected_date = $current_date_str;
+        $selected_tp = eval { Time::Piece->strptime($selected_date, '%Y-%m-%d') } || Time::Piece->new();
+    }
+    my $prev_date    = ($selected_tp - 24 * 60 * 60)->strftime('%Y-%m-%d');
+    my $next_date    = ($selected_tp + 24 * 60 * 60)->strftime('%Y-%m-%d');
+    my $display_date = $selected_tp->strftime('%A, %B %d, %Y');
+
+    my $uid = $c->session->{user_id};
+    my $schema = $c->model('DBEncy');
+    my $user_row = $uid ? eval { $schema->resultset('User')->find($uid) } : undef;
+    my $user = {
+        user_id  => $uid,
+        username => $c->session->{username} || ($user_row ? scalar(eval { $user_row->get_column('username') }) : '') || '',
+        roles    => $user_row ? (scalar(eval { $user_row->get_column('roles') }) // '') : join(',', @$user_roles),
+    };
+    my $visible = $uid ? eval { Comserv::Util::UserPreferences->new->get($c, $uid, 'calendar.visible_sites') } : undef;
+    my $out = { date => $selected_date, sites => [], items => [] };
+    eval {
+        $out = Comserv::Util::CalendarFeed->my_day_items(
+            $schema, user => $user, scope => undef, visible => $visible, date => $selected_date,
+        );
+        1;
+    } or do {
+        $self->logging->log_with_details($c, 'error', __FILE__, __LINE__, 'my_day',
+            "my_day_items failed: $@");
+    };
+
+    $c->stash(
+        selected_date    => $selected_date,
+        current_date_str => $current_date_str,
+        prev_date        => $prev_date,
+        next_date        => $next_date,
+        display_date     => $display_date,
+        my_day_sites     => $out->{sites} || [],
+        my_day_items     => $out->{items} || [],
+        my_day_mode      => 1,
+        template         => 'admin/planning/MyDay.tt',
+        additional_css   => [ '/static/css/planning/daily-plan.css?v=' . time() ],
+    );
     return;
 }
 

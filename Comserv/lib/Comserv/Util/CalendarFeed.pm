@@ -12,6 +12,7 @@ use Encode qw(encode_utf8 decode_utf8);
 use Digest::SHA qw(sha256_hex);
 use MIME::Base64 qw(encode_base64);
 use Comserv::Util::AccessCheck;
+use Comserv::Util::TodoTypes qw(is_calendar_fixture);
 
 our $TOKEN_NAME     = 'calendar-feed';
 our $SCOPE_MODULES  = 'calendar,todo';
@@ -317,8 +318,7 @@ sub feed_events {
     my $own = Comserv::Util::AccessCheck->own_where('todo', $user);
     my @todos = eval { $schema->resultset('Todo')->search(
         { -and => [ $own, { sitename => { -in => $sites } },
-                    { -or => [ { start_date => { '>=', $a{from} } }, { due_date => { '>=', $a{from} } } ] },
-                    { start_date => { '<=', $a{to} } },
+                    $class->_in_date_window($a{from}, $a{to}),
                     { status => { -not_in => [qw(3 4 DONE CANCELLED)] } } ] },
         { order_by => ['start_date', 'record_id'], rows => 1000 })->all };
     my $rem = $class->load_reminders($schema, map { $_->record_id } @todos);
@@ -328,9 +328,16 @@ sub feed_events {
         # Defence in depth: never emit a record the user does not own.
         next unless Comserv::Util::AccessCheck->owns('todo', $t, $user);
         my $id = $t->record_id;
-        my $sd = $t->get_column('start_date') || $t->get_column('due_date') or next;
-        $sd = substr($sd, 0, 10);
+        # Prefer scheduled_start (timed) or scheduled_date (all-day) so an item
+        # dated only on scheduled_date is not shown on its (older) start_date.
         my ($ss, $se) = (eval { $t->get_column('scheduled_start') }, eval { $t->get_column('scheduled_end') });
+        $ss = $class->ymd($ss) ? $ss : '';
+        $ss = "$ss" if defined $ss && $ss ne '';
+        $se = "$se" if defined $se && $se ne '';
+        my $sd = $class->ymd(eval { $t->get_column('scheduled_date') })
+              || $class->ymd(eval { $t->get_column('start_date') })
+              || $class->ymd(eval { $t->get_column('due_date') })
+              || next;
         my $url = length $base ? "$base/todo/details?record_id=$id" : undef;
         my $desc = $class->public_description($t->get_column('description'), $base);
         $desc .= ($desc ? "\n\n" : '') . "Todo #$id: $url" if $url;
@@ -350,6 +357,162 @@ sub feed_events {
         push @ev, \%e;
     }
     return \@ev;
+}
+
+
+# ---------------------------------------------------------- date helpers ----
+
+# YYYY-MM-DD from a date, datetime, or DateTime object. Zero / invalid dates
+# are empty so a scheduled_date of 0000-00-00 does not win.
+sub ymd {
+    my ($class, $v) = @_;
+    return '' unless defined $v && $v ne '';
+    return $v->ymd if ref($v) && eval { $v->can('ymd') };
+    my $s = "$v";
+    return $1 if $s =~ /^(\d{4}-\d{2}-\d{2})/ && $1 ne '0000-00-00';
+    return '';
+}
+
+# Minutes from midnight for scheduled_start or time_of_day. Untimed = 24*60
+# so they sort after timed items in the same personal/work group.
+sub _time_sort_key {
+    my ($class, $h) = @_;
+    my $ss = $h->{scheduled_start} // '';
+    $ss = $ss->strftime('%Y-%m-%d %H:%M:%S') if ref($ss) && eval { $ss->can('strftime') };
+    $ss = "$ss";
+    return $1 * 60 + $2 if $ss =~ /(?:^|[ T])(\d{1,2}):(\d{2})/;
+    my $tod = $h->{time_of_day} // '';
+    $tod = sprintf('%02d:%02d', $tod->hours, $tod->minutes) if ref($tod) && eval { $tod->can('hours') };
+    $tod = "$tod";
+    return $1 * 60 + $2 if $tod =~ /^(\d{1,2}):(\d{2})/;
+    return 24 * 60;
+}
+
+# Personal appointments first: is_fixed, or appointment/meeting/event/reminder
+# (and lunch/break subjects via is_calendar_fixture).
+sub is_personal_item {
+    my ($class, $h) = @_;
+    return 0 unless $h && ref $h eq 'HASH';
+    return 1 if $h->{is_fixed};
+    return is_calendar_fixture($h) ? 1 : 0;
+}
+
+# Date-window predicate for feed_events: the usual start/due range, or a
+# scheduled_date / scheduled_start that falls in [from, to] (inclusive).
+sub _in_date_window {
+    my ($class, $from, $to) = @_;
+    return {
+        -or => [
+            { -and => [
+                { -or => [
+                    { start_date => { '>=', $from } },
+                    { due_date   => { '>=', $from } },
+                ] },
+                { start_date => { '<=', $to } },
+            ] },
+            { scheduled_date  => { -between => [ $from, $to ] } },
+            { scheduled_start => { -between => [ "$from 00:00:00", "$to 23:59:59" ] } },
+        ],
+    };
+}
+
+# User's todos for one day across feed_sites (calendar phase 1 filter).
+# No worktree/branch filter — this is the person's real day.
+# Returns { date, sites, items } where items are hashrefs for JSON/HTML.
+# The url field is the relative /todo/details?record_id=ID path.
+sub my_day_items {
+    my ($class, $schema, %a) = @_;
+    my $user  = $a{user} || {};
+    my $date  = $class->ymd($a{date});
+    my $sites = $class->feed_sites($schema, $user, $a{scope}, $a{visible});
+    return { date => $date, sites => $sites, items => [] } unless $date && @$sites;
+
+    my $own = Comserv::Util::AccessCheck->own_where('todo', $user);
+    my @todos = eval { $schema->resultset('Todo')->search(
+        { -and => [
+            $own,
+            { sitename => { -in => $sites } },
+            { status   => { -not_in => [qw(3 4 DONE CANCELLED)] } },
+            { -or => [
+                { start_date      => $date },
+                { due_date        => $date },
+                { scheduled_date  => $date },
+                { scheduled_start => { -like => "$date%" } },
+            ] },
+        ] },
+        { order_by => ['scheduled_start', 'time_of_day', 'sort_order', 'record_id'], rows => 1000 }
+    )->all };
+    @todos = () if $@;
+
+    my %seen;
+    my @items;
+    for my $t (@todos) {
+        next unless Comserv::Util::AccessCheck->owns('todo', $t, $user);
+        my $id = eval { $t->record_id } or next;
+        next if $seen{$id}++;
+        push @items, $class->_todo_to_my_day_item($t);
+    }
+    @items = sort {
+        ($b->{is_personal} <=> $a->{is_personal})
+        || ($class->_time_sort_key($a) <=> $class->_time_sort_key($b))
+        || (($a->{sort_order} // 0) <=> ($b->{sort_order} // 0))
+        || (($a->{record_id}  // 0) <=> ($b->{record_id}  // 0))
+    } @items;
+    return { date => $date, sites => $sites, items => \@items };
+}
+
+sub _col_str {
+    my ($t, $col) = @_;
+    my $v = eval { $t->get_column($col) };
+    return '' unless defined $v && $v ne '';
+    return $v->ymd if ref($v) && eval { $v->can('ymd') };
+    return $v->strftime('%Y-%m-%d %H:%M:%S') if ref($v) && eval { $v->can('strftime') };
+    return "$v";
+}
+
+sub _norm_dt {
+    my ($s) = @_;
+    return undef unless defined $s && $s =~ /^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}/;
+    $s =~ s/T/ /;
+    $s .= ':00' if length $s == 16;
+    return substr($s, 0, 19);
+}
+
+sub _todo_to_my_day_item {
+    my ($class, $t) = @_;
+    my $id    = $t->record_id;
+    my $stype = lc(_col_str($t, 'todo_type') || 'task') || 'task';
+    my $fixed = (eval { $t->get_column('is_fixed') } || 0) ? 1 : 0;
+    my $tod   = _col_str($t, 'time_of_day');
+    $tod = $1 if $tod && $tod =~ /^(\d{1,2}:\d{2}(?::\d{2})?)/;
+    $tod = undef unless $tod;
+    my $h = {
+        record_id       => 0 + $id,
+        subject         => scalar(_col_str($t, 'subject')),
+        sitename        => scalar(_col_str($t, 'sitename')),
+        todo_type       => $stype,
+        is_fixed        => $fixed,
+        scheduled_start => _norm_dt(_col_str($t, 'scheduled_start')),
+        scheduled_end   => _norm_dt(_col_str($t, 'scheduled_end')),
+        time_of_day     => $tod,
+        sort_order      => 0 + (eval { $t->get_column('sort_order') } || 0),
+        status          => scalar(_col_str($t, 'status')),
+        priority        => 0 + (eval { $t->get_column('priority') } || 0),
+        url             => "/todo/details?record_id=$id",
+    };
+    $h->{is_personal} = $class->is_personal_item($h);
+    my $time_lbl = '';
+    if (($h->{scheduled_start} // '') =~ /(?:[ T])(\d{1,2}:\d{2})/) {
+        $time_lbl = $1;
+        if (($h->{scheduled_end} // '') =~ /(?:[ T])(\d{1,2}:\d{2})/) {
+            $time_lbl .= "-$1";
+        }
+    }
+    elsif (($h->{time_of_day} // '') =~ /^(\d{1,2}:\d{2})/) {
+        $time_lbl = $1;
+    }
+    $h->{time_lbl} = $time_lbl;
+    return $h;
 }
 
 1;
