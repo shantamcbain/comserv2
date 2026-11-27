@@ -1,6 +1,7 @@
 package Comserv::Model::AI2::Chat;
 
 use Moose;
+use utf8;
 use namespace::autoclean -except => [qw(try catch finally)];  # keep Try::Tiny subs (Perl 5.40)
 
 use Try::Tiny;
@@ -182,6 +183,7 @@ sub build_system_prompt {
     push @parts, $args{module_data}         if $args{module_data};
     push @parts, $args{shared_history}      if $args{shared_history};
     push @parts, $args{page_context}        if $args{page_context};
+    push @parts, $args{daily_plan_context}  if $args{daily_plan_context};
     push @parts, $args{navigation_hint}     if $args{navigation_hint};
 
     # Logged-in Chat-with-AI users get the todo ACTION contract (#2295).
@@ -720,6 +722,7 @@ sub process {
         module_data    => $args{module_data},
         shared_history => $args{shared_history},
         page_context   => $args{page_context},
+        daily_plan_context => $args{daily_plan_context},
         navigation_hint=> $args{navigation_hint},
     );
     unshift @$messages, { role => 'system', content => $system_prompt }

@@ -1,0 +1,59 @@
+[% META
+   title = "My day, all sites"
+   description = "Today's todos from every SiteName in your user record, sorted by time with personal appointments first."
+   roles = "admin,developer,devops,editor,user,normal"
+   TemplateType = "Application"
+   category = "planning"
+   page_version = "1.0"
+   last_updated = "2026-11-27"
+%]
+
+<link rel="stylesheet" href="/static/css/planning/daily-plan.css">
+
+<div class="daily-index">
+
+    <div class="daily-plan-header">
+        <h1>[PLANNING] My day, all sites — <a href="/planning/my_day/[% selected_date | html %]">[% display_date | html %]</a></h1>
+        <div class="header-date-nav">
+            <a href="/planning/my_day/[% prev_date | html %]" class="prev-day-link">← Prev Day</a>
+            | Viewing [% display_date | html %] |
+            <a href="/planning/my_day/[% next_date | html %]" class="next-day-link">Next Day →</a>
+            &nbsp;|&nbsp;
+            <a href="/planning/my_day/[% current_date_str | html %]">Today</a>
+            &nbsp;|&nbsp;
+            <a href="/planning/daily/[% selected_date | html %]" title="Back to the site-specific Daily Planning page">This site</a>
+            &nbsp;|&nbsp;
+            <span class="my-day-toggle my-day-toggle--active">My day, all sites</span>
+        </div>
+    </div>
+
+    <p class="my-day-sites">
+        [% IF my_day_sites.size %]
+            Sites: [% my_day_sites.join(', ') | html %]
+        [% ELSE %]
+            No sites in your user record for this view.
+        [% END %]
+    </p>
+
+    [% IF my_day_items.size %]
+    <ol class="my-day-list">
+        [% FOREACH item IN my_day_items %]
+        <li class="my-day-item[% IF item.is_personal %] my-day-item--personal[% END %]"[% IF item.todo_type %] data-todo-type="[% item.todo_type | html %]"[% END %]>
+            <span class="my-day-time">[% IF item.time_lbl %][% item.time_lbl | html %][% ELSE %]—[% END %]</span>
+            <span class="my-day-site" title="Site">[% item.sitename | html %]</span>
+            <a class="my-day-subject" href="[% item.url | html %]">[% item.subject | html %]</a>
+            [% IF item.is_personal %]<span class="my-day-flag">personal</span>[% END %]
+        </li>
+        [% END %]
+    </ol>
+    [% ELSE %]
+    <p class="my-day-empty">No todos for this day across your sites.</p>
+    [% END %]
+
+    [%# Hook for the Chat with AI panel (AI fixer, todo 2840). The panel should
+        call the same JSON endpoint; this div is otherwise empty. %]
+    <div id="planning-my-day-ai-panel"
+         data-endpoint="/api/planning/my_day"
+         data-date="[% selected_date | html %]"></div>
+
+</div>

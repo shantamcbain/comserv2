@@ -6,6 +6,8 @@ use File::Path qw(mkpath);
 use JSON::MaybeXS;
 use DateTime;
 use Comserv::Util::AppTime;
+use Comserv::Util::CalendarFeed;
+use Comserv::Util::UserPreferences;
 use Digest::SHA qw(sha256_hex);
 use Comserv::Util::Logging;
 use Comserv::Util::ApiTokenValidator;
@@ -2543,6 +2545,70 @@ sub api_todo_get :Path('todo') :Args(1) {
     $self->_api_authorize($c, $gate, module => 'todo', action => 'read',
         sitename => ($todo->sitename // ''), record => $todo) or return;
     $self->_json_ok($c, { message => 'Todo retrieved', todo => _api_todo_legacy_hash($todo) });
+}
+
+=head2 api_planning_my_day
+
+GET /api/planning/my_day?date=YYYY-MM-DD
+
+The caller's todos for that day (default today) across every SiteName from
+calendar phase 1 (CalendarFeed::feed_sites + my_day_items). Auth: session or
+Bearer token (no LAN bypass). A calendar-feed token is accepted when its
+scope is calendar,todo / read / own_only.
+
+=cut
+
+sub api_planning_my_day :Path('planning/my_day') :Args(0) {
+    my ($self, $c) = @_;
+    $c->res->header('Cache-Control' => 'private, no-store');
+    my $method = uc($c->req->method // '');
+    unless ($method eq 'GET' || $method eq 'HEAD') {
+        $c->res->header('Allow' => 'GET, HEAD');
+        $self->_json_error($c, 405, 'GET only', 'method_not_allowed');
+        return;
+    }
+    my $gate = $self->_api_gate($c, module => 'todo', action => 'read', defer_site => 1, no_lan => 1) or return;
+
+    my $date = $c->req->param('date');
+    $date = Comserv::Util::AppTime->today_ymd_for($c) unless defined $date && $date ne '';
+    unless ($date =~ /^\d{4}-\d{2}-\d{2}$/) {
+        $self->_json_error($c, 400, 'date must be YYYY-MM-DD', 'validation_error');
+        return;
+    }
+
+    my $schema = $c->model('DBEncy');
+    my $user = { user_id => $gate->{user_id}, username => $gate->{username}, roles => $gate->{roles} };
+    if (my $row = eval { $schema->resultset('User')->find($gate->{user_id}) }) {
+        $user->{username} = scalar(eval { $row->get_column('username') }) // $user->{username};
+        $user->{roles}    = scalar(eval { $row->get_column('roles') })    // $user->{roles};
+    }
+    my $visible = eval { Comserv::Util::UserPreferences->new->get($c, $gate->{user_id}, 'calendar.visible_sites') };
+    my $out = eval {
+        Comserv::Util::CalendarFeed->my_day_items(
+            $schema, user => $user, scope => $gate->{token}, visible => $visible, date => $date,
+        );
+    };
+    if ($@ || !$out) {
+        $self->logging->log_with_details($c, 'error', __FILE__, __LINE__, 'api_planning_my_day',
+            "my_day_items failed for user=" . _api_log_name($gate->{username}));
+        $self->_json_error($c, 500, 'Could not build the day list', 'query_failed');
+        return;
+    }
+    my @items = map { { %$_ } } @{ $out->{items} || [] };
+    for my $it (@items) {
+        $it->{is_personal} = $it->{is_personal} ? \1 : \0;
+        $it->{is_fixed}    = $it->{is_fixed}    ? \1 : \0;
+    }
+    $self->logging->log_with_details($c, 'info', __FILE__, __LINE__, 'api_planning_my_day',
+        sprintf("my_day user=%s via=%s date=%s items=%d sites=%s",
+            _api_log_name($gate->{username}), _api_log_name($gate->{via}), $date,
+            scalar(@items), join(',', @{ $out->{sites} || [] })));
+    $self->_json_ok($c, {
+        date     => $date,
+        username => $gate->{username},
+        sites    => $out->{sites} || [],
+        items    => \@items,
+    });
 }
 
 =head2 api_project_get

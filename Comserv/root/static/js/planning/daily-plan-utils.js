@@ -190,6 +190,100 @@
 
     /* ── Daily log actions ──────────────────────────────────────────────── */
 
+    /* Native alert() then location.reload() closed the findings before they
+       could be read. This panel stays until an explicit choice. */
+    function showStartDayReport(html, opts) {
+        opts = opts || {};
+        var old = document.getElementById('start-day-report');
+        if (old && old.parentNode) old.parentNode.removeChild(old);
+
+        var offerReschedule = !!opts.offerReschedule
+            && !!document.querySelector('[data-action="reschedule"]');
+        var reloadOnClose = opts.reloadOnClose !== false;
+        var title = opts.title || 'Start Day findings';
+
+        var overlay = document.createElement('div');
+        overlay.id = 'start-day-report';
+        overlay.className = 'branch-modal-overlay open';
+        overlay.setAttribute('role', 'dialog');
+        overlay.setAttribute('aria-modal', 'true');
+        overlay.setAttribute('aria-labelledby', 'start-day-report-title');
+
+        var footer = '';
+        if (offerReschedule) {
+            footer += '<button type="button" class="ActionBarBtn ActionBarBtn--purple" data-start-day-choice="reschedule">♻ Reschedule</button>';
+        }
+        footer += '<button type="button" class="ActionBarBtn ActionBarBtn--teal" data-start-day-choice="close">'
+            + (reloadOnClose ? (offerReschedule ? 'Keep schedule' : 'Close and reload') : 'Close')
+            + '</button>';
+
+        overlay.innerHTML =
+            '<div class="branch-modal" role="document">' +
+            '<div class="branch-modal-header"><span id="start-day-report-title"></span></div>' +
+            '<div class="branch-modal-body" id="start-day-report-body"></div>' +
+            '<p class="branch-modal-cmd">Stays open until you choose. Nothing reloads on its own.</p>' +
+            '<div class="branch-modal-footer">' + footer + '</div>' +
+            '</div>';
+
+        document.body.appendChild(overlay);
+        document.getElementById('start-day-report-title').textContent = title;
+        var body = document.getElementById('start-day-report-body');
+        body.innerHTML = html || '';
+        var links = body.querySelectorAll('a[href]');
+        var i;
+        for (i = 0; i < links.length; i++) {
+            links[i].setAttribute('target', '_blank');
+            links[i].setAttribute('rel', 'noopener');
+        }
+
+        overlay.addEventListener('click', function(e) {
+            var btn = e.target.closest('[data-start-day-choice]');
+            if (!btn) return;
+            e.preventDefault();
+            e.stopPropagation();
+            if (btn.getAttribute('data-start-day-choice') === 'reschedule') {
+                btn.disabled = true;
+                btn.textContent = 'Rescheduling…';
+                fetch('/todo/reschedule', {
+                    method: 'POST',
+                    credentials: 'include',
+                    headers: {
+                        'Content-Type': 'application/json',
+                        'X-Requested-With': 'XMLHttpRequest'
+                    },
+                    body: '{}'
+                }).then(function(r) { return r.json(); }).then(function(d) {
+                    var note = document.createElement('p');
+                    if (d.ok) {
+                        note.textContent = 'Rescheduled ' + d.count + ' todo'
+                            + (d.count !== 1 ? 's' : '')
+                            + ' from ' + (d.today || 'today') + ' forward. Read this, then reload when you are done.';
+                        btn.textContent = 'Rescheduled';
+                    } else {
+                        note.textContent = 'Reschedule failed: ' + (d.error || 'unknown');
+                        btn.disabled = false;
+                        btn.textContent = '♻ Reschedule';
+                    }
+                    body.appendChild(note);
+                    var closeBtn = overlay.querySelector('[data-start-day-choice="close"]');
+                    if (closeBtn) closeBtn.textContent = 'Reload page';
+                }).catch(function(err) {
+                    btn.disabled = false;
+                    btn.textContent = '♻ Reschedule';
+                    var note = document.createElement('p');
+                    note.textContent = 'Reschedule failed: ' + err;
+                    body.appendChild(note);
+                });
+                return;
+            }
+            if (reloadOnClose) {
+                window.location.reload();
+            } else if (overlay.parentNode) {
+                overlay.parentNode.removeChild(overlay);
+            }
+        });
+    }
+
     function dailyLogAction(action) {
         if (dailyLogBusy) return;
         dailyLogBusy = true;
@@ -217,30 +311,28 @@
             if (startBtn) startBtn.disabled = false;
             if (endBtn)   endBtn.disabled   = false;
             var msg = d.response || d.message || (d.success ? (action === 'start' ? 'Day started!' : 'Day closed!') : (d.error || 'Error'));
-            var plainMsg = msg.replace(/<[^>]+>/g, '');
-            if (d.success) {
-                alert(plainMsg);
-                if (feedback) {
-                    feedback.innerHTML = msg;
-                    feedback.style.color = '#2a7a2a';
-                }
-                window.location.reload();
-            } else {
-                alert(plainMsg);
-                if (feedback) {
-                    feedback.innerHTML = msg;
-                    feedback.style.color = '#9b0000';
-                }
+            if (feedback) {
+                feedback.textContent = d.success
+                    ? (action === 'start' ? 'Day started — read the report.' : 'Day closed — read the report.')
+                    : 'Did not finish — read the report.';
             }
+            showStartDayReport(msg, {
+                title: d.success
+                    ? (action === 'start' ? 'Start Day findings' : 'End Day')
+                    : 'Could not finish',
+                offerReschedule: !!(d.success && action === 'start'),
+                reloadOnClose: !!d.success
+            });
         })
         .catch(function(e) {
             if (startBtn) startBtn.disabled = false;
             if (endBtn)   endBtn.disabled   = false;
-            alert('Request failed: ' + e);
-            if (feedback) {
-                feedback.textContent = 'Request failed';
-                feedback.style.color = '#9b0000';
-            }
+            if (feedback) feedback.textContent = 'Request failed';
+            showStartDayReport('Request failed: ' + e, {
+                title: 'Could not finish',
+                offerReschedule: false,
+                reloadOnClose: false
+            });
         })
         .then(function() { dailyLogBusy = false; });
     }
@@ -1345,6 +1437,7 @@
        on the project-details page, which calls startWorkTodoCard via onclick).
        Without this, those inline handlers throw ReferenceError because the
        functions are scoped inside this IIFE. ── */
+    window.showStartDayReport  = showStartDayReport;
     window.startWorkTodoCard   = startWorkTodoCard;
     window.doneWithLogTodoCard = doneWithLogTodoCard;
     window.closeLogTodoCard    = closeLogTodoCard;

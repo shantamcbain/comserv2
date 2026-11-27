@@ -2399,7 +2399,34 @@
     }
     
     // Helper function to send AI request after context is ready
+    // Daily Planning (todo #2840 phase 1): ask the server for context=daily_plan
+    // when this page is /planning/daily* or the my-day mount point is present.
+    // Date comes from the mount point's data-date, else the URL date segment.
+    // Never send a todo list — the server loads it.
+    function attachDailyPlanContext(payload) {
+        try {
+            var path = (window.location && window.location.pathname) || '';
+            var panel = document.getElementById('planning-my-day-ai-panel');
+            var onDaily = /^\/planning\/daily(?:\/|$)/.test(path);
+            if (!onDaily && !panel) return;
+            payload.context = 'daily_plan';
+            var date = '';
+            if (panel) {
+                date = (panel.getAttribute('data-date') || '').trim();
+            }
+            if (!date) {
+                var m = path.match(/^\/planning\/daily\/(\d{4}-\d{2}-\d{2})(?:\/|$)/);
+                if (m) date = m[1];
+            }
+            if (date && /^\d{4}-\d{2}-\d{2}$/.test(date)) {
+                payload.date = date;
+            }
+            if (payload.todos) delete payload.todos;
+        } catch (e) { /* leave the request unchanged */ }
+    }
+
     function sendAIRequest(prompt, statusIndicator, loadingMessage, imageData) {
+
         const _agentId = (state.pageContext && state.pageContext.agent_id) || '';
         let _agentSys = (state.pageContext && state.pageContext.system_prompt) || '';
 
@@ -2861,6 +2888,8 @@
                 console.debug('Sending history:', requestPayload.history.length, 'prior messages');
             }
         })();
+
+        attachDailyPlanContext(requestPayload);
         
         console.debug('Sending AI request with agent:', state.pageContext.agent_id, requestPayload);
 
@@ -4055,9 +4084,6 @@
                     if (_loadEl && _loadEl.parentNode) _loadEl.parentNode.removeChild(_loadEl);
                     var resp = d.response || d.error || (_isMorning ? 'Day started.' : 'Day closed.');
                     addMessage(resp, 'ai-message');
-                    if (d.success && window.location.pathname.includes('/planning/daily')) {
-                        setTimeout(function() { window.location.reload(); }, 800);
-                    }
                 })
                 .catch(function(e) {
                     if (_loadEl && _loadEl.parentNode) _loadEl.parentNode.removeChild(_loadEl);

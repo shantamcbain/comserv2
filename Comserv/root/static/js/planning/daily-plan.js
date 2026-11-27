@@ -350,29 +350,31 @@
             if (startBtn) startBtn.disabled = false;
             if (endBtn)   endBtn.disabled   = false;
             var msg = d.response || d.message || (d.success ? (action === 'start' ? 'Day started!' : 'Day closed!') : (d.error || 'Error'));
-            var plainMsg = msg.replace(/<[^>]+>/g, '');
-            if (d.success) {
-                alert(plainMsg);
-                if (feedback) {
-                    feedback.innerHTML = msg;
-                    feedback.style.color = '#2a7a2a';
-                }
-                window.location.reload();
-            } else {
-                alert(plainMsg);
-                if (feedback) {
-                    feedback.innerHTML = msg;
-                    feedback.style.color = '#9b0000';
-                }
+            if (feedback) {
+                feedback.textContent = d.success
+                    ? (action === 'start' ? 'Day started — read the report.' : 'Day closed — read the report.')
+                    : 'Did not finish — read the report.';
+            }
+            if (typeof window.showStartDayReport === 'function') {
+                window.showStartDayReport(msg, {
+                    title: d.success
+                        ? (action === 'start' ? 'Start Day findings' : 'End Day')
+                        : 'Could not finish',
+                    offerReschedule: !!(d.success && action === 'start'),
+                    reloadOnClose: !!d.success
+                });
             }
         })
         .catch(function(e) {
             if (startBtn) startBtn.disabled = false;
             if (endBtn)   endBtn.disabled   = false;
-            alert('Request failed: ' + e);
-            if (feedback) {
-                feedback.textContent = 'Request failed';
-                feedback.style.color = '#9b0000';
+            if (feedback) feedback.textContent = 'Request failed';
+            if (typeof window.showStartDayReport === 'function') {
+                window.showStartDayReport('Request failed: ' + e, {
+                    title: 'Could not finish',
+                    offerReschedule: false,
+                    reloadOnClose: false
+                });
             }
         })
         .then(function() { window.__dailyLogBusy = false; });
