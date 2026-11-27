@@ -1,6 +1,7 @@
 package Comserv::Controller::AI2;
 
 use Moose;
+use utf8;
 use namespace::autoclean -except => [qw(try catch finally)];  # keep Try::Tiny subs (Perl 5.40)
 
 use Try::Tiny;
@@ -1388,6 +1389,25 @@ sub chat :Local :Args(0) {
         $image_read = { engine => $vi->{engine}, error => ($vi->{ok} ? undef : ($vi->{error} || $@ || 'vision failed')) };
     }
 
+    # Daily Planning context (todo #2840 phase 1): server-built, read-only.
+    # Guests never get it. Any client-supplied todo list is ignored by the builder.
+    # Feature flag: $c->config->{AI2}{daily_plan_context}{enabled}, default ON
+    # (same // 1 pattern as HerbsThenWeb). Set that key to 0 to turn it off.
+    my $daily_plan_context = '';
+    if (!$is_guest_chat && lc($json_data->{context} // '') eq 'daily_plan') {
+        my $built = eval {
+            require Comserv::Model::AI2::DailyPlanContext;
+            Comserv::Model::AI2::DailyPlanContext->context_for_chat($c, date => $json_data->{date},
+                todos => $json_data->{todos});    # ignored on purpose
+        };
+        if ($@) {
+            $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__,
+                'ai2_chat', "DailyPlanContext build failed: $@");
+        } elsif ($built && $built->{ok} && $built->{context}) {
+            $daily_plan_context = $built->{context};
+        }
+    }
+
     my $result = try {
         $c->model('AI2::Chat')->process($c,
             prompt          => $prompt,
@@ -1395,6 +1415,7 @@ sub chat :Local :Args(0) {
             history         => $history,
             agent_id        => $agent_id,
             system          => $system,
+            daily_plan_context => $daily_plan_context,
             page_path       => $page_path,
             page_title      => $page_title,
             page_content    => $page_content,

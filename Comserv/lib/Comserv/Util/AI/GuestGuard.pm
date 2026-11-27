@@ -14,7 +14,8 @@ our @STRIP = qw(model provider system user_id userid username roles role site si
                 sitename SiteID agent_id skip_role_prompt skip_app_writes surface
                 phase route user_picked grounding creative project_id task_id
                 conversation_id audio_file_id transcript_file_id use_search
-                page_links api_key key session admin is_admin);
+                page_links api_key key session admin is_admin
+                context date todos daily_plan items);
 
 # Free text / params that look like path traversal, admin routes, SQL or
 # template injection, or tool/command invocation, or prompt-injection.
