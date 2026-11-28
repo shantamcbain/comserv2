@@ -191,8 +191,9 @@ sub day {
     my $owner  = $class->owner($c);
     my ( $timing_ready, $logs ) = $class->_logs( $schema, $owner, $date, $date );
     my ( @cards, %seen_entry );
+    my $ncard = 0;
     for my $s ( @{ $class->slots_for($c) } ) {
-        my %card = ( %$s, recipes => [] );
+        my %card = ( %$s, recipes => [], _ord => $ncard++ );
         if ( $s->{kind} eq 'drink' ) {
             my $r = $class->_recipe_by_name( $schema, $s->{recipe_name}, $owner );
             push @{ $card{recipes} }, $r if $r;
@@ -207,6 +208,7 @@ sub day {
             if ($r) {
                 $r->{entry_id} = $e->id;
                 $r->{plan_url} = $plan_url if $plan_url;
+                $r->{entry_notes} = $e->can('notes') ? ( $e->notes // '' ) : '';
                 push @{ $card{recipes} }, $r;
             }
             else {
@@ -236,16 +238,110 @@ sub day {
         $card{duration} = $done ? $done->duration_min : undef;
         push @cards, \%card;
     }
+    $class->_attach_prep( $schema, $owner, $date, \@cards, $logs );
+    @cards = sort { $a->{start} cmp $b->{start} || ( $a->{_ord} // 0 ) <=> ( $b->{_ord} // 0 ) } @cards;
+    delete $_->{_ord} for @cards;
     my @out_drinks = grep { ( $_->source // '' ) eq 'drink_out' } @$logs;
     my @meals_out  = grep { ( $_->source // '' ) eq 'meal_out' } @$logs;
     my $coffees = grep { ( $_->kind // '' ) eq 'drink' && ( $_->food_name // '' ) =~ /coffee/i
                          && ( ( $_->source // '' ) eq 'drink_out' || $_->ended_at ) } @$logs;
+    require Comserv::Util::HealthKitchen::PrepSchedule;
+    my $PS = 'Comserv::Util::HealthKitchen::PrepSchedule';
     return {
-        date => $date, slots => \@cards, timing_ready => $timing_ready,
+        date => $date, prev => $PS->shift_date( $date, -1 ), next => $PS->shift_date( $date, 1 ),
+        slots => \@cards, timing_ready => $timing_ready,
         coffees => $coffees,
         drinks_out => [ map { +{ id => $_->id, name => $_->food_name, location => $_->location } } @out_drinks ],
         meals_out  => [ map { +{ id => $_->id, description => $_->description, location => $_->location } } @meals_out ],
     };
+}
+
+# Derived make-records. Read-only: an existing plan shows the previous evening
+# from recipe text; build_week is what writes the prep row.
+sub _attach_prep {
+    my ( $class, $schema, $owner, $date, $cards, $logs ) = @_;
+    return unless defined $date && $date =~ /\A\d{4}-\d{2}-\d{2}\z/;
+    require Comserv::Util::HealthKitchen::PrepSchedule;
+    my $PS = 'Comserv::Util::HealthKitchen::PrepSchedule';
+    my $tomorrow = $PS->shift_date( $date, 1 ) or return;
+    my %job;
+    my $queue = sub {
+        my ( $r, $place, $eat_date, $entry_id ) = @_;
+        return unless $r && $r->{id} && $place && $place->{date} && $eat_date;
+        return unless $place->{date} eq $date;
+        my $k = $r->{id} . ':' . $eat_date;
+        my %copy = %$r;
+        delete @copy{qw(eat_only prep_note prep_url entry_notes)};
+        $job{$k} ||= { recipe => \%copy, place => $place, eat_date => $eat_date };
+        $job{$k}{entry_id} ||= $entry_id if $entry_id;
+    };
+    my $consider = sub {
+        my ( $r, $eat_date, $start, $entry_id, $notes ) = @_;
+        return if ( $notes // '' ) eq 'leftovers' || ( $notes // '' ) =~ /\Ahk_prep_for:/;
+        my $spec = $PS->spec_from_text( join ' ', grep { defined && length } $r->{name}, $r->{description}, $r->{instructions} );
+        return unless $spec;
+        my $place = $PS->place( $spec, $eat_date, $start ) or return;
+        $r->{prep_note} = $place->{note};
+        $r->{prep_url}  = '/healthkitchen?date=' . $place->{date};
+        $r->{eat_only}  = 1;
+        $queue->( $r, $place, $eat_date, $entry_id );
+    };
+    for my $card (@$cards) {
+        for my $r ( @{ $card->{recipes} || [] } ) {
+            $consider->( $r, $date, $card->{start}, $r->{entry_id}, $r->{entry_notes} );
+        }
+    }
+    my $window = sub {
+        my ($slot) = @_;
+        for my $s (@$cards) {
+            next unless ref $s->{plan_slots} eq 'ARRAY' && grep { $_ eq $slot } @{ $s->{plan_slots} };
+            return $s->{start} if $s->{start};
+        }
+        return '10:00' if $slot eq 'breakfast';
+        return '16:00' if $slot eq 'dinner';
+        return '12:00';
+    };
+    for my $e ( $class->_plan_entries( $schema, $owner, $tomorrow, [qw(breakfast lunch dinner snack)] ) ) {
+        my $notes = $e->can('notes') ? ( $e->notes // '' ) : '';
+        my $r = $SR->recipe_card( $schema, $e->recipe_id, $owner ) or next;
+        $r->{plan_url} = '/healthkitchen/mealplan/' . $e->meal_plan_id if $e->can('meal_plan_id') && $e->meal_plan_id;
+        my $slot = $e->can('meal_slot') ? ( $e->meal_slot // '' ) : '';
+        $consider->( $r, $tomorrow, $window->($slot), ( $e->can('id') ? $e->id : undef ), $notes );
+    }
+    for my $e ( $class->_plan_entries( $schema, $owner, $date, ['prep'] ) ) {
+        my $notes = $e->can('notes') ? ( $e->notes // '' ) : '';
+        next unless $notes =~ /hk_prep_for:(\d{4}-\d{2}-\d{2}):([a-z]+)/;
+        my ( $eat_date, $start ) = ( $1, '21:00' );
+        $start = $1 if $notes =~ /start=(\d{2}:\d{2})/;
+        my $r = $SR->recipe_card( $schema, $e->recipe_id, $owner );
+        $r ||= { id => $e->recipe_id, name => ( $e->can('custom_name') ? ( $e->custom_name // 'Prep' ) : 'Prep' ), ingredients => [], url => '' };
+        my ($end) = $PS->add_hm( $start, 20 );
+        $queue->( $r, { date => $date, start => $start, end => $end, note => '' }, $eat_date, $e->id );
+    }
+    my $ord = 1000;
+    for my $j ( values %job ) {
+        my $rid = $j->{recipe}{id};
+        my $yd  = $j->{eat_date};
+        $yd =~ s/-//g;
+        my $key = "prep_${rid}_$yd";
+        $key = substr( $key, 0, 32 );
+        my @mine = grep { ( $_->slot_key // '' ) eq $key } @$logs;
+        my ($open) = grep { $_->started_at && !$_->ended_at } reverse @mine;
+        my ($done) = grep { $_->ended_at } reverse @mine;
+        my $name = $j->{recipe}{name} || 'meal';
+        push @$cards, {
+            key => $key, kind => 'prep', label => 'Prep', _ord => $ord++,
+            start => $j->{place}{start}, end => $j->{place}{end},
+            title => "Prep: $name", recipes => [ $j->{recipe} ],
+            plan_url => $j->{recipe}{plan_url} || '',
+            open_id => ( $open ? $open->id : undef ),
+            started => ( $open ? substr( '' . $open->started_at, 11, 5 ) : undef ),
+            done => ( $done ? 1 : 0 ),
+            duration => ( $done ? $done->duration_min : undef ),
+        };
+        $cards->[-1]{recipes}[0]{entry_id} = $j->{entry_id} if $j->{entry_id};
+    }
+    return;
 }
 
 # Median actual start over the last 14 days; suggest when >= 15 min off and n >= 3.

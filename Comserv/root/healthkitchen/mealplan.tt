@@ -4,10 +4,10 @@
    roles = "user,admin"
    TemplateType = "Application"
    category = "HealthKitchen"
-   page_version = "0.01"
-   last_updated = "2026-10-18"
+   page_version = "0.03"
+   last_updated = "2026-11-26"
 %]
-[% PageVersion = 'healthkitchen/mealplan.tt,v 0.02 2026/11/13 hermes-agent Exp shanta - dish name opens the recipe detail' %]
+[% PageVersion = 'healthkitchen/mealplan.tt,v 0.03 2026/11/26 hermes-agent Exp shanta - switch plus evening-before link' %]
 [% IF c.session.debug_mode == 1 %][% PageVersion %][% END %]
 
 <div class="app-container">
@@ -33,14 +33,41 @@
     </div>
 
     <div class="content-section">
+        [% IF hk_plan.start_date %]
+        <p class="doc-muted">Evening before this plan starts:
+            [% SET ns.eve_date = '' %]
+            [% IF hk_plan.entries.size %]
+            [% FOREACH ev IN hk_plan.entries %][% IF !ns.eve_date && ev.plan_date && ev.plan_date.replace('-', '') < hk_plan.start_date.replace('-', '') %][% SET ns.eve_date = ev.plan_date %][% END %][% END %]
+            [% END %]
+            [% IF ns.eve_date %]<a href="[% c.uri_for('/healthkitchen') _ '?date=' _ ns.eve_date %]">Open the evening before this plan</a>[% ELSE %]Overnight dishes are prepared the evening before the start day you picked. Reload this plan if that evening is not listed yet.[% END %]
+        </p>
+        [% END %]
         <h2>Meals</h2>
         [% IF hk_plan.entries.size %]
             <table class="table"><thead><tr><th>Date</th><th>Meal</th><th>Dish</th><th>Servings</th><th></th></tr></thead><tbody>
             [% FOREACH e IN hk_plan.entries %]
-                <tr><td>[% e.plan_date %]</td><td>[% e.meal_slot %]</td>
+                <tr>
+                    <td>[% e.plan_date %][% IF hk_plan.start_date && e.plan_date && e.plan_date.replace('-', '') < hk_plan.start_date.replace('-', '') %] <span class="doc-muted">evening before plan</span>[% END %]</td>
+                    <td>[% e.meal_slot %]</td>
                     <td>[% IF e.recipe.id %]<a href="[% c.uri_for('/healthkitchen/recipe', e.recipe.id) %]">[% e.name | html %]</a>[% ELSE %][% e.name | html %][% END %]</td>
                     <td>[% e.servings %]</td>
-                    <td><form method="post" action="[% c.uri_for('/healthkitchen/mealplan') %]/[% hk_plan.id %]"><input type="hidden" name="hk_action" value="delete" /><input type="hidden" name="entry_id" value="[% e.id %]" /><button type="submit" class="btn btn-secondary">Remove</button></form></td></tr>
+                    <td>
+                        [% IF e.recipe.id && hk_recipes.size %]
+                        <form method="post" action="[% c.uri_for('/healthkitchen/slot_switch') %]">
+                            <input type="hidden" name="scope" value="part" />
+                            <input type="hidden" name="entry_id" value="[% e.id %]" />
+                            <input type="hidden" name="date" value="[% e.plan_date %]" />
+                            <input type="hidden" name="return" value="plan" />
+                            <input type="hidden" name="plan_id" value="[% hk_plan.id %]" />
+                            <label>Switch
+                            <select name="recipe_id">[% FOREACH r IN hk_recipes %]<option value="[% r.id %]"[% IF r.id == e.recipe.id %] selected[% END %]>[% r.name | html %]</option>[% END %]</select>
+                            </label>
+                            <button type="submit" class="btn btn-sm btn-outline-secondary">Switch</button>
+                        </form>
+                        [% END %]
+                        <form method="post" action="[% c.uri_for('/healthkitchen/mealplan') %]/[% hk_plan.id %]"><input type="hidden" name="hk_action" value="delete" /><input type="hidden" name="entry_id" value="[% e.id %]" /><button type="submit" class="btn btn-secondary">Remove</button></form>
+                    </td>
+                </tr>
             [% END %]</tbody></table>
         [% ELSE %]<p class="doc-muted">No meals yet.</p>[% END %]
     </div>

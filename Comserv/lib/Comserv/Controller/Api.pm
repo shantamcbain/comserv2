@@ -5122,13 +5122,18 @@ sub api_admin_bot_tokens :Path('admin/bot_tokens') :Args(0) {
 sub api_healthkitchen_dashboard :Path('healthkitchen/dashboard') :Args(0) {
     my ($self, $c) = @_;
 
-    unless ($c->session->{username} && $c->session->{user_id}) {
-        $c->res->status(401);
-        $c->res->content_type('application/json; charset=utf-8');
-        $c->res->body(encode_json({ success => 0, error => 'Not authenticated. Please log in first.', code => 'not_authenticated' }));
-        $c->detach;
-        return;
-    }
+    # Session (unchanged) or Bearer token with module healthkitchen (read for GET,
+    # update for POST); a token acts as its user. See Util::HealthKitchen::ApiAuth.
+    require Comserv::Util::HealthKitchen::ApiAuth;
+    my $hk_auth = 'Comserv::Util::HealthKitchen::ApiAuth';
+    my $hk_id   = $hk_auth->identify($c);
+    $hk_auth->reject($c, $hk_id) unless $hk_id->{ok};
+    $hk_auth->run_as($c, $hk_id, sub { $self->_api_healthkitchen_dashboard_run($c) });
+    return;
+}
+
+sub _api_healthkitchen_dashboard_run {
+    my ($self, $c) = @_;
 
     require Comserv::Util::HealthKitchen::AppDashboard;
     my $dash = 'Comserv::Util::HealthKitchen::AppDashboard';
