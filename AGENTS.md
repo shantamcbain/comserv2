@@ -4,6 +4,8 @@
 
 **`.hermes.md`** (project root) is the consolidated AI guidance file — auto-loaded every session. Read it first.
 
+Standing rules for all agents (worktree, schema, registered branches, todo log, out-of-resource handoff) live in `.hermes.md` under **Standing rules (all agents)**.
+
 ## Unique content not in .hermes.md
 
 ### Documentation compliance

@@ -211,7 +211,44 @@ SKIP: {
         'no time label when the real times fall on another day');
     ok($by3{'Direct scheduled date'},
         'recurring todo with scheduled_date today is kept even if the rule does not match');
+
+    # Health Kitchen IntakeLog state merge (does not change the todo).
+    $todo->(subject => 'Morning beverage', sitename => 'CSC', todo_type => 'appointment', is_fixed => 1,
+            is_recurring => 1, recurrence_rule => 'daily',
+            start_date => '2026-10-29', due_date => '2026-10-29',
+            scheduled_start => '2026-10-29 05:00:00', scheduled_end => '2026-10-29 07:00:00',
+            comments => 'hk_day_slot:first_drink');
+    $todo->(subject => 'Plain work', sitename => 'CSC', todo_type => 'task',
+            start_date => '2026-11-27', due_date => '2026-11-27');
+    {
+        no warnings 'redefine';
+        no strict 'refs';
+        my $called;
+        local *Comserv::Util::HealthKitchen::MealSlots::intake_state = sub {
+            my ($class, $schema, $owner, $date, $opt) = @_;
+            $called = { user_id => $owner->{user_id}, date => $date, any_site => $opt && $opt->{any_site} };
+            return {
+                by_site => { CSC => { first_drink => {
+                    started => '05:12', ended => '05:40', done => 1, duration => 28, timing_ready => 1,
+                } } },
+                by_slot => { first_drink => {
+                    started => '05:12', ended => '05:40', done => 1, duration => 28, timing_ready => 1,
+                } },
+            };
+        };
+        my $hk_out = $CF->my_day_items($schema, user => $alice, scope => $v->{scope}, date => '2026-11-27');
+        my %hk = map { $_->{subject} => $_ } @{ $hk_out->{items} };
+        is($hk{'Morning beverage'}{hk_slot}, 'first_drink', 'hk_day_slot tag is parsed onto the item');
+        is($hk{'Morning beverage'}{hk_done}, 1, 'IntakeLog done state is merged');
+        is($hk{'Morning beverage'}{hk_started}, '05:12', 'IntakeLog start time is merged');
+        is($hk{'Morning beverage'}{hk_ended}, '05:40', 'IntakeLog end time is merged');
+        is($hk{'Morning beverage'}{hk_duration}, 28, 'IntakeLog duration is merged');
+        ok($called && $called->{any_site}, 'intake_state is asked for any site on the day');
+        ok(!exists $hk{'Plain work'}{hk_slot} || !$hk{'Plain work'}{hk_slot},
+            'items without hk_day_slot are not tagged as HK slots');
+    }
 }
+
 
 
 

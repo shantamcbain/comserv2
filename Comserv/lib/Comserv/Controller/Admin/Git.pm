@@ -6,6 +6,7 @@ use Comserv::Util::Logging;
 use Comserv::Util::AdminAuth;
 use Comserv::Util::BackupManager;
 use Comserv::Util::Git;
+use Comserv::Util::CommitMessage;
 use Try::Tiny;
 use File::Temp;
 use File::Copy;
@@ -411,11 +412,25 @@ sub dashboard_action :Path('/admin/git/action') :Args(0) {
     elsif ($op eq 'commit') {
         my $message = $c->req->param('message') || '';
         $message =~ s/^\s+|\s+$//g;
-        $message = substr($message, 0, 2000);
         if (!length $message) {
             $msg = 'Commit message is required.';
         }
         else {
+            # Fail closed before anything is staged. A short one-line subject
+            # still passes validate; a diff dump or a truncated novel does not.
+            my $cm_reason = '';
+            if (length($message) > 2000) {
+                $cm_reason = 'longer than 2000 characters';
+            }
+            else {
+                my $cmv = Comserv::Util::CommitMessage::validate($message);
+                $cm_reason = $cmv->{reason} unless $cmv->{ok};
+            }
+            if (length $cm_reason) {
+                $msg = "Commit message rejected: $cm_reason. Your text was kept in the box so you can edit it.";
+                $c->flash->{commit_message_keep} = $message;
+                goto COMMIT_DONE;
+            }
             # Convenience: if files were ticked, stage them first so a single
             # "select + message + Commit" click works. Selected paths are already
             # validated against git status above. With nothing ticked, commit
@@ -727,6 +742,193 @@ sub editor_commit :Path('/admin/git/editor_commit') :Args(0) {
     $c->response->body(encode_json($out));
 }
 
+# Read-only inputs for suggest_commit_message. Same scope order as before:
+# selected valid paths, else staged, else the HEAD working tree. Untracked
+# selected paths have no diff; they are named with status A?.
+sub _suggest_commit_bundle {
+    my ($self, $c, $paths) = @_;
+    my $v;
+    if ($paths && @$paths) {
+        $v = $self->_validate_paths($c, $paths);
+    }
+
+    my $scope = '';
+    my @base;
+    my @path_tail;
+    my $selected = 0;
+
+    if ($v && @{ $v->{valid} }) {
+        my ($ns) = $self->_git_list($c, 'diff', 'HEAD', '--name-status', '--', @{ $v->{valid} });
+        my $untracked = grep { $v->{untracked}{$_} } @{ $v->{valid} };
+        if (length($ns // '') || $untracked) {
+            $scope = 'selected files: ' . join(', ', @{ $v->{valid} });
+            @base = ('HEAD');
+            @path_tail = ('--', @{ $v->{valid} });
+            $selected = 1;
+        }
+    }
+    if (!length $scope) {
+        my ($ns) = $self->_git_list($c, 'diff', '--cached', '--name-status');
+        if (length($ns // '')) {
+            $scope = 'staged changes';
+            @base = ('--cached');
+        }
+    }
+    if (!length $scope) {
+        my ($ns) = $self->_git_list($c, 'diff', 'HEAD', '--name-status');
+        if (length($ns // '')) {
+            $scope = 'working-tree changes';
+            @base = ('HEAD');
+        }
+    }
+    unless (length $scope) {
+        return { error => 'No changes to describe (nothing staged or modified).' };
+    }
+
+    my ($name_status) = $self->_git_list($c, 'diff', @base, '--name-status', @path_tail);
+    my ($stat)        = $self->_git_list($c, 'diff', @base, '--stat', @path_tail);
+    $name_status //= '';
+    $stat //= '';
+
+    my @files = _suggest_files_from_status($name_status);
+    if ($selected && $v) {
+        for my $p (@{ $v->{valid} }) {
+            next unless $v->{untracked}{$p};
+            next if grep { $_->{path} eq $p } @files;
+            push @files, { path => $p, status => 'A?' };
+            $name_status .= "\n" if length($name_status) && $name_status !~ /\n\z/;
+            $name_status .= "A?\t$p\n";
+        }
+    }
+
+    my $calls = 0;
+    for my $f (@files) {
+        if (($f->{status} // '') =~ /^A\?/) {
+            $f->{diff} = undef;
+            next;
+        }
+        if ($calls >= 60) {
+            $f->{diff} = undef;
+            next;
+        }
+        my ($d) = $self->_git_list($c, 'diff', @base, '--', $f->{path});
+        $f->{diff} = $d;
+        $calls++;
+    }
+
+    my @changelog = $self->_suggest_changelog($c, \@files);
+    my $todo = $self->_suggest_todo($c, \@changelog);
+    return {
+        scope       => $scope,
+        name_status => $name_status,
+        stat        => $stat,
+        files       => \@files,
+        changelog   => \@changelog,
+        todo        => $todo,
+    };
+}
+
+sub _suggest_files_from_status {
+    my ($text) = @_;
+    my (@files, %seen);
+    for my $line (split /\n/, $text // '') {
+        next unless $line =~ /\S/;
+        my @f = split /\t/, $line;
+        next if @f < 2;
+        my $path = $f[-1];
+        next if $seen{$path}++;
+        push @files, { path => $path, status => $f[0] };
+    }
+    return @files;
+}
+
+sub _suggest_changelog {
+    my ($self, $c, $files) = @_;
+    my @out;
+    my ($top) = $self->_git_list($c, 'rev-parse', '--show-toplevel');
+    $top =~ s/\s+\z// if defined $top;
+    return @out unless defined $top && length $top && -d $top;
+    for my $f (@$files) {
+        my $path = $f->{path} // '';
+        next unless $path =~ m{(?:^|/)root/Documentation/changelog/entries/[^/]+\.inc$};
+        next if $path =~ m{(?:^|/)\.\.(?:/|$)};
+        my $full = "$top/$path";
+        next unless -f $full && -r $full;
+        my $size = -s _;
+        next if defined $size && $size > 200_000;
+        open my $fh, '<:raw', $full or do {
+            $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__,
+                '_suggest_changelog', "could not read $full: $!");
+            next;
+        };
+        my $text = '';
+        read($fh, $text, 8000);
+        close $fh;
+        push @out, { path => $path, text => $text };
+    }
+    return @out;
+}
+
+sub _suggest_todo {
+    my ($self, $c, $changelog) = @_;
+    my $todo_id = $c->req->param('todo_id');
+    if (defined $todo_id && $todo_id =~ /^(\d+)$/) {
+        $todo_id = $1;
+    }
+    else {
+        $todo_id = undef;
+        my $blob = join "\n", map { $_->{text} // '' } @{ $changelog || [] };
+        $todo_id = Comserv::Util::CommitMessage::todo_id_from_text($blob);
+        if (!$todo_id) {
+            my $branch = eval { $self->get_current_branch($c) };
+            if ($@) {
+                $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__,
+                    '_suggest_todo', "branch lookup failed: $@");
+                $branch = '';
+            }
+            $todo_id = Comserv::Util::CommitMessage::todo_id_from_text($branch // '');
+        }
+    }
+    return undef unless $todo_id;
+    my $title = '';
+    eval {
+        my $row = $c->model('DBEncy')->resultset('Todo')->find($todo_id);
+        $title = $row->subject if $row && $row->can('subject');
+        1;
+    };
+    if ($@) {
+        $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__,
+            '_suggest_todo', "todo lookup failed: $@");
+        $title = '';
+    }
+    $title = '' unless defined $title;
+    return { id => $todo_id, title => $title };
+}
+
+# Provider/auth/quota failures stay success=>0, same wording as before.
+# A missing response is not a provider error; the caller retries then templates.
+sub _suggest_provider_error {
+    my ($self, $resp) = @_;
+    return undef unless ref $resp eq 'HASH';
+    return undef if $resp->{success} && length($resp->{response} // '');
+    my $err = $resp->{error} ? $resp->{error} : '';
+    my $auth = $resp->{auth_failed} ? 1 : 0;
+    return undef unless length($err) || $auth;
+    $err = 'AI returned no message' unless length $err;
+    $err =~ s/\s+/ /g;
+    if ($err =~ /spending.?limit|personal-team-blocked|out of credits|add credits|upgrade at/i
+        && $err !~ /unauthenticated|bad-credentials|token could not be validated/i) {
+        $err = 'SuperGrok/xAI quota or spending limit reached — add credits or wait for the reset; another model was tried automatically';
+    }
+    elsif ($err =~ /unauthenticated|bad-credentials|token could not be validated/i || $auth) {
+        $err = 'SuperGrok/xAI login expired or invalid — re-auth Hermes (xai-oauth), then run script/sync_supergrok_token.pl';
+    }
+    elsif (length($err) > 200) {
+        $err = substr($err, 0, 200) . '…';
+    }
+    return $err;
+}
+
 sub suggest_commit_message :Path('/admin/git/suggest_message') :Args(0) {
     my ($self, $c) = @_;
 
@@ -749,69 +951,28 @@ sub suggest_commit_message :Path('/admin/git/suggest_message') :Args(0) {
         return;
     }
 
-    # Build the diff. Selected paths (validated) narrow it; else staged, else working tree.
+    # Per-file context for the same scope as before (selected, else staged, else HEAD).
     my @paths = $c->req->param('paths');
-    my $diff  = '';
-    my $scope = '';
-
-    if (@paths) {
-        # Drafting a message is READ-ONLY, so unknown/clean paths are not an error
-        # here (unlike the write actions). Diff only the valid ones; if the selection
-        # yields nothing (e.g. all selected files are already committed), fall through
-        # to the staged / working-tree diff below.
-        my $v = $self->_validate_paths($c, \@paths);
-        if (@{ $v->{valid} }) {
-            my ($out, $code) = $self->_git_list($c, 'diff', 'HEAD', '--', @{ $v->{valid} });
-            if (length $out) {
-                $diff  = $out;
-                $scope = 'selected files: ' . join(', ', @{ $v->{valid} });
-            }
-        }
-    }
-
-    if (!length $diff) {
-        my ($staged) = $self->_git_list($c, 'diff', '--cached');
-        if (length $staged) { $diff = $staged; $scope = 'staged changes'; }
-    }
-    if (!length $diff) {
-        my ($wt) = $self->_git_list($c, 'diff', 'HEAD');
-        if (length $wt) { $diff = $wt; $scope = 'working-tree changes'; }
-    }
-
-    unless (length $diff) {
-        $c->response->body(encode_json({
-            success => 0,
-            error   => 'No changes to describe (nothing staged or modified).',
-        }));
+    my $bundle = $self->_suggest_commit_bundle($c, \@paths);
+    if ($bundle->{error}) {
+        $c->response->body(encode_json({ success => 0, error => $bundle->{error} }));
         return;
     }
 
-    # Cap the diff so a huge changeset can't blow the model context / timeout.
-    my $MAX = 12000;
-    my $truncated = 0;
-    if (length($diff) > $MAX) {
-        $diff = substr($diff, 0, $MAX);
-        $truncated = 1;
-    }
-
-    # Also give the model the file name-status for structure.
-    my ($namestat) = $self->_git_list($c, 'diff', '--stat', 'HEAD');
-
-    my $prompt = <<"PROMPT";
-You are writing a git commit message for a Perl/Catalyst web application (Comserv2).
-Write a Conventional Commits style message: a concise imperative subject line
-(<= 72 chars, e.g. "fix(git): ..."), a blank line, then 1-4 short bullet points
-explaining WHAT changed and WHY. Do NOT include backticks, code fences, or any
-preamble like "Here is". Output ONLY the commit message text.
-
-Scope: $scope
-
-File summary:
-$namestat
-
-Diff${\ ($truncated ? ' (truncated)' : '')}:
-$diff
-PROMPT
+    my $todo_id = (ref $bundle->{todo} eq 'HASH') ? $bundle->{todo}{id} : undef;
+    my $context = Comserv::Util::CommitMessage::build_context(
+        name_status => $bundle->{name_status},
+        stat        => $bundle->{stat},
+        files       => $bundle->{files},
+        todo        => $bundle->{todo},
+        changelog   => $bundle->{changelog},
+        scope       => $bundle->{scope},
+    );
+    my $prompt = Comserv::Util::CommitMessage::build_prompt(
+        context => $context,
+        todo_id => $todo_id,
+        strict  => 0,
+    );
 
     # An explicit model from the Git dashboard wins. For commit message suggestion
     # we default to nemotron-3.5-lightning:free (north-mini-code:free was retired by OpenRouter Nov 2026) rather than
@@ -830,59 +991,98 @@ PROMPT
         return;
     }
 
-    my $messages = [
-        { role => 'system', content => 'You are a precise git commit message generator.' },
-        { role => 'user',   content => $prompt },
-    ];
-
-    my $resp = try {
-        $router->dispatch_chat($c,
-            $requested_model,
-            $messages,
-            can_select => 1,
-            log_usage  => 'git_commit_message',
-            # coding chain (local coder after the free pin) and no 5s Ollama
-            # classifier — an explicit model is already chosen. A replace-verdict
-            # pin must still fall through; that walk lives in chat_with_fallback.
-            purpose         => 'coding',
-            no_llm_classify => 1,
-        );
-    } catch {
-        $self->logging->log_with_details($c, 'error', __FILE__, __LINE__,
-            'suggest_commit_message', "AI dispatch threw: $_");
-        undef;
+    my $dispatch = sub {
+        my ($model, $user_prompt) = @_;
+        my $messages = [
+            { role => 'system', content => 'You are a precise git commit message generator.' },
+            { role => 'user',   content => $user_prompt },
+        ];
+        return try {
+            $router->dispatch_chat($c,
+                $model,
+                $messages,
+                can_select => 1,
+                log_usage  => 'git_commit_message',
+                # coding chain (local coder after the free pin) and no 5s Ollama
+                # classifier. An empty model lets the Router pick that chain.
+                purpose         => 'coding',
+                no_llm_classify => 1,
+            );
+        } catch {
+            $self->logging->log_with_details($c, 'error', __FILE__, __LINE__,
+                'suggest_commit_message', "AI dispatch threw: $_");
+            undef;
+        };
     };
 
-    unless ($resp && $resp->{success} && length($resp->{response} // '')) {
-        my $err = ($resp && $resp->{error}) ? $resp->{error} : 'AI returned no message';
-        # UI surfaces this verbatim — never dump full OAuth JSON / JWT bodies.
-        $err =~ s/\s+/ /g;
-        if ($err =~ /spending.?limit|personal-team-blocked|out of credits|add credits|upgrade at/i
-            && $err !~ /unauthenticated|bad-credentials|token could not be validated/i) {
-            # Not a credential problem — re-auth would be a waste of time.
-            $err = 'SuperGrok/xAI quota or spending limit reached — add credits or wait for the reset; another model was tried automatically';
-        }
-        elsif ($err =~ /unauthenticated|bad-credentials|token could not be validated/i
-            || ($resp && $resp->{auth_failed})) {
-            $err = 'SuperGrok/xAI login expired or invalid — re-auth Hermes (xai-oauth), then run script/sync_supergrok_token.pl';
-        }
-        elsif (length($err) > 200) {
-            $err = substr($err, 0, 200) . '…';
-        }
+    my $resp = $dispatch->($requested_model, $prompt);
+    if (my $hard = $self->_suggest_provider_error($resp)) {
         $self->logging->log_with_details($c, 'error', __FILE__, __LINE__,
-            'suggest_commit_message', "AI draft failed: $err");
-        $c->response->body(encode_json({
-            success => 0,
-            error   => $err,
-        }));
+            'suggest_commit_message', "AI draft failed: $hard");
+        $c->response->body(encode_json({ success => 0, error => $hard }));
         return;
     }
 
-    my $used_model = $resp->{model} // $requested_model // 'unknown';
-    my $message = $resp->{response};
-    $message =~ s/^\s+//; $message =~ s/\s+$//;
-    # Strip any stray code fences the model may add despite instructions.
-    $message =~ s/^```[a-zA-Z]*\n?//; $message =~ s/\n?```$//;
+    my $notice = '';
+    my $message;
+    my $used_model;
+    my $reason = '';
+    if ($resp && $resp->{success} && length($resp->{response} // '')) {
+        $message = Comserv::Util::CommitMessage::normalize($resp->{response});
+        my $v = Comserv::Util::CommitMessage::validate($message);
+        if ($v->{ok}) {
+            $used_model = $resp->{model} // $requested_model // 'unknown';
+        }
+        else {
+            $reason = $v->{reason} || 'invalid commit message';
+            $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__,
+                'suggest_commit_message', "AI draft rejected: $reason");
+            $message = undef;
+        }
+    }
+    else {
+        $reason = 'AI returned no message';
+        $message = undef;
+    }
+
+    # Never return unvalidated model output. One stricter retry, then a template.
+    if (!defined $message) {
+        my $strict = Comserv::Util::CommitMessage::build_prompt(
+            context       => $context,
+            todo_id       => $todo_id,
+            strict        => 1,
+            reject_reason => $reason,
+        );
+        my $resp2 = $dispatch->('', $strict);
+        if ($resp2 && $resp2->{success} && length($resp2->{response} // '')) {
+            my $m2 = Comserv::Util::CommitMessage::normalize($resp2->{response});
+            my $v2 = Comserv::Util::CommitMessage::validate($m2);
+            if ($v2->{ok}) {
+                $message = $m2;
+                $used_model = $resp2->{model} // 'unknown';
+                $notice = "First AI draft was rejected ($reason); second attempt used.";
+            }
+            else {
+                $reason = $v2->{reason} || $reason || 'invalid commit message';
+                $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__,
+                    'suggest_commit_message', "AI retry rejected: $reason");
+                $message = undef;
+            }
+        }
+        if (!defined $message) {
+            $message = Comserv::Util::CommitMessage::template_message(
+                name_status => $bundle->{name_status},
+                stat        => $bundle->{stat},
+                files       => $bundle->{files},
+                todo        => $bundle->{todo},
+                changelog   => $bundle->{changelog},
+                scope       => $bundle->{scope},
+            );
+            $used_model = 'template';
+            $reason = $reason || 'invalid commit message';
+            $notice = "AI draft was rejected ($reason); a template message was used. Edit before committing.";
+        }
+    }
 
     $self->logging->log_with_details($c, 'info', __FILE__, __LINE__, 'suggest_commit_message',
         "Suggested commit message (" . length($message) . " chars) via $used_model");
@@ -899,6 +1099,7 @@ PROMPT
         success    => 1,
         message    => $message,
         model      => $used_model,
+        notice     => $notice,
         junk_files => $junk,
     }));
 }
@@ -2068,6 +2269,13 @@ sub _review_for_commit {
     unless (defined $message && length $message) {
         $result->{error_msg} = 'Commit message required before review.';
         return $result;
+    }
+    {
+        my $cmv = Comserv::Util::CommitMessage::validate($message);
+        unless ($cmv->{ok}) {
+            $result->{error_msg} = 'Commit message rejected: ' . ($cmv->{reason} || 'invalid commit message');
+            return $result;
+        }
     }
     my $diff = eval { $self->_diff_for_commit($c, $files) };
     if ($@) {

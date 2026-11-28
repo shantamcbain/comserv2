@@ -108,14 +108,81 @@ sub _plan_entries {
 
 # Intake rows for the day; [] when the timing columns are not applied yet.
 sub _logs {
-    my ( $class, $schema, $owner, $from, $to ) = @_;
+    my ( $class, $schema, $owner, $from, $to, $opt ) = @_;
+    $opt ||= {};
+    my %q = (
+        user_id  => $owner->{user_id},
+        log_date => { -between => [ $from, $to ] },
+        kind     => { '!=' => undef },
+    );
+    $q{sitename} = $owner->{sitename} unless $opt->{any_site};
     my @rows = eval {
         $schema->resultset('HealthKitchen::IntakeLog')->search(
-            { user_id => $owner->{user_id}, sitename => $owner->{sitename},
-              log_date => { -between => [ $from, $to ] }, kind => { '!=' => undef } },
-            { order_by => 'id' } )->all;
+            \%q, { order_by => 'id' } )->all;
     };
     return ( $@ ? 0 : 1, \@rows );
+}
+
+# Recurring My day / calendar blocks (todos 2638-2642, comments hk_day_slot:).
+our @HK_DAY_SLOTS = qw(first_drink breakfast plate_1000 plate_1700 happy_hour);
+sub is_hk_day_slot {
+    my ( $class, $key ) = @_;
+    return ( $key && $key =~ /\A(?:first_drink|breakfast|plate_1000|plate_1700|happy_hour)\z/ ) ? 1 : 0;
+}
+
+sub _hm {
+    my ($v) = @_;
+    return undef unless defined $v && $v ne '';
+    $v = "$v";
+    return $1 if $v =~ /[ T](\d{2}:\d{2})/;
+    return $1 if $v =~ /\A(\d{2}:\d{2})/;
+    return undef;
+}
+
+# Same open / done rules as day(), keyed by slot_key for My day check-off.
+# { by_site => { sitename => { slot => state } }, by_slot => { slot => state } }
+# state: started, ended, done, duration, timing_ready.
+# any_site => 1 includes IntakeLog rows for every sitename (My day is all-sites).
+sub intake_state {
+    my ( $class, $schema, $owner, $date, $opt ) = @_;
+    $opt ||= {};
+    return { by_site => {}, by_slot => {} }
+        unless $schema && $owner && $owner->{user_id} && $date;
+    my ( $ready, $logs ) = $class->_logs( $schema, $owner, $date, $date, $opt );
+    my %rows_by;
+    for my $r ( @{ $logs || [] } ) {
+        my $k = $r->slot_key // next;
+        next unless $class->is_hk_day_slot($k) || $k =~ /\A[a-z][a-z0-9_]{0,31}\z/;
+        my $site = $r->sitename // '';
+        push @{ $rows_by{$site}{$k} }, $r;
+        push @{ $rows_by{_any}{$k} }, $r;
+    }
+    my $from = sub {
+        my ($rows) = @_;
+        my ($open) = grep { $_->started_at && !$_->ended_at } reverse @$rows;
+        my ($done) = grep { $_->ended_at } reverse @$rows;
+        my $started = $open ? _hm( $open->started_at ) : undef;
+        my $ended;
+        if ($done) {
+            $started = $started // _hm( $done->started_at );
+            $ended   = _hm( $done->ended_at );
+        }
+        return {
+            started       => $started,
+            ended         => $ended,
+            done          => $done ? 1 : 0,
+            duration      => $done ? $done->duration_min : undef,
+            timing_ready  => $ready ? 1 : 0,
+        };
+    };
+    my %by_site;
+    for my $site ( keys %rows_by ) {
+        next if $site eq '_any';
+        $by_site{$site}{$_} = $from->( $rows_by{$site}{$_} ) for keys %{ $rows_by{$site} };
+    }
+    my %by_slot;
+    $by_slot{$_} = $from->( $rows_by{_any}{$_} ) for keys %{ $rows_by{_any} || {} };
+    return { by_site => \%by_site, by_slot => \%by_slot };
 }
 
 sub day {
