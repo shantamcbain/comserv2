@@ -1949,7 +1949,7 @@ sub build_worktree_list {
         port  => 3001,
         label => 'MAIN',
         url   => '/planning/daily',
-        cmd   => 'cd /home/shanta/PycharmProjects/comserv2/Comserv && CATALYST_DEBUG=1 perl script/comserv_server.pl --twiggy -p 3001 -r',
+        cmd   => 'cd /home/shanta/PycharmProjects/comserv2/Comserv && CATALYST_DEBUG=1 perl script/comserv_server.pl -p 3001 -r',
         # Isolated dashboard for main. Do not use `hermes chat -w`.
         hermes_cmd => 'cd /home/shanta/PycharmProjects/comserv2 && hermes dashboard --isolated --host 0.0.0.0 --port 9119 --no-open --skip-build',
         hermes_port => 9119,
