@@ -85,4 +85,38 @@ ok($r->{context} && !$r->{rich}, 'rich_min_chars is configurable');
     like($src, qr/\$need = 0 if \$is_editor;/, 'existing editor no-enrich guard kept');
     like($src, qr/\$need = 0 if Comserv::Model::AI2::ChatIntent::is_editor_agent/, 'existing editor-agent no-enrich guard kept');
 }
+
+# 8. herb phrasing restored; generic "what is missing/wrong/due" is not a herb question
+ok($M->_herb_question('echinacea benefits'), 'echinacea benefits matches');
+ok($M->_herb_question('benefits of echinacea'), 'benefits of echinacea matches');
+ok($M->_herb_question('chamomile tea'), 'chamomile tea matches');
+ok($M->_herb_question('what is yarrow'), 'what is yarrow matches');
+ok($M->_herb_question('What is echinacea used for?'), 'what is <herb> used for still matches');
+ok($M->_herb_question('echinacea used for'), 'X used for matches');
+is(hc('This seems like a very short list. What is missing'), undef,
+    'generic "What is missing" is not a herb question');
+is(hc('what is missing'), undef, '"what is missing" is not a herb question');
+is(hc('What is wrong with this list'), undef, '"what is wrong" is not a herb question');
+ok(!$M->_herb_question('what is due today'), '"what is due today" is not a herb question');
+
+# 9. daily plan turns skip enrich (behavioral: enrich_needed + is_daily_plan_turn)
+{
+    my $plan = \&Comserv::Model::AI2::Chat::is_daily_plan_turn;
+    ok($plan->(daily_plan_context => 'Daily plan for 2026-11-27'), 'context text marks a daily plan turn');
+    ok($plan->(page_path => '/planning/my_day/2026-11-27'), '/planning/my_day is a daily plan turn');
+    ok($plan->(page_path => '/planning/daily/2026-11-27'), '/planning/daily is a daily plan turn');
+    ok($plan->(context => 'daily_plan'), 'context=daily_plan marks a daily plan turn');
+    ok(!$plan->(page_path => '/ENCY/herb_detail/1'), 'herb page is not a daily plan turn');
+
+    my $enrich = \&Comserv::Model::AI2::Chat::enrich_needed;
+    my %m = (can_enrich => 1, success => 1, quality => 'poor', lookup_intent => 1);
+    ok(!$enrich->(%m, page_path => '/planning/my_day/2026-11-27'),
+        'enrich_needed skips on /planning/my_day even when quality is poor');
+    ok(!$enrich->(%m, daily_plan_context => 'Daily plan for 2026-11-27'),
+        'enrich_needed skips when daily_plan_context is present');
+    ok(!$enrich->(%m, context => 'daily_plan'),
+        'enrich_needed skips when context=daily_plan');
+    ok($enrich->(%m, page_path => '/ENCY/herb_detail/1'),
+        'enrich_needed still runs on a non-planning page');
+}
 done_testing;

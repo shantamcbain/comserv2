@@ -1393,11 +1393,29 @@ sub chat :Local :Args(0) {
     # Guests never get it. Any client-supplied todo list is ignored by the builder.
     # Feature flag: $c->config->{AI2}{daily_plan_context}{enabled}, default ON
     # (same // 1 pattern as HerbsThenWeb). Set that key to 0 to turn it off.
+    # $page_path was set from the JSON body ($json_data->{page_path}) earlier in chat().
+    $page_path = $json_data->{page_path} // $page_path // '';
     my $daily_plan_context = '';
-    if (!$is_guest_chat && lc($json_data->{context} // '') eq 'daily_plan') {
+    my $wants_daily_plan = eval {
+        require Comserv::Model::AI2::DailyPlanContext;
+        Comserv::Model::AI2::DailyPlanContext->request_wants_daily_plan(
+            context   => $json_data->{context},
+            page_path => $page_path,
+        );
+    };
+    if ($@) {
+        $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__,
+            'ai2_chat', "DailyPlanContext request_wants_daily_plan failed: $@");
+        $wants_daily_plan = 0;
+    }
+    if (!$is_guest_chat && $wants_daily_plan) {
         my $built = eval {
             require Comserv::Model::AI2::DailyPlanContext;
-            Comserv::Model::AI2::DailyPlanContext->context_for_chat($c, date => $json_data->{date},
+            my $date = $json_data->{date};
+            if (!$date) {
+                $date = Comserv::Model::AI2::DailyPlanContext->date_from_page_path($page_path);
+            }
+            Comserv::Model::AI2::DailyPlanContext->context_for_chat($c, date => $date,
                 todos => $json_data->{todos});    # ignored on purpose
         };
         if ($@) {
@@ -1405,6 +1423,9 @@ sub chat :Local :Args(0) {
                 'ai2_chat', "DailyPlanContext build failed: $@");
         } elsif ($built && $built->{ok} && $built->{context}) {
             $daily_plan_context = $built->{context};
+        } elsif ($built && !$built->{ok} && ($built->{reason} // '') !~ /^(?:disabled|guest)$/) {
+            $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__,
+                'ai2_chat', "DailyPlanContext build not ok: " . ($built->{reason} // 'unknown'));
         }
     }
 

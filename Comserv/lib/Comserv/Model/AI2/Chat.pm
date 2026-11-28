@@ -29,6 +29,20 @@ has 'logging' => (
 # duplicated). Keeps Catalyst MVC discipline: this is business logic only.
 # ===================================================================
 
+# Daily Planning turns already have a server-built todo list. Do not route
+# them through herbs-then-web or auto_enrich (site audit / web search).
+# Accept a flat hash or a hashref.
+sub is_daily_plan_turn {
+    my $args = (@_ == 1 && ref($_[0]) eq 'HASH') ? $_[0] : { @_ };
+    return 1 if defined $args->{daily_plan_context} && $args->{daily_plan_context} =~ /\S/;
+    my $ctx = lc($args->{context} // '');
+    return 1 if $ctx eq 'daily_plan';
+    my $path = $args->{page_path} // '';
+    $path =~ s/\?.*//;
+    return 1 if $path =~ m{^/planning/(?:daily|my_day)(?:/|$)};
+    return 0;
+}
+
 # pure (2026-10-18). Should this turn run the app's own web search / page fetch?
 # Members+ (can_enrich) with a successful answer, when the answer looks weak or
 # the prompt is a lookup/audit - OR when the user ticked "web search" but the
@@ -37,6 +51,7 @@ has 'logging' => (
 # members stayed confined to the in-app answer.
 sub enrich_needed {
     my (%a) = @_;
+    return 0 if is_daily_plan_turn(\%a);
     return 0 unless $a{can_enrich} && $a{success};
     my $native = (($a{provider} // '') =~ /^(?:grok|xai)$/i) ? 1 : 0;
     return 1 if $a{use_search} && !$native;
@@ -735,7 +750,9 @@ sub process {
     my @herb_citations;
     # Not for the AI Editor / code agents: their prompts are about code ("what is", "used for"), and
     # they never web-enrich (see $is_editor below), so no herb lookup / context for them.
-    if (($c->config->{HerbsThenWeb}{enabled} // 1)
+    if (is_daily_plan_turn(\%args)) {
+        push @thinking, 'herbs-then-web skipped (daily plan context)';
+    } elsif (($c->config->{HerbsThenWeb}{enabled} // 1)
         && !$is_editor
         && !Comserv::Model::AI2::ChatIntent::is_editor_agent($args{agent_id})) {
         my $hc = eval { $self->_herb_db_context($c, $prompt) };
@@ -1042,13 +1059,22 @@ sub process {
             quality => $quality, site_audit => $site_audit,
             # herbs-then-web: a herb question with no Ency match behaves like a lookup (web enrich allowed)
             lookup_intent => (($lookup_intent || $args{_herb_no_match}) ? 1 : 0),
-            use_search => $args{use_search}, provider => ($resp ? $resp->{provider} : undef));
+            use_search => $args{use_search}, provider => ($resp ? $resp->{provider} : undef),
+            daily_plan_context => $args{daily_plan_context},
+            page_path => $args{page_path},
+            context => $args{context});
         # Editor (surface or agent) already has the raw buffer + CodeRead.
         $need = 0 if $is_editor;
         # 2026-10-15: AI Editor agents never auto web-search; the re-answer
         # overwrote code analysis with junk (helpdesk contact.tt session).
         $need = 0 if Comserv::Model::AI2::ChatIntent::is_editor_agent($args{agent_id});
         $need = 0 if $args{_page_debug};   # page bugs come from code, not the web
+        # Daily plan: answer from the server-built todo list, not a site audit
+        # or web search (live miss: "What is missing" on /planning/my_day).
+        if (is_daily_plan_turn(\%args)) {
+            $need = 0;
+            push @thinking, 'auto_enrich skipped (daily plan context)';
+        }
         $self->logging->log_with_details($c, 'info', __FILE__, __LINE__, 'process',
             "auto_enrich check: can=$can_enrich quality=$quality site_audit=$site_audit lookup_intent=$lookup_intent need=$need");
         push @thinking, "auto_enrich: quality=$quality site_audit=$site_audit lookup_intent=$lookup_intent need=$need";
@@ -1169,23 +1195,16 @@ sub process {
                         }
                     } else {
                         my $code = $res ? $res->code : 'err';
-                        $bundle .= "\n## $url\nFAILED HTTP $code\n";
-                        push @thinking, "fetch FAIL $url ($code)";
-                        push @$citations, { url => $url, title => "FAILED $code" };
-                        {
-                            my $path_snip = eval { $c->req->uri->path } || '';
-                            my $prompt_snip = $prompt // '';
-                            $prompt_snip =~ s/\s+/ /g;
-                            $prompt_snip = substr($prompt_snip, 0, 80);
-                            my $aq = 'site_audit:' . (length($path_snip) ? $path_snip : $prompt_snip);
-                            $self->_persist_web_search_hit($c,
-                                query          => $aq,
-                                result_title   => "FAILED $code",
-                                result_url     => $url,
-                                result_snippet => "FAILED HTTP $code",
-                                source_type    => 'web',
-                            );
-                        }
+                        my $msg  = $res ? ($res->message // '') : ($@ || 'no response');
+                        $msg =~ s/\s+/ /g;
+                        $msg = substr($msg, 0, 160);
+                        # Internal fetch failure is not a site finding. Do not
+                        # put FAILED HTTP into the model bundle or citations,
+                        # and do not persist it as a learned search hit. Do
+                        # record it in the thinking trace and the app log.
+                        push @thinking, "fetch FAIL $url ($code) -- not reported as a site finding";
+                        $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__, 'process',
+                            "site-audit fetch FAIL $url HTTP $code $msg -- not reported as a site finding, not persisted");
                     }
                 }
                 my $unique = scalar keys %finger;
@@ -1548,13 +1567,80 @@ my %HERB_STOP = map { $_ => 1 } qw(what which used uses with that this from have
   herb herbs herbal plant plants good what's whats into make made when where some much many more most also
   benefits benefit remedy remedies medicinal properties effects take taking dose dosage tea teas tincture help
   helps please could would should know info information root leaf leaves flower flowers seed seeds bark oil);
+# Built-in names so "what is yarrow" / "chamomile tea" / "echinacea benefits"
+# match without a live DB. Tokens are alphanumeric, lowercased (multi-word
+# names are concatenated: "milk thistle" -> milkthistle).
+my %KNOWN_HERBS = map { $_ => 1 } qw(
+    echinacea chamomile yarrow peppermint wolfsbane lavender valerian ginseng
+    ginger turmeric garlic elderberry nettle dandelion calendula comfrey
+    goldenseal oregano thyme sage rosemary basil mint lemonbalm ashwagandha
+    arnica aloe cayenne cinnamon clove fennel fenugreek licorice mullein
+    milkthistle stjohnswort hypericum skullcap slipperyelm blackcohosh
+    bluecohosh crampbark raspberry hawthorn ginkgo gotukola rhodiola
+    schisandra reishi chaga lionsmane maca triphala neem boswellia
+    frankincense myrrh plantain chickweed burdock yellowdock holybasil tulsi
+    moringa passionflower redclover teatree elder elderflower
+    matricaria achillea mentha
+);
+
+sub _herb_token {
+    my ($w) = @_;
+    $w = lc($w // '');
+    $w =~ s/[^a-z0-9]+//g;
+    return $w;
+}
+
+# True if the prompt names a known herb (built-in list, or Ency when $c given).
+sub _prompt_has_known_herb {
+    my ($self, $prompt, $c) = @_;
+    my @words = ($prompt // '') =~ /([A-Za-z][A-Za-z\-']+)/g;
+    return 0 unless @words;
+    for my $i (0 .. $#words) {
+        my $one = _herb_token($words[$i]);
+        return 1 if $one && $KNOWN_HERBS{$one};
+        if ($i < $#words) {
+            my $two = _herb_token($words[$i] . $words[$i + 1]);
+            return 1 if $two && $KNOWN_HERBS{$two};
+        }
+    }
+    return 0 unless $c;
+    my @q = grep { length($_) >= 4 && !$HERB_STOP{lc $_} } @words;
+    return 0 unless @q;
+    @q = @q[0 .. 5] if @q > 6;
+    my $ok = eval {
+        my $rs = $c->model('DBEncy')->resultset('Ency::Herb');
+        my @rows = $rs->search(
+            { -or => [ map { ( common_names => { like => "%$_%" }, botanical_name => { like => "$_%" }, key_name => { like => "%$_%" } ) } @q ] },
+            { rows => 25 })->all;
+        for my $r (@rows) {
+            my $names = join ' ', map { $_ // '' } ($r->common_names, $r->botanical_name, $r->key_name);
+            for my $w (@q) { return 1 if $names =~ /\b\Q$w\E\b/i }
+        }
+        0;
+    };
+    return $ok ? 1 : 0;
+}
+
 sub _herb_question {
-    my ($self, $prompt) = @_;
-    return ($prompt // '') =~ /\b(herbs?|herbal|plants?|used\s+for|uses?\s+of|medicinal|tea|tincture|remed(?:y|ies)|benefits?|dosage|contra-?indicat\w*|constituents?|what\s+is|tell\s+me\s+about|good\s+for)\b/i ? 1 : 0;
+    my ($self, $prompt, $c) = @_;
+    my $p = $prompt // '';
+    return 0 unless $p =~ /\S/;
+    my $has_herb_word = $p =~ /\b(herbs?|herbal|plants?|medicinal|tincture|remed(?:y|ies)|dosage|contra-?indicat\w*|constituents?|teas?)\b/i ? 1 : 0;
+    my $has_known = $self->_prompt_has_known_herb($p, $c);
+    # Generic "what is missing/wrong/due" is not a herb question unless the
+    # prompt also names a herb or uses herb vocabulary.
+    if ($p =~ /\bwhat\s+is\s+(missing|wrong|due|needed|broken|happening|going|this|that|it)\b/i) {
+        return 1 if $has_herb_word || $has_known;
+        return 0;
+    }
+    return 1 if $has_herb_word;
+    # "benefits of X", "X benefits", "X used for", "what is <known herb>"
+    return 1 if $has_known && $p =~ /\b(benefits?|used\s+for|uses?\s+of|good\s+for|what\s+is|tell\s+me\s+about)\b/i;
+    return 0;
 }
 sub _herb_db_context {
     my ($self, $c, $prompt) = @_;
-    return undef unless $self->_herb_question($prompt);
+    return undef unless $self->_herb_question($prompt, $c);
     my @words = grep { length($_) >= 4 && !$HERB_STOP{lc $_} } ($prompt =~ /([A-Za-z][A-Za-z\-']+)/g);
     my %seen; @words = grep { !$seen{lc $_}++ } @words;
     return { herb_question => 1 } unless @words;
