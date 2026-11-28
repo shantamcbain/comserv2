@@ -9,6 +9,7 @@ use JSON;
 use File::Spec;
 use File::Path qw(make_path);
 use Comserv::Util::EditorFile;
+use Comserv::Util::Handoffs;
 use DateTime;
 
 use Comserv::Util::Logging;
@@ -685,6 +686,69 @@ sub file_tree :Local :Args(0) {
         success => 1,
         root    => $root,
         tree    => \@tree,
+    }));
+}
+
+
+# GET /ai2/handoffs — list ~/.comserv/handoffs/*.md for editor/developer/admin.
+# Read-only. Sorted latest first. Missing folder returns an empty list.
+sub handoffs :Local :Args(0) {
+    my ($self, $c) = @_;
+    $c->res->content_type('application/json');
+    return unless $self->_ai2_require_editor_role($c);
+    unless (uc($c->req->method // '') eq 'GET' || uc($c->req->method // '') eq 'HEAD') {
+        $c->res->header('Allow' => 'GET, HEAD');
+        $c->res->status(405);
+        $c->res->body(encode_json({ success => 0, error => 'GET only' }));
+        return;
+    }
+    my $util = Comserv::Util::Handoffs->new;
+    my $items = eval { $util->list } || [];
+    my @out;
+    for my $it (@$items) {
+        push @out, {
+            name  => $it->{name},
+            path  => $it->{path},
+            title => $it->{title},
+            size  => $it->{size},
+            mtime => $it->{mtime},
+        };
+    }
+    $c->res->body(encode_json({ success => 1, handoffs => \@out }));
+}
+
+# GET /ai2/handoffs/open?name=YYYY-MM-DD-todo-N-slug.md
+# Read-only open. Path is confined to the handoffs folder (realpath).
+sub handoffs_open :Path('handoffs/open') :Args(0) {
+    my ($self, $c) = @_;
+    $c->res->content_type('application/json');
+    return unless $self->_ai2_require_editor_role($c);
+    unless (uc($c->req->method // '') eq 'GET' || uc($c->req->method // '') eq 'HEAD') {
+        $c->res->header('Allow' => 'GET, HEAD');
+        $c->res->status(405);
+        $c->res->body(encode_json({ success => 0, error => 'GET only' }));
+        return;
+    }
+    my $name = $c->req->param('name') // '';
+    my $util = Comserv::Util::Handoffs->new;
+    my ($data, $err) = $util->read_file($name);
+    if ($err) {
+        my $status = $err eq 'invalid' ? 400
+                   : $err eq 'not_found' ? 404
+                   : $err eq 'too_large' ? 413
+                   : $err eq 'unavailable' ? 404
+                   : 403;
+        $c->res->status($status);
+        $c->res->body(encode_json({ success => 0, error => $err }));
+        return;
+    }
+    $c->res->body(encode_json({
+        success => 1,
+        name    => $data->{name},
+        path    => $data->{path},
+        title   => $data->{title},
+        content => $data->{content},
+        readonly => 1,
     }));
 }
 
