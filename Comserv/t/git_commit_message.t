@@ -236,6 +236,14 @@ my $strict = $CM->can('build_prompt')->(
 like($strict, qr/diff line in message/, 'strict prompt names the reject reason');
 like($strict, qr/fix\(git\):/, 'strict prompt includes an example');
 
+# Wrapped human prose must not be mistaken for code (found replaying Nov 2026 history).
+my $wrapped_prose = "feat(ai): one form-fill path through Chat with AI\n\nAdd and edit forms post to /ai2/chat and use the shared model selector.\nEncyclopedia and Health Kitchen records use the ency agent. Other forms\nuse the agent that matches the page.\n";
+ok(V($wrapped_prose)->{ok}, 'wrapped prose line starting with "use" passes');
+my $semi = "fix(x): tidy\n\nResult extra and comment were hard-coded blank; ARRAY/HASH attributes (size => [10, 2], enum extra) rendered as empty cells;\nundeclared nullable was a blank cell.\n";
+ok(V($semi)->{ok}, 'prose line ending in a semicolon passes');
+ok(!V("fix(x): tidy\n\nuse strict;\n")->{ok}, 'short "use strict;" line still fails');
+ok(!V("fix(x): tidy\n\nmy \$x = join(', ', map { \$_ } \@files);\n")->{ok}, 'real code line still fails');
+
 done_testing();
 
 sub _git_message {

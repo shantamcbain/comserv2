@@ -703,7 +703,7 @@ POST /admin/git/suggest_message
 
 Reuses the existing AI2 provider stack (Router picks provider+model, Ollama client runs it)
 so no new AI plumbing is introduced. One-shot call — does NOT create a conversation. Returns
-JSON: { success, message, model } or { success => 0, error }.
+JSON: { success, message, model, notice, junk_files } or { success => 0, error }.
 
 =cut
 
