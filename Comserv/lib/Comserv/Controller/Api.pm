@@ -2544,7 +2544,12 @@ sub api_todo_get :Path('todo') :Args(1) {
     $self->_json_error($c, 404, "Todo not found: $todo_id", 'not_found') unless $todo;
     $self->_api_authorize($c, $gate, module => 'todo', action => 'read',
         sitename => ($todo->sitename // ''), record => $todo) or return;
-    $self->_json_ok($c, { message => 'Todo retrieved', todo => _api_todo_legacy_hash($todo) });
+    my $logs = _api_todo_log_rows($c->model('DBEncy'), $todo_id);
+    $self->_json_ok($c, {
+        message => 'Todo retrieved',
+        todo    => _api_todo_legacy_hash($todo),
+        logs    => $logs,
+    });
 }
 
 =head2 api_planning_my_day
@@ -2651,22 +2656,41 @@ sub _api_todo_legacy_hash {
         date_time_posted   => $todo->date_time_posted || undef,
         username_of_poster => $todo->username_of_poster,
         accumulative_time  => $todo->accumulative_time || 0,
+        comments           => $todo->comments,
     };
 }
 
-=head2 api_project_update
+# Log rows for GET /api/todo/<id>. Existing todo fields stay unchanged aside
+# from the added comments field. Actor is the log username.
+sub _api_todo_log_hash {
+    my ($log) = @_;
+    my $start = $log->start_time;
+    my $end   = $log->end_time;
+    $start = defined $start ? "$start" : undef;
+    $end   = defined $end   ? "$end"   : undef;
+    my $notes = $log->comments;
+    return {
+        id         => $log->record_id,
+        start_time => $start,
+        end_time   => $end,
+        comments   => $notes,
+        notes      => $notes,
+        actor      => $log->username,
+    };
+}
 
-POST /api/project/update - Update an existing project (bypass token for local/workstation.local)
-
-Body: { project_id | id, <any updatable field> }
-
-Only the fields present in the body are changed. Passing C<append_comments> instead of
-C<comments> appends to the existing comments rather than replacing them — useful for adding
-plan links without destroying existing notes.
-
-Returns: { success, message, updated: [ field, ... ], project: { ... } }
-
-=cut
+sub _api_todo_log_rows {
+    my ($schema, $todo_id) = @_;
+    return [] unless $schema && defined $todo_id;
+    my @rows = eval {
+        $schema->resultset('Log')->search(
+            { todo_record_id => $todo_id },
+            { order_by => { -desc => 'record_id' } },
+        )->all;
+    };
+    return [] if $@;
+    return [ map { _api_todo_log_hash($_) } @rows ];
+}
 
 sub api_project_update :Path('project/update') :Args(0) {
     my ($self, $c) = @_;

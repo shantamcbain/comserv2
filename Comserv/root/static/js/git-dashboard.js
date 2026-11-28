@@ -837,6 +837,9 @@
                         if (status) {
                             status.textContent = 'Drafted with ' + (data.model || 'AI') +
                                 ' — review before committing.';
+                            if (data.notice) {
+                                status.textContent += ' ' + data.notice;
+                            }
                         }
                         if (status && data.junk_files && data.junk_files.length) {
                             status.textContent += ' Warning: backup/runtime file(s) in this change - ' +
