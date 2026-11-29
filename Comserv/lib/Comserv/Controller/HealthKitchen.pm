@@ -27,6 +27,13 @@ sub auto :Private {
         'HealthKitchen auto' );
 
     my $user_id = $c->session->{user_id};
+    # Slot check-off with an API token (no session, no browser): same writer, served by the
+    # API action, which authenticates the token + scope. Nothing else here accepts a token.
+    if ( !$user_id && ( $c->req->header('Authorization') // '' ) =~ /\ABearer\s+\S/
+         && ( $c->req->path // '' ) =~ m{\Ahealthkitchen/slot_log/?\z} ) {
+        $c->detach('/api/healthkitchen/slot');
+        return 0;
+    }
     unless ($user_id) {
         $c->flash->{error_msg} = 'Please log in to use Health Kitchen.';
         $c->response->redirect( $c->uri_for('/user/login') );
@@ -139,6 +146,7 @@ sub index :Path('/healthkitchen') :Args(0) {
         hk_recipe_n => $n,
         hk_today    => $self->hk->today_dashboard($c),
         $self->_meal_slot_stash($c),
+        hk_switch_recipes => $self->_switch_recipes($c),
         template    => 'healthkitchen/index.tt',
     );
 }
@@ -159,9 +167,30 @@ sub _meal_slot_stash {
     require Comserv::Util::AppTime;
     my $MS    = 'Comserv::Util::HealthKitchen::MealSlots';
     my $today = Comserv::Util::AppTime->today_ymd_for($c);
-    my $day   = eval { $MS->day( $c, $today ) } || { slots => [] };
-    my $sugg  = eval { $MS->suggestions( $c, $today ) } || [];
+    my $want  = $c->req->params->{date} // '';
+    $want = $today unless $want =~ /\A\d{4}-\d{2}-\d{2}\z/;
+    my $day = eval { $MS->day( $c, $want ) };
+    if ($@) {
+        $self->logging->log_with_details( $c, 'error', __FILE__, __LINE__, '_meal_slot_stash', "day failed: $@" );
+        $day = undef;
+    }
+    $day = { slots => [], date => $want, timing_ready => 0, coffees => 0 } unless ref $day eq 'HASH';
+    require Comserv::Util::HealthKitchen::PrepSchedule;
+    my $PS = 'Comserv::Util::HealthKitchen::PrepSchedule';
+    $day->{date} ||= $want;
+    $day->{prev} ||= $PS->shift_date( $day->{date}, -1 );
+    $day->{next} ||= $PS->shift_date( $day->{date}, 1 );
+    my $sugg = eval { $MS->suggestions( $c, $today ) } || [];
     return ( hk_slots_source => $src, hk_day => $day, hk_slot_suggestions => $sugg );
+}
+
+# id + name only, for the switch control on a day card. Empty if recipes are unavailable.
+sub _switch_recipes {
+    my ( $self, $c ) = @_;
+    my $pack = eval { $self->hk->meal_plan_recipes($c) } || {};
+    my $ok = ref $pack eq 'HASH' ? ( $pack->{allowed} || [] ) : [];
+    return [ map { { id => $_->{id}, name => $_->{name} } }
+        grep { ( $_->{id} // '' ) =~ /\A\d+\z/ && length( $_->{name} // '' ) } @$ok ];
 }
 
 sub _done {
@@ -169,13 +198,20 @@ sub _done {
     if ( $c->req->params->{ajax} ) {
         $c->res->content_type('application/json; charset=utf-8');
         $c->res->status( $res->{ok} ? 200 : 400 );
-        $c->res->body( encode_json( { map { $_ => $res->{$_} } grep { /^(ok|error|id|changes|pending)$/ } keys %$res } ) );
+        $c->res->body( encode_json( { map { $_ => $res->{$_} } grep { /^(ok|error|id|already|changes|pending)$/ } keys %$res } ) );
     }
     else {
         if ( $res->{ok} ) { $c->flash->{success_msg} = $ok_msg }
         else              { $c->flash->{error_msg}   = $res->{error} || 'Failed.' }
-        my $back = ( $c->req->params->{return} // '' ) eq 'slots' ? '/healthkitchen/slots' : '/healthkitchen';
-        $c->response->redirect( $c->uri_for($back) );
+        my $ret = $c->req->params->{return} // '';
+        my $pid = $c->req->params->{plan_id} // '';
+        my $back = $ret eq 'slots' ? '/healthkitchen/slots'
+                 : ( $ret eq 'plan' && $pid =~ /\A\d+\z/ ) ? "/healthkitchen/mealplan/$pid"
+                 : '/healthkitchen';
+        my $url  = $c->uri_for($back);
+        my $date = $c->req->params->{date} // '';
+        $url->query_form( date => $date ) if $back eq '/healthkitchen' && $date =~ /\A\d{4}-\d{2}-\d{2}\z/;
+        $c->response->redirect($url);
     }
     $c->detach;
 }
@@ -229,15 +265,41 @@ sub slots :Local :Args(0) {
     );
 }
 
-# Start / Stop / Done on a slot card -> IntakeLog timing row.
+# Start / Stop / Done on a slot card -> IntakeLog timing row. Same writer as
+# POST /api/healthkitchen/slot (Util::HealthKitchen::SlotApi). Params: action, slot,
+# recipe_id, sitename (My day), ajax. A Bearer token is served by auto -> the API action.
 sub slot_log :Local :Args(0) {
     my ( $self, $c ) = @_;
     $self->_post_only($c) or return;
-    require Comserv::Util::HealthKitchen::MealLog;
+    require Comserv::Util::HealthKitchen::SlotApi;
     my $p   = $c->req->params;
-    my $res = Comserv::Util::HealthKitchen::MealLog->slot_action( $c, $p->{action}, $p->{slot},
-        { recipe_id => $p->{recipe_id} } );
-    $self->_done( $c, $res, ucfirst( $p->{action} // 'logged' ) . ' logged.' );
+    my $out = eval { Comserv::Util::HealthKitchen::SlotApi->apply( $c, { %$p } ) };
+    unless ($out) {
+        $self->logging->log_with_details( $c, 'error', __FILE__, __LINE__, 'slot_log', "failed: $@" );
+        $out = { body => { ok => 0, error => 'Could not log.' } };
+    }
+    my $b = $out->{body};
+    $self->_done( $c, { ok => $b->{success} ? 1 : 0, error => $b->{error}, id => $b->{id}, already => $b->{already} },
+        ucfirst( lc( $p->{action} // 'logged' ) ) . ' logged.' );
+}
+
+# Switch one dish, a whole meal slot, or the recipe on a drink slot.
+sub slot_switch :Local :Args(0) {
+    my ( $self, $c ) = @_;
+    $self->_post_only($c) or return;
+    require Comserv::Util::HealthKitchen::MealSwitch;
+    my $p = $c->req->params;
+    my $res = eval {
+        Comserv::Util::HealthKitchen::MealSwitch->apply( $c, {
+            scope => $p->{scope}, entry_id => $p->{entry_id}, recipe_id => $p->{recipe_id},
+            slot => $p->{slot}, plan_slot => $p->{plan_slot}, date => $p->{date},
+        } );
+    };
+    unless ($res) {
+        $self->logging->log_with_details( $c, 'error', __FILE__, __LINE__, 'slot_switch', "failed: $@" );
+        $res = { ok => 0, error => 'Could not switch.' };
+    }
+    $self->_done( $c, $res, 'Switched.' );
 }
 
 # + Drink (out): count only, no inventory.
@@ -775,6 +837,15 @@ sub mealplan :Local :Args(1) {
         $c->response->redirect( $c->uri_for( $self->action_for('mealplan'), $plan_id ) );
         $c->detach;
         return;
+    }
+    my $row = eval { $self->hk->_own_plan( $c, $plan_id ) };
+    if ($@) {
+        $self->logging->log_with_details( $c, 'error', __FILE__, __LINE__, 'mealplan', "plan lookup failed: $@" );
+    }
+    elsif ($row) {
+        require Comserv::Util::HealthKitchen::WeekPlan;
+        my $added = eval { Comserv::Util::HealthKitchen::WeekPlan::backfill_prep($row) };
+        $self->logging->log_with_details( $c, 'error', __FILE__, __LINE__, 'mealplan', "prep backfill failed: $@" ) if $@;
     }
     my $plan = $self->hk->get_meal_plan( $c, $plan_id );
     unless ($plan) {

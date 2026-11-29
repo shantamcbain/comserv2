@@ -90,6 +90,27 @@ sub feature_enabled {
     return 1;
 }
 
+# True when the client asked for context=daily_plan, or the originating
+# page is /planning/daily* or /planning/my_day* (covers /ai/widget sending
+# page_path but forgetting context=).
+sub request_wants_daily_plan {
+    my ($class, %args) = @_;
+    my $ctx = lc($args{context} // '');
+    return 1 if $ctx eq 'daily_plan';
+    my $path = $args{page_path} // '';
+    $path =~ s/\?.*//;
+    return 1 if $path =~ m{^/planning/(?:daily|my_day)(?:/|$)};
+    return 0;
+}
+
+sub date_from_page_path {
+    my ($class, $path) = @_;
+    $path = '' unless defined $path;
+    $path =~ s/\?.*//;
+    return $1 if $path =~ m{^/planning/(?:daily|my_day)/(\d{4}-\d{2}-\d{2})(?:/|$)};
+    return '';
+}
+
 # Entry used by /ai2/chat. Flag off means no context is built.
 sub context_for_chat {
     my ($class, $c, %args) = @_;

@@ -8,6 +8,7 @@ package Comserv::Util::HealthKitchen::MealLog;
 use strict;
 use warnings;
 use Comserv::Util::HealthKitchen::MealSlots;
+use Comserv::Util::HealthKitchen::IntakeSite;
 my $MS = 'Comserv::Util::HealthKitchen::MealSlots';
 
 sub _now {
@@ -19,11 +20,24 @@ sub _now {
 
 sub _rs { $_[1]->model('DBEncy')->resultset('HealthKitchen::IntakeLog') }
 
+# kind + label of the recurring My day blocks (comments hk_day_slot:<key>).
+our %HK_DAY = (
+    first_drink => [ 'drink', 'First drink' ], breakfast  => [ 'meal', 'Breakfast' ],
+    plate_1000  => [ 'meal',  '10:00 plate' ], plate_1700 => [ 'meal', '17:00 plate' ],
+    happy_hour  => [ 'drink', 'Happy hour' ],
+);
+
 sub _slot {
     my ( $class, $c, $key ) = @_;
     return undef unless defined $key && $key =~ /\A[a-z][a-z0-9_]{0,31}\z/;
+    # Prep cards are derived for the day, not stored in the user's slot list.
+    return { key => $key, kind => 'meal', label => 'Prep', start => '21:00', end => '21:20' }
+        if $key =~ /\Aprep_[a-z0-9_]+\z/;
     my ($s) = grep { $_->{key} eq $key } @{ $MS->slots_for($c) };
-    return $s;
+    return $s if $s;
+    # My day / calendar blocks (todos 2638-2642, hk_day_slot:) are not in the user's slot list.
+    my $d = $HK_DAY{$key} or return undef;
+    return { key => $key, kind => $d->[0], label => $d->[1], start => '', end => '' };
 }
 
 sub _open_row {
@@ -46,8 +60,38 @@ sub _minutes {
     return $d < 0 ? 0 : $d;
 }
 
+# Today's state of one slot (same open / done rules as MealSlots->day):
+# { started => 'HH:MM' while a timer is open else undef, done => 0|1, duration, label, kind }.
+# Works for any slot key, including My day blocks that have no card in day().
+sub slot_state {
+    my ( $class, $c, $key, $date ) = @_;
+    my $o = $MS->owner($c);
+    return undef unless $o->{user_id} && $o->{sitename};
+    my @mine = eval {
+        $class->_rs($c)->search(
+            { user_id => $o->{user_id}, sitename => $o->{sitename}, log_date => $date,
+              slot_key => $key, source => 'slot' }, { order_by => 'id' } )->all;
+    };
+    my ($open) = grep { $_->started_at && !$_->ended_at } reverse @mine;
+    my ($done) = grep { $_->ended_at } reverse @mine;
+    my $slot = $class->_slot( $c, $key ) || {};
+    return {
+        key => $key, kind => $slot->{kind}, label => $slot->{label},
+        started  => ( $open ? substr( '' . $open->started_at, 11, 5 ) : undef ),
+        done     => ( $done ? 1 : 0 ),
+        duration => ( $done ? $done->duration_min : undef ),
+    };
+}
+
 # action: start | stop | done. Returns { ok, error?, id? }.
 sub slot_action {
+    my ( $class, $c, $action, $key, $args ) = @_;
+    # args->{sitename}: the todo's site (validated; falls back to the current site).
+    return Comserv::Util::HealthKitchen::IntakeSite->with_site( $c, ( $args || {} )->{sitename},
+        sub { $class->_slot_action( $c, $action, $key, $args ) } );
+}
+
+sub _slot_action {
     my ( $class, $c, $action, $key, $args ) = @_;
     my $o = $MS->owner($c);
     return { ok => 0, error => 'Please log in.' } unless $o->{user_id} && $o->{sitename};

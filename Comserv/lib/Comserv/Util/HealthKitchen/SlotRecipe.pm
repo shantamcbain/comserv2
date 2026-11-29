@@ -71,11 +71,19 @@ sub recipe_card {
     };
     return undef unless $r;
     my @lines = sort { ( $a->sort_order // 0 ) <=> ( $b->sort_order // 0 ) } $r->lines->all;
+    my $clip = sub {
+        my $meth = $_[0];
+        my $v = $r->can($meth) ? ( $r->$meth() // '' ) : '';
+        $v =~ s/[\x00-\x08\x0b\x0c\x0e-\x1f]//g;
+        return substr( $v, 0, 4000 );
+    };
     return {
-        id          => $r->id + 0,
-        name        => $r->name,
-        ingredients => [ map { $class->line_text( { $_->get_columns } ) } @lines ],
-        url         => '/healthkitchen/recipe/' . $r->id,
+        id           => $r->id + 0,
+        name         => $r->name,
+        ingredients  => [ map { $class->line_text( { $_->get_columns } ) } @lines ],
+        url          => '/healthkitchen/recipe/' . $r->id,
+        instructions => $clip->('instructions'),
+        description  => $clip->('description'),
     };
 }
 

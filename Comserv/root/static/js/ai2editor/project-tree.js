@@ -92,6 +92,90 @@
             .catch(function () { host.innerHTML = ''; });
     }
 
+    // ---- handoffs section (read-only, latest first) ----
+    function renderHandoffs(host) {
+        if (!host) return;
+        fetch('/ai2/handoffs')
+            .then(function (r) { return r.json(); })
+            .then(function (data) {
+                if (!data || !data.success) { host.innerHTML = ''; return; }
+                var items = data.handoffs || [];
+                host.innerHTML = '';
+                var head = document.createElement('div');
+                head.style.cssText = 'font-size:11px;color:#aaa;margin:4px 0 2px;';
+                head.textContent = items.length ? ('HANDOFFS (' + items.length + ')') : 'HANDOFFS';
+                host.appendChild(head);
+                if (!items.length) {
+                    var empty = document.createElement('div');
+                    empty.style.cssText = 'color:#888;font-size:11px;padding:2px 0;';
+                    empty.textContent = 'No handoff files.';
+                    host.appendChild(empty);
+                    return;
+                }
+                items.forEach(function (item) {
+                    host.appendChild(buildHandoffRow(item));
+                });
+            })
+            .catch(function () { host.innerHTML = ''; });
+    }
+
+    function buildHandoffRow(item) {
+        var name = item.name || '';
+        var title = item.title || name;
+        var li = document.createElement('li');
+        li.className = 'file-item handoff-item';
+        li.setAttribute('data-handoff', name);
+        li.style.cssText = 'list-style:none;padding:2px 12px;cursor:pointer;display:flex;align-items:center;gap:6px;';
+        li.addEventListener('click', function () { openHandoff(name); markActive(li); });
+
+        var label = document.createElement('span');
+        label.textContent = title;
+        label.title = name;
+        label.style.cssText = 'flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;';
+        li.appendChild(label);
+
+        var btn = document.createElement('button');
+        btn.type = 'button';
+        btn.textContent = 'Send to chat';
+        btn.style.cssText = 'background:#3c3f41;color:#ddd;border:1px solid #555;border-radius:3px;cursor:pointer;font-size:10px;padding:0 6px;white-space:nowrap;';
+        btn.addEventListener('click', function (e) {
+            e.stopPropagation();
+            sendHandoffToChat(name, title);
+        });
+        li.appendChild(btn);
+        return li;
+    }
+
+    function openHandoff(name) {
+        if (window.AI2EditorCore && typeof window.AI2EditorCore.openHandoff === 'function') {
+            window.AI2EditorCore.openHandoff(name).catch(function (err) {
+                console.error('[' + NS + '] handoff open failed:', err);
+                var statusEl = document.getElementById('file-status');
+                if (statusEl) { statusEl.textContent = 'Error opening handoff'; statusEl.style.color = '#f66'; }
+            });
+        }
+    }
+
+    function sendHandoffToChat(name, title) {
+        fetch('/ai2/handoffs/open?name=' + encodeURIComponent(name))
+            .then(function (r) { return r.json(); })
+            .then(function (data) {
+                if (!data || !data.success) throw new Error((data && data.error) || 'open failed');
+                var sent = false;
+                if (window.AI2EditorCore && typeof window.AI2EditorCore.sendHandoffToChat === 'function') {
+                    sent = window.AI2EditorCore.sendHandoffToChat(name, data.content, title || data.title);
+                }
+                var statusEl = document.getElementById('file-status');
+                if (statusEl) {
+                    statusEl.textContent = sent ? 'Handoff copied to the chat box (not sent)' : 'Could not find the chat box';
+                    statusEl.style.color = sent ? '#9ab' : '#f66';
+                }
+            })
+            .catch(function (err) {
+                console.error('[' + NS + '] send handoff failed:', err);
+            });
+    }
+
     function buildFileRow(path, kind, changedSet) {
         var li = document.createElement('li');
         li.className = 'file-item';
@@ -237,7 +321,19 @@
         // Inject a filter input + tree container if not already present.
         var existingTree = document.getElementById('ai2-project-tree');
         var changedHost = document.getElementById('ai2-changed-files');
+        var handoffHost = document.getElementById('ai2-handoffs');
         var filterInput;
+
+        if (!handoffHost) {
+            handoffHost = document.createElement('div');
+            handoffHost.id = 'ai2-handoffs';
+            handoffHost.style.cssText = 'margin-top:4px;';
+            if (changedHost && changedHost.parentNode) {
+                changedHost.parentNode.insertBefore(handoffHost, changedHost);
+            } else if (panel) {
+                panel.insertBefore(handoffHost, panel.firstChild);
+            }
+        }
 
         if (!existingTree) {
             // Build a small filter box.
@@ -282,6 +378,7 @@
                 var gs = results[0] || {};
                 var ft = results[1] || {};
                 var changedSet = makeChangedSet(gs);
+                if (handoffHost) renderHandoffs(handoffHost);
                 if (changedHost) renderChangedFiles(changedHost, changedSet);
                 if (ft.success && ft.tree) {
                     renderTree(existingTree, ft.tree, changedSet, filter);

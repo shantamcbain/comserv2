@@ -9,6 +9,7 @@ use JSON;
 use File::Spec;
 use File::Path qw(make_path);
 use Comserv::Util::EditorFile;
+use Comserv::Util::Handoffs;
 use DateTime;
 
 use Comserv::Util::Logging;
@@ -685,6 +686,69 @@ sub file_tree :Local :Args(0) {
         success => 1,
         root    => $root,
         tree    => \@tree,
+    }));
+}
+
+
+# GET /ai2/handoffs — list ~/.comserv/handoffs/*.md for editor/developer/admin.
+# Read-only. Sorted latest first. Missing folder returns an empty list.
+sub handoffs :Local :Args(0) {
+    my ($self, $c) = @_;
+    $c->res->content_type('application/json');
+    return unless $self->_ai2_require_editor_role($c);
+    unless (uc($c->req->method // '') eq 'GET' || uc($c->req->method // '') eq 'HEAD') {
+        $c->res->header('Allow' => 'GET, HEAD');
+        $c->res->status(405);
+        $c->res->body(encode_json({ success => 0, error => 'GET only' }));
+        return;
+    }
+    my $util = Comserv::Util::Handoffs->new;
+    my $items = eval { $util->list } || [];
+    my @out;
+    for my $it (@$items) {
+        push @out, {
+            name  => $it->{name},
+            path  => $it->{path},
+            title => $it->{title},
+            size  => $it->{size},
+            mtime => $it->{mtime},
+        };
+    }
+    $c->res->body(encode_json({ success => 1, handoffs => \@out }));
+}
+
+# GET /ai2/handoffs/open?name=YYYY-MM-DD-todo-N-slug.md
+# Read-only open. Path is confined to the handoffs folder (realpath).
+sub handoffs_open :Path('handoffs/open') :Args(0) {
+    my ($self, $c) = @_;
+    $c->res->content_type('application/json');
+    return unless $self->_ai2_require_editor_role($c);
+    unless (uc($c->req->method // '') eq 'GET' || uc($c->req->method // '') eq 'HEAD') {
+        $c->res->header('Allow' => 'GET, HEAD');
+        $c->res->status(405);
+        $c->res->body(encode_json({ success => 0, error => 'GET only' }));
+        return;
+    }
+    my $name = $c->req->param('name') // '';
+    my $util = Comserv::Util::Handoffs->new;
+    my ($data, $err) = $util->read_file($name);
+    if ($err) {
+        my $status = $err eq 'invalid' ? 400
+                   : $err eq 'not_found' ? 404
+                   : $err eq 'too_large' ? 413
+                   : $err eq 'unavailable' ? 404
+                   : 403;
+        $c->res->status($status);
+        $c->res->body(encode_json({ success => 0, error => $err }));
+        return;
+    }
+    $c->res->body(encode_json({
+        success => 1,
+        name    => $data->{name},
+        path    => $data->{path},
+        title   => $data->{title},
+        content => $data->{content},
+        readonly => 1,
     }));
 }
 
@@ -1393,11 +1457,29 @@ sub chat :Local :Args(0) {
     # Guests never get it. Any client-supplied todo list is ignored by the builder.
     # Feature flag: $c->config->{AI2}{daily_plan_context}{enabled}, default ON
     # (same // 1 pattern as HerbsThenWeb). Set that key to 0 to turn it off.
+    # $page_path was set from the JSON body ($json_data->{page_path}) earlier in chat().
+    $page_path = $json_data->{page_path} // $page_path // '';
     my $daily_plan_context = '';
-    if (!$is_guest_chat && lc($json_data->{context} // '') eq 'daily_plan') {
+    my $wants_daily_plan = eval {
+        require Comserv::Model::AI2::DailyPlanContext;
+        Comserv::Model::AI2::DailyPlanContext->request_wants_daily_plan(
+            context   => $json_data->{context},
+            page_path => $page_path,
+        );
+    };
+    if ($@) {
+        $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__,
+            'ai2_chat', "DailyPlanContext request_wants_daily_plan failed: $@");
+        $wants_daily_plan = 0;
+    }
+    if (!$is_guest_chat && $wants_daily_plan) {
         my $built = eval {
             require Comserv::Model::AI2::DailyPlanContext;
-            Comserv::Model::AI2::DailyPlanContext->context_for_chat($c, date => $json_data->{date},
+            my $date = $json_data->{date};
+            if (!$date) {
+                $date = Comserv::Model::AI2::DailyPlanContext->date_from_page_path($page_path);
+            }
+            Comserv::Model::AI2::DailyPlanContext->context_for_chat($c, date => $date,
                 todos => $json_data->{todos});    # ignored on purpose
         };
         if ($@) {
@@ -1405,6 +1487,9 @@ sub chat :Local :Args(0) {
                 'ai2_chat', "DailyPlanContext build failed: $@");
         } elsif ($built && $built->{ok} && $built->{context}) {
             $daily_plan_context = $built->{context};
+        } elsif ($built && !$built->{ok} && ($built->{reason} // '') !~ /^(?:disabled|guest)$/) {
+            $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__,
+                'ai2_chat', "DailyPlanContext build not ok: " . ($built->{reason} // 'unknown'));
         }
     }
 
