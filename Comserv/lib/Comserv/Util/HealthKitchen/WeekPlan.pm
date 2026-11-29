@@ -85,17 +85,17 @@ our @RECIPES = (
                [ pepper => 'pinch' ], [ turmeric => 'pinch' ] ] },
     { code => 'HK-WK-BEETSAL', name => 'Roasted beet and spinach salad with walnuts', slot => 'lunch', servings => 2,
       desc => 'Beets, greens and nuts: fibre, folate and healthy fats. Roast extra beets for the tray bake.',
-      steps => 'Roast or boil beets until tender, cool and slice. Toss spinach and greens with olive oil and balsamic; top with beets, walnuts and pumpkin seeds.',
+      steps => 'Roast beets 40 min until tender, cool and slice. Toss spinach and greens with olive oil and balsamic; top with beets, walnuts and pumpkin seeds.',
       ing => [ [ beets => '2 medium' ], [ spinach => '2 handfuls' ], [ spring_mix => '1 handful', 1 ], [ walnut => '2 tbsp' ],
                [ pumpkin_seed => '1 tbsp' ], [ olive_oil => '1 tbsp' ], [ balsamic => '2 tsp' ] ] },
     { code => 'HK-WK-SOUP', name => 'Potato, spinach and turmeric soup', slot => 'lunch', servings => 4,
       desc => 'Warming broth soup; makes 4 portions for later lunches. Eat at midday rather than late evening to limit night-time fluids.',
-      steps => 'Soften onion (and garlic) in olive oil, add diced potatoes, turmeric and broth; simmer until soft, stir in spinach, season with pepper. Blend part if you like it thick.',
+      steps => 'Soften onion (and garlic) in olive oil, add diced potatoes, turmeric and broth; simmer 25 min until soft, stir in spinach, season with pepper. Blend part if you like it thick.',
       ing => [ [ broth => '1 litre' ], [ potatoes => '3 medium' ], [ onion => '1' ], [ spinach => '2 handfuls' ],
                [ turmeric => '1 tsp' ], [ pepper => 'pinch' ], [ olive_oil => '1 tbsp' ], [ garlic => '2 cloves', 1 ] ] },
     { code => 'HK-WK-TUNASAL', name => 'Tuna and potato salad', slot => 'lunch', servings => 2,
       desc => 'Omega-3 fish with boiled potato and greens; yogurt instead of mayonnaise.',
-      steps => 'Boil and cool potatoes, cube. Mix with tuna, finely chopped onion, yogurt, olive oil, pepper (and lemon). Serve on greens.',
+      steps => 'Boil potatoes 20 min and cool, then cube. Mix with tuna, finely chopped onion, yogurt, olive oil, pepper (and lemon). Serve on greens.',
       ing => [ [ tuna => '1 can' ], [ potatoes => '2' ], [ onion => '1/4' ], [ yogurt => '2 tbsp' ], [ olive_oil => '1 tsp' ],
                [ spring_mix => '1 handful' ], [ pepper => 'pinch' ], [ lemon => '1/2', 1 ], [ parsley => 'small bunch', 1 ] ] },
     { code => 'HK-WK-RYE', name => 'Sardines on sourdough rye with tomato and sauerkraut', slot => 'lunch', servings => 1,
@@ -299,6 +299,77 @@ sub _keep_user_recipe {
     return 1;
 }
 
+# Prep that does not fit in the eat slot. meal_slot 'prep' is the make-record;
+# notes name the eat date so day 1 still has the previous evening.
+sub _ensure_prep {
+    my ( $plan, $tmpl, $recipe_id, $eat_date, $slot ) = @_;
+    return 0 unless $plan && ref $tmpl eq 'HASH' && $recipe_id && $eat_date;
+    require Comserv::Util::HealthKitchen::PrepSchedule;
+    my $PS   = 'Comserv::Util::HealthKitchen::PrepSchedule';
+    my $spec = $PS->spec_for_template($tmpl) or return 0;
+    my %win  = ( breakfast => '10:00', lunch => '12:00', dinner => '16:00', snack => '15:00' );
+    my $place = $PS->place( $spec, $eat_date, $win{$slot} || '12:00' ) or return 0;
+    my $tag = $PS->note_tag( $eat_date, $slot ) or return 0;
+    return 0 if $plan->entries->search( {
+        plan_date => $place->{date}, meal_slot => 'prep', recipe_id => $recipe_id,
+        notes => { like => "$tag%" },
+    } )->count;
+    my $name = 'Prep: ' . ( $tmpl->{name} // 'meal' );
+    $name = substr( $name, 0, 255 );
+    $plan->create_related( entries => {
+        plan_date => $place->{date}, meal_slot => 'prep', recipe_id => $recipe_id, servings => 1,
+        custom_name => $name, notes => "$tag start=$place->{start}",
+    } );
+    my $start = $plan->can('start_date') ? ( $plan->start_date // '' ) : '';
+    $plan->update( { start_date => $place->{date} } ) if $start && $place->{date} lt $start;
+    return 1;
+}
+
+# Add missing previous-evening prep rows to a plan the user already built.
+# Does not move start_date: the eat start they picked stays the plan start.
+sub backfill_prep {
+    my ($plan) = @_;
+    return 0 unless $plan && $plan->can('entries');
+    my $schema = eval { $plan->result_source->schema };
+    return 0 unless $schema;
+    require Comserv::Util::HealthKitchen::PrepSchedule;
+    my $PS = 'Comserv::Util::HealthKitchen::PrepSchedule';
+    my %win = ( breakfast => '10:00', lunch => '12:00', dinner => '16:00', snack => '15:00' );
+    my $n = 0;
+    my @rows = eval { $plan->entries->search( { meal_slot => [qw(breakfast lunch dinner snack)] } )->all };
+    return 0 if $@;
+    for my $e (@rows) {
+        next if ( $e->can('notes') ? ( $e->notes // '' ) : '' ) =~ /leftover/i;
+        my $rid = $e->can('recipe_id') ? $e->recipe_id : undef;
+        next unless $rid && $rid =~ /\A\d+\z/;
+        my $r = eval { $schema->resultset('Recipe')->find($rid) } or next;
+        my $text = join ' ', grep { defined && length } (
+            $r->can('name') ? $r->name : '',
+            $r->can('description') ? $r->description : '',
+            $r->can('instructions') ? $r->instructions : '',
+        );
+        my $spec = $PS->spec_from_text($text) or next;
+        my $date = $e->can('plan_date') ? ( $e->plan_date // '' ) : '';
+        $date .= '';
+        next unless $date =~ /\A\d{4}-\d{2}-\d{2}\z/;
+        my $slot = $e->can('meal_slot') ? ( $e->meal_slot // '' ) : '';
+        next unless $win{$slot};
+        my $place = $PS->place( $spec, $date, $win{$slot} ) or next;
+        my $tag = $PS->note_tag( $date, $slot ) or next;
+        next if $plan->entries->search( {
+            plan_date => $place->{date}, meal_slot => 'prep', recipe_id => $rid,
+            notes => { like => "$tag%" },
+        } )->count;
+        my $name = substr( 'Prep: ' . ( $r->can('name') ? ( $r->name // 'meal' ) : 'meal' ), 0, 255 );
+        $plan->create_related( entries => {
+            plan_date => $place->{date}, meal_slot => 'prep', recipe_id => $rid, servings => 1,
+            custom_name => $name, notes => "$tag start=$place->{start}",
+        } );
+        $n++;
+    }
+    return $n;
+}
+
 # Build recipes + 7-day plan. args: site, user_id, username, start_date (YYYY-MM-DD), plan_name.
 # Optional: allergens (array), age_aware (bool), bias (AgePlan hash, no raw chart values).
 # Order: allergen filter, pantry match, then age bias. Bias off leaves template order alone.
@@ -360,10 +431,15 @@ sub build_week {
                         # An allergen-filtered code is absent from %rid and is skipped, not written with an undefined id.
                         my $id = $rid{$code} or next;
                         my $date = $d->($i);
-                        next if $plan->entries->search( { plan_date => $date, meal_slot => $slot, recipe_id => $id } )->count;
-                        $plan->create_related( entries => { plan_date => $date, meal_slot => $slot, recipe_id => $id, servings => 1,
-                            notes => ( $day->{leftover}{$slot} ? 'leftovers' : undef ) } );
-                        $n{entries_created}++;
+                        unless ( $plan->entries->search( { plan_date => $date, meal_slot => $slot, recipe_id => $id } )->count ) {
+                            $plan->create_related( entries => { plan_date => $date, meal_slot => $slot, recipe_id => $id, servings => 1,
+                                notes => ( $day->{leftover}{$slot} ? 'leftovers' : undef ) } );
+                            $n{entries_created}++;
+                        }
+                        # Leftovers are already made. A new make-record would schedule the cook twice.
+                        if ( $plain{$code} && !( $day->{leftover} && $day->{leftover}{$slot} ) ) {
+                            $n{entries_created} += _ensure_prep( $plan, $plain{$code}, $id, $date, $slot );
+                        }
                     }
                 }
             }

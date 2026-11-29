@@ -183,6 +183,21 @@ sub page_template_for_path {
     return '';
 }
 
+
+# Standing work rules for privileged Chat-with-AI and AI Editor turns
+# (Shanta, 27 Nov 2026, todo #2840). Kept brief; the same text lives in
+# .hermes.md and agents.json.
+sub standing_work_rules_block {
+    return <<'END_RULES';
+STANDING RULES (Shanta, 27 Nov 2026):
+1. Edit code only in an existing assigned worktree. Never create a new branch or worktree without Shanta's direct permission, and never copy files into other worktrees.
+2. Never change the database schema with SQL or migration scripts. Change it only through Schema Compare from the DBIx Result files. No one-off schema scripts.
+3. Every bot's branch must be registered in the app (worktrees.json / the Git page).
+4. Log work against a todo. Start with POST /api/todo/open_log, check the log start time and save if it needs fixing, then finish with close_log (pause) or done_with_log (done). Do not use /api/todo/update as Start.
+5. When you run out of resources for the day, write a handoff prompt (goal, worktree and branch, what's done, next steps, these standing rules). Save it in that todo's log notes and as a file in ~/.comserv/handoffs/.
+END_RULES
+}
+
 # Assemble the full system prompt from all context parts.
 sub build_system_prompt {
     my ($self, $c, %args) = @_;
@@ -195,6 +210,18 @@ sub build_system_prompt {
     push @parts, $args{agent_system}        if $args{agent_system};
     push @parts, $self->build_role_prompt($c, $args{roles}, $args{model}) if $args{roles};
     push @parts, $self->build_agent_prompt($c, $args{agent_id}, $args{agent_system}) if $args{agent_id};
+
+    # Privileged Chat-with-AI and AI Editor sessions get the standing work
+    # rules even if the client-sent agents.json prompt is missing or stale.
+    my $rule_roles = $args{roles} // [];
+    $rule_roles = [split(/\s*,\s*/, $rule_roles)] unless ref $rule_roles;
+    my $is_priv = grep { $_ =~ /^(admin|developer|editor)$/i } @$rule_roles;
+    my $is_editor = eval {
+        require Comserv::Model::AI2::ChatIntent;
+        Comserv::Model::AI2::ChatIntent::is_editor_agent($args{agent_id});
+    };
+    push @parts, $self->standing_work_rules_block if $is_priv || $is_editor;
+
     push @parts, $args{module_data}         if $args{module_data};
     push @parts, $args{shared_history}      if $args{shared_history};
     push @parts, $args{page_context}        if $args{page_context};

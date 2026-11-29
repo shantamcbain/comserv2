@@ -1805,14 +1805,32 @@
 }
 .my-day-empty { color: var(--text-muted-color); margin: 16px 0; }
 
+.my-day-hk {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    font-size: 0.85em;
+}
+.my-day-hk-state { color: var(--text-muted-color); white-space: nowrap; }
+.my-day-hk--done .my-day-hk-state { color: var(--success-color, #2a7a3a); }
+.my-day-hk-btn {
+    font-size: 0.8em;
+    padding: 2px 8px;
+    cursor: pointer;
+}
+.my-day-hk-btn:disabled { opacity: 0.5; cursor: default; }
+.my-day-hk-err { color: var(--error-color, #a33); font-size: 0.8em; }
+
 #planning-my-day-ai-panel:empty { display: none; }
 
 @media (max-width: 700px) {
     .my-day-item {
         grid-template-columns: 5.5em 1fr;
-        grid-template-areas: "time site" "time subject";
+        grid-template-areas: "time site" "time subject" "time hk";
     }
     .my-day-time { grid-area: time; }
     .my-day-site { grid-area: site; justify-self: start; }
     .my-day-subject, .my-day-flag { grid-area: subject; }
+    .my-day-hk { grid-area: hk; }
 }

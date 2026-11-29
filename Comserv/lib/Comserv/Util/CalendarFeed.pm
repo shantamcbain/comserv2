@@ -13,6 +13,8 @@ use Digest::SHA qw(sha256_hex);
 use MIME::Base64 qw(encode_base64);
 use Comserv::Util::AccessCheck;
 use Comserv::Util::TodoTypes qw(is_calendar_fixture recurring_matches_date);
+use Comserv::Util::HealthKitchen::SlotRecipe;
+use Comserv::Util::HealthKitchen::MealSlots;
 
 our $TOKEN_NAME     = 'calendar-feed';
 our $SCOPE_MODULES  = 'calendar,todo';
@@ -483,6 +485,7 @@ sub my_day_items {
         }
         push @items, $class->_todo_to_my_day_item($t, $date);
     }
+    $class->_merge_hk_intake($schema, $user, $date, \@items);
     @items = sort {
         ($b->{is_personal} <=> $a->{is_personal})
         || ($class->_time_sort_key($a) <=> $class->_time_sort_key($b))
@@ -490,6 +493,31 @@ sub my_day_items {
         || (($a->{record_id}  // 0) <=> ($b->{record_id}  // 0))
     } @items;
     return { date => $date, sites => $sites, items => \@items };
+}
+
+# Attach today's IntakeLog state (MealSlots->intake_state) to hk_day_slot items.
+# Does not change the todo; IntakeLog is the source of truth.
+sub _merge_hk_intake {
+    my ($class, $schema, $user, $date, $items) = @_;
+    return unless $schema && $items && grep { $_->{hk_slot} } @$items;
+    my $uid = $user->{user_id};
+    return unless defined $uid && "$uid" =~ /^\d+$/;
+    my $st = eval {
+        Comserv::Util::HealthKitchen::MealSlots->intake_state(
+            $schema, { user_id => $uid }, $date, { any_site => 1 }
+        );
+    } || {};
+    for my $h (@$items) {
+        my $slot = $h->{hk_slot} or next;
+        my $site = $h->{sitename} // '';
+        my $row  = ( $st->{by_site}{$site} && $st->{by_site}{$site}{$slot} )
+                || $st->{by_slot}{$slot}
+                || {};
+        $h->{hk_started}  = $row->{started};
+        $h->{hk_ended}    = $row->{ended};
+        $h->{hk_done}     = $row->{done} ? 1 : 0;
+        $h->{hk_duration} = $row->{duration};
+    }
 }
 
 sub _col_str {
@@ -612,6 +640,8 @@ sub _todo_to_my_day_item {
         url             => "/todo/details?record_id=$id",
     };
     $h->{is_personal} = $class->is_personal_item($h);
+    my $hk = Comserv::Util::HealthKitchen::SlotRecipe->parse_slot(_col_str($t, 'comments'));
+    $h->{hk_slot} = $hk if $hk && Comserv::Util::HealthKitchen::MealSlots->is_hk_day_slot($hk);
     my $start_day = $start ? substr($start, 0, 10) : '';
     my $end_day   = $end   ? substr($end,   0, 10) : '';
     # Recurring clocks have been rebased onto $date. Non-recurring times

@@ -147,6 +147,8 @@
                         return;
                     }
                     const editor = ace.edit('ace-editor');
+                    if (typeof editor.setReadOnly === 'function') editor.setReadOnly(false);
+                    window.AI2_HANDOFF_OPEN = null;
                     editor.setValue(data.content, -1);
                     editor.clearSelection();
                     if (window.AI2Wysiwyg && typeof window.AI2Wysiwyg.refreshFromAce === 'function') {
@@ -199,6 +201,72 @@
     }
 
     /**
+     * openHandoff — load a read-only handoff from /ai2/handoffs/open into Ace.
+     * Does not use /ai2/load_file (those paths are confined to the worktree).
+     * Callers should not offer Save; Send to chat is separate.
+     */
+    function openHandoff(name) {
+        return new Promise((resolve, reject) => {
+            if (!name) { reject(new Error('name required')); return; }
+            fetch('/ai2/handoffs/open?name=' + encodeURIComponent(name))
+                .then(function (r) { return r.json().then(function (data) { return { ok: r.ok, data: data }; }); })
+                .then(function (res) {
+                    var data = res.data || {};
+                    if (!res.ok || !data.success) {
+                        reject(new Error((data && data.error) || 'handoff open failed'));
+                        return;
+                    }
+                    if (!(window.ace && ace.edit)) {
+                        reject(new Error('Ace not available'));
+                        return;
+                    }
+                    const editor = ace.edit('ace-editor');
+                    editor.setValue(data.content || '', -1);
+                    editor.clearSelection();
+                    if (typeof editor.setReadOnly === 'function') editor.setReadOnly(true);
+                    try { if (editor.session && editor.session.setMode) editor.session.setMode('ace/mode/markdown'); } catch (e) { /* optional */ }
+                    if (window.AI2Wysiwyg && typeof window.AI2Wysiwyg.refreshFromAce === 'function') {
+                        window.AI2Wysiwyg.refreshFromAce();
+                    }
+                    const tabLabel = document.getElementById('file-tab-label');
+                    if (tabLabel) tabLabel.textContent = data.name || name;
+                    const statusEl = document.getElementById('file-status');
+                    if (statusEl) {
+                        statusEl.textContent = 'Read-only handoff';
+                        statusEl.style.color = '#9ab';
+                    }
+                    const saveBtn = document.getElementById('save-btn');
+                    if (saveBtn) {
+                        saveBtn.style.display = 'none';
+                        saveBtn.disabled = true;
+                    }
+                    window.AI2_FILE_TO_LOAD = null;
+                    window.AI2_HANDOFF_OPEN = data.name || name;
+                    if (window.AI2EditorPopup && typeof window.AI2EditorPopup.setActiveFile === 'function') {
+                        window.AI2EditorPopup.setActiveFile(null);
+                    }
+                    resizeEditor();
+                    resolve({ name: data.name, path: data.path, content: data.content, title: data.title });
+                })
+                .catch(function (err) { reject(err); });
+        });
+    }
+
+    /**
+     * sendHandoffToChat — put a handoff into the chat box. Does not send it.
+     */
+    function sendHandoffToChat(name, content, title) {
+        var label = title || name || 'handoff';
+        var text = 'Handoff "' + label + '" (' + (name || '') + '). Please wait for me to confirm before continuing this work.\n\n' + (content || '');
+        var input = document.getElementById('ai-chat-input') || document.getElementById('chat-input');
+        if (!input) return false;
+        input.value = text;
+        input.focus();
+        try { input.dispatchEvent(new Event('input', { bubbles: true })); } catch (e) { /* old browsers */ }
+        return true;
+    }
+
+        /**
      * resizeEditor — force the Ace editor to recompute its layout. Needed when
      * its container is shown / resized (e.g. the Project panel opens, the
      * window resizes) because Ace only auto-sizes on its own init. Safe no-op
@@ -253,6 +321,8 @@
         loadFileContent,
         getFileMtime,
         openFile,
+        openHandoff,
+        sendHandoffToChat,
         resizeEditor,
         registerEditor,
         getAvailableEditors,

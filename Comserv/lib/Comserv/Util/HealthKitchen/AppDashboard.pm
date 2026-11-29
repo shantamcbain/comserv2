@@ -74,6 +74,9 @@ sub _slot {
     };
 }
 
+# Public wrapper: one slot card as JSON (used by SlotApi).
+sub slot_json { my ( $class, $s ) = @_; return _slot($s) }
+
 sub _recipe {
     my ($r) = @_;
     return unless ref $r eq 'HASH';
@@ -158,7 +161,7 @@ sub apply {
     if ( $act eq 'slot' ) {
         require Comserv::Util::HealthKitchen::MealLog;
         return Comserv::Util::HealthKitchen::MealLog->slot_action(
-            $c, $p->{verb}, $p->{slot}, { recipe_id => $p->{recipe_id} } );
+            $c, $p->{verb}, $p->{slot}, { recipe_id => $p->{recipe_id}, sitename => $p->{sitename} } );
     }
     if ( $act eq 'drink_out' ) {
         require Comserv::Util::HealthKitchen::MealLog;
