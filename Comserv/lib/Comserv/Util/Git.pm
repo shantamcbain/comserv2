@@ -7,6 +7,7 @@ use IPC::Run3 ();
 use JSON::MaybeXS;   # imports decode_json/encode_json
 use Cwd ();
 use File::Copy qw(copy);
+use Fcntl qw(LOCK_EX);
 
 use Comserv::Util::Logging;
 
@@ -1857,6 +1858,82 @@ sub _worktree_row {
     };
 }
 
+# Tests set this to a temp file. Production leaves it unset.
+our $WORKTREE_CONFIG_CANONICAL;
+
+# One path for the excluded registry. An env var wins, then the primary
+# checkout derived from this file's git dir. No home-directory constant: on
+# another host that constant would miss and every checkout would keep a
+# private file.
+sub _canonical_worktree_config_path {
+    return $WORKTREE_CONFIG_CANONICAL
+        if defined $WORKTREE_CONFIG_CANONICAL && length $WORKTREE_CONFIG_CANONICAL;
+    if (defined $ENV{COMSERV_WORKTREES_JSON} && length $ENV{COMSERV_WORKTREES_JSON}) {
+        return $ENV{COMSERV_WORKTREES_JSON};
+    }
+    if (defined $ENV{COMSERV_GIT_REPO} && length $ENV{COMSERV_GIT_REPO}) {
+        return "$ENV{COMSERV_GIT_REPO}/Comserv/root/config/worktrees.json";
+    }
+    my $root = _primary_repo_root();
+    return "$root/Comserv/root/config/worktrees.json" if $root;
+    my $file = eval { Cwd::abs_path(__FILE__) } || __FILE__;
+    $file =~ s{lib/Comserv/Util/Git\.pm$}{root/config/worktrees.json};
+    return $file;
+}
+
+# Primary git root for this checkout. A worktree's .git is a file pointing at
+# <primary>/.git/worktrees/<name>. A primary checkout's .git is a directory.
+# $file is for tests. Production uses this module's own path, made absolute so
+# a relative use-lib load still finds the checkout.
+sub _primary_repo_root {
+    my ($file) = @_;
+    $file = __FILE__ unless defined $file && length $file;
+    if ($file !~ m{^/}) {
+        my $abs = eval { Cwd::abs_path($file) };
+        $file = $abs if $abs;
+    }
+    my ($app) = $file =~ m{^(.*)/lib/Comserv/Util/Git\.pm$};
+    return unless $app;
+    my $parent = eval { Cwd::abs_path("$app/..") };
+    $parent = "$app/.." unless $parent;
+    my $git = "$parent/.git";
+    return $parent if -d $git;
+    return unless -f $git;
+    open my $fh, '<', $git or return;
+    my $line = <$fh> // '';
+    close $fh;
+    return unless $line =~ /^gitdir:\s*(\S+)/;
+    my $gitdir = $1;
+    $gitdir = "$parent/$gitdir" unless $gitdir =~ m{^/};
+    return $1 if $gitdir =~ m{^(.*)/\.git(?:/worktrees/[^/]+)?/?$};
+    return;
+}
+
+# True when both paths name the same file, including through a directory symlink.
+# A worktree path that resolves into the primary tree IS the canonical file.
+sub _same_registry_file {
+    my ($left, $right) = @_;
+    return 0 unless defined $left && defined $right && length $left && length $right;
+    return 1 if $left eq $right;
+    return 0 unless -e $left && -e $right;
+    my $real_left  = eval { Cwd::realpath($left) };
+    my $real_right = eval { Cwd::realpath($right) };
+    return 1 if defined $real_left && defined $real_right && $real_left eq $real_right;
+    return 0;
+}
+
+# The registry is excluded from git so a merge cannot see it. Every checkout
+# must read and write the same file, or Develop Servers drifts (the Android row
+# is external_repos.android on the primary file only). Prefer that primary path
+# when it exists. A missing primary falls back to the file beside this module.
+sub _worktree_config_path {
+    my $canonical = _canonical_worktree_config_path();
+    return $canonical if -e $canonical && !-l $canonical;
+    my $file = __FILE__;
+    $file =~ s{lib/Comserv/Util/Git\.pm$}{root/config/worktrees.json};
+    return $file;
+}
+
 # Cached worktree config loaded from root/config/worktrees.json. This is the
 # single source of truth for the worktree base dir + branch->port map, replacing
 # the old hardcoded .zenflow layout. There is NO static fallback: a branch not in
@@ -1864,8 +1941,7 @@ sub _worktree_row {
 my $_wt_config;
 my $_wt_config_mtime;
 sub _worktree_config {
-    my $file = __FILE__;
-    $file =~ s{lib/Comserv/Util/Git\.pm$}{root/config/worktrees.json};
+    my $file = _worktree_config_path();
     # Re-read when the file is missing OR newer than the cached copy. The module-level
     # cache is shared across all requests in a worker, and a multi-worker Catalyst server
     # has several independent caches. Without this, one worker keeps serving a stale port
@@ -1903,8 +1979,7 @@ sub worktree_base_dir { return _worktree_config()->{base_dir}; }
 # workers) would otherwise both read a stale port set and hand out the same port.
 # This reads the file straight from disk every time.
 sub _worktree_json_fresh {
-    my $file = __FILE__;
-    $file =~ s{lib/Comserv/Util/Git\.pm$}{root/config/worktrees.json};
+    my $file = _worktree_config_path();
     return { base_dir => "$ENV{HOME}/.comserv/worktrees", branches => {} } unless -f $file;
     my $j = eval {
         my $raw = do { local $/; open my $fh, '<', $file or die $!; <$fh> };
@@ -1941,6 +2016,8 @@ sub worktree_branches {
 # the list, the launch command, and the running server all agree.
 sub build_worktree_list {
     my ($self) = @_;
+    # Read only. Replacing a private registry is a write. It runs from
+    # create_worktree, not from every page that lists servers.
     my @list;
 
     my $base = eval { worktree_base_dir() } // "$ENV{HOME}/.comserv/worktrees";
@@ -2112,10 +2189,12 @@ sub create_worktree {
                     "Could not set per-worktree git identity for '$branch'") };
 
     # The registry is excluded from git, so the new checkout does not receive it.
-    # Link it at the file that checkout's app reads: the git root is
-    # <base>/<branch>/Comserv and the app is its Comserv/ subdir. Never replaces
-    # an existing copy.
+    # Link it at the file that checkout's app reads. A private regular copy is
+    # merged (missing rows only) and copied aside, then replaced with a symlink.
     $self->_ensure_worktree_config_link($c, "$wt_dir/Comserv");
+    # Sibling checkouts are healed here, on the write that already touches the
+    # registry. build_worktree_list must not do this.
+    $self->_repair_all_worktree_config_links($c);
 
     # 3) port + 4) persist to JSON
     # next_free_port already skips every port claimed in the current JSON. But between
@@ -2203,42 +2282,252 @@ sub remove_worktree {
 }
 
 # Point a checkout at the one excluded registry the primary tree already reads.
-# worktrees.json is not in git, so a new worktree does not receive a copy and
-# its Develop Servers list is only the hardcoded main row. A symlink shares the
-# file without putting it back in a merge. Never replaces an existing file or link.
-# Returns 1 when the checkout already has a registry or the link was created.
+# worktrees.json is not in git, so a merge cannot carry it and must not see it.
+# A private regular file is how branches drifted. Missing rows are copied into
+# the canonical file first (canonical wins on a conflict). The private bytes are
+# copied aside, then the name becomes a symlink. A path that is the canonical
+# file (same string or same realpath, including a directory symlink) is never
+# removed. unlink() is used only on a symlink, which removes the link, not the
+# target. open() follows the symlink, so a later save writes the shared registry.
+# Returns 1 when this checkout reads the canonical file.
 sub _ensure_worktree_config_link {
     my ($self, $c, $app_dir) = @_;
     return 0 unless $app_dir;
-    my $canonical = '/home/shanta/PycharmProjects/comserv2/Comserv/root/config/worktrees.json';
-    return 0 unless -e $canonical;
+    my $canonical = _canonical_worktree_config_path();
+    return 0 unless -e $canonical && !-l $canonical;
     my $dest = "$app_dir/root/config/worktrees.json";
-    return 1 if $dest eq $canonical;
-    return 1 if -l $dest || -e $dest;
+    # Same file via a symlinked checkout directory. Do not unlink it.
+    return 1 if _same_registry_file($dest, $canonical);
+    # A correct link, including a relative target, is left alone. Resolve a
+    # relative target against the link's directory, never against cwd.
+    return 1 if _link_points_at($dest, $canonical);
     unless (-d "$app_dir/root/config") {
-        if ($self && $self->can('logging')) {
-            $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__, 'wt_cfg_link',
-                "worktrees.json link skipped: $app_dir/root/config missing");
-        }
+        $self->_wt_cfg_log($c, 'warn', "worktrees.json link skipped: $app_dir/root/config missing");
         return 0;
     }
-    unless (symlink $canonical, $dest) {
-        my $err = $!;
-        if ($self && $self->can('logging')) {
-            $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__, 'wt_cfg_link',
-                "worktrees.json link failed: $dest -> $canonical: $err");
+    if (-e $dest && !-l $dest) {
+        return 0 unless $self->_absorb_private_worktree_config($c, $dest, $canonical);
+        my $backup = $self->_copy_private_registry_aside($c, $app_dir, $dest);
+        return 0 unless $backup;
+        unless (unlink $dest) {
+            $self->_wt_cfg_log($c, 'warn',
+                "worktrees.json private copy kept; backup is $backup; unlink failed: $dest: $!");
+            return 0;
         }
+        unless (symlink $canonical, $dest) {
+            my $err = $!;
+            my $action = _registry_link_failure_action($dest, $canonical);
+            # copy() follows a symlink. If another worker already linked $dest
+            # at the canonical file, copying the backup here would overwrite
+            # that registry with the stale private copy.
+            if ($action eq 'restore') {
+                copy($backup, $dest);
+                $self->_wt_cfg_log($c, 'warn',
+                    "worktrees.json link failed, private copy restored: $dest: $err");
+                return 0;
+            }
+            if ($action eq 'already') {
+                $self->_wt_cfg_log($c, 'info', "worktrees.json link already present: $dest");
+                return 1;
+            }
+            $self->_wt_cfg_log($c, 'warn',
+                "worktrees.json link failed; dest left untouched: $dest: $err");
+            return 0;
+        }
+        $self->_wt_cfg_log($c, 'info',
+            "replaced private worktrees.json with symlink: $dest (backup $backup)");
+        return 1;
+    }
+    if (-l $dest) {
+        unless (unlink $dest) {
+            $self->_wt_cfg_log($c, 'warn', "worktrees.json wrong link not replaced: $dest: $!");
+            return 0;
+        }
+    }
+    unless (symlink $canonical, $dest) {
+        $self->_wt_cfg_log($c, 'warn', "worktrees.json link failed: $dest -> $canonical: $!");
         return 0;
     }
     return 1;
+}
+
+sub _wt_cfg_log {
+    my ($self, $c, $level, $msg) = @_;
+    eval {
+        return unless $self && $self->can('logging');
+        my $log = $self->logging;
+        return unless $log;
+        $log->log_with_details($c, $level, __FILE__, __LINE__, 'wt_cfg_link', $msg);
+    };
+}
+
+# 1 when $link's target is the canonical file. A relative target is resolved
+# from the directory that holds the link, not from the process cwd.
+sub _link_points_at {
+    my ($link, $canonical) = @_;
+    return 0 unless defined $link && -l $link;
+    my $target = readlink $link;
+    return 0 unless defined $target && length $target;
+    return 1 if $target eq $canonical;
+    my $abs = $target;
+    unless ($abs =~ m{^/}) {
+        my $dir = $link;
+        $dir =~ s{/[^/]+$}{};
+        $abs = "$dir/$target";
+    }
+    return _same_registry_file($abs, $canonical);
+}
+
+# What to do after symlink() fails. Restore only when the name is missing or is
+# a regular file. A symlink, including a dangling one (-e is false, -l is true),
+# is never a copy target: copy() would follow it into the canonical file.
+sub _registry_link_failure_action {
+    my ($dest, $canonical) = @_;
+    return 'already' if _link_points_at($dest, $canonical);
+    return 'restore' if !-l $dest;
+    return 'leave';
+}
+
+# Copy missing keys from a private registry into the canonical file.
+# Canonical wins when both have the key. Returns 0 when the private file is
+# not a JSON object. The caller must leave that file in place.
+sub _absorb_private_worktree_config {
+    my ($self, $c, $private, $canonical) = @_;
+    my $raw = do {
+        local $/;
+        open my $in, '<', $private or do {
+            $self->_wt_cfg_log($c, 'warn', "worktrees.json private copy unreadable: $private: $!");
+            return 0;
+        };
+        <$in>;
+    };
+    my $priv = eval { decode_json($raw // '') };
+    unless ($priv && ref $priv eq 'HASH') {
+        $self->_wt_cfg_log($c, 'warn',
+            "worktrees.json private copy is not a JSON object; left in place: $private");
+        return 0;
+    }
+    my $added = eval {
+        open my $fh, '+<', $canonical or die "open $canonical: $!";
+        flock($fh, LOCK_EX) or die "lock $canonical: $!";
+        my $disk_raw = do { local $/; <$fh> };
+        my $disk = decode_json($disk_raw // '');
+        die "canonical registry is not a JSON object" unless $disk && ref $disk eq 'HASH';
+        my $n = _merge_registry_missing($disk, $priv);
+        if ($n) {
+            _write_registry_file($canonical, $disk);
+            $_wt_config       = undef;
+            $_wt_config_mtime = undef;
+        }
+        close $fh or die "close $canonical: $!";
+        $n;
+    };
+    if ($@) {
+        $self->_wt_cfg_log($c, 'warn',
+            "refusing to replace private worktrees.json; merge failed: $private: $@");
+        return 0;
+    }
+    $self->_wt_cfg_log($c, 'info', "merged $added registry key(s) from $private") if $added;
+    return 1;
+}
+
+# Stable key order, pretty, same bytes _save_worktree_config writes.
+sub _encode_registry {
+    my ($obj) = @_;
+    return JSON::MaybeXS->new->canonical->pretty->utf8->encode($obj);
+}
+
+# Temp file in the same directory, then rename. A crash leaves the previous
+# registry intact. close is checked so a short write is not renamed into place.
+sub _write_registry_file {
+    my ($path, $obj) = @_;
+    my $tmp = $path . '.tmp.' . $$;
+    open my $out, '>', $tmp or die "open $tmp: $!";
+    print $out _encode_registry($obj) or die "write $tmp: $!";
+    close $out or die "close $tmp: $!";
+    rename $tmp, $path or do {
+        my $err = $!;
+        unlink $tmp;
+        die "rename $tmp to $path: $err";
+    };
+    return 1;
+}
+
+# Missing branch names, external_repos names, and top-level keys are copied.
+# An existing key is left as the canonical value. Returns how many keys were added.
+sub _merge_registry_missing {
+    my ($disk, $priv) = @_;
+    my $n = 0;
+    for my $k (keys %$priv) {
+        if (!exists $disk->{$k}) {
+            $disk->{$k} = $priv->{$k};
+            $n++;
+            next;
+        }
+        next unless ref($disk->{$k}) eq 'HASH' && ref($priv->{$k}) eq 'HASH';
+        for my $name (keys %{ $priv->{$k} }) {
+            next if exists $disk->{$k}{$name};
+            $disk->{$k}{$name} = $priv->{$k}{$name};
+            $n++;
+        }
+    }
+    return $n;
+}
+
+# Private bytes go outside every checkout so a later select-all cannot commit them.
+sub _copy_private_registry_aside {
+    my ($self, $c, $app_dir, $dest) = @_;
+    my $dir = ($ENV{HOME} && length $ENV{HOME})
+        ? "$ENV{HOME}/.comserv/worktree-config-backups"
+        : '/tmp/comserv-worktree-config-backups';
+    mkdir $dir unless -d $dir;
+    unless (-d $dir) {
+        $self->_wt_cfg_log($c, 'warn', "worktrees.json backup dir missing: $dir");
+        return;
+    }
+    my $label = $app_dir;
+    $label =~ s{^/}{};
+    $label =~ s{/}{_}g;
+    my $backup = "$dir/$label-" . time . "-$$.json";
+    unless (copy($dest, $backup)) {
+        $self->_wt_cfg_log($c, 'warn', "worktrees.json backup failed: $dest -> $backup: $!");
+        return;
+    }
+    return $backup;
+}
+
+# Heal every checkout under the worktree base. Idempotent. A correct symlink is
+# a stat and a return, no write. Does not call _worktree_config (that would
+# recurse if a reader ever called this). A failed checkout is logged; the loop
+# continues so one bad dir does not hide the rest.
+sub _repair_all_worktree_config_links {
+    my ($self, $c) = @_;
+    my $base = $ENV{HOME} ? "$ENV{HOME}/.comserv/worktrees" : '';
+    return 1 unless $base && -d $base;
+    opendir my $dh, $base or return 0;
+    my @names = readdir $dh;
+    closedir $dh;
+    my $ok = 1;
+    for my $name (@names) {
+        next if $name eq '.' || $name eq '..';
+        my $app = "$base/$name/Comserv/Comserv";
+        $app = "$base/$name/Comserv" unless -d "$app/root/config";
+        next unless -d "$app/root/config";
+        my $linked = eval { $self->_ensure_worktree_config_link($c, $app) };
+        if ($@ || !$linked) {
+            $ok = 0;
+            $self->_wt_cfg_log($c, 'warn',
+                "worktrees.json link not healed: $app" . ($@ ? ": $@" : ''));
+        }
+    }
+    return $ok ? 1 : 0;
 }
 
 # Write the in-memory worktree config back to root/config/worktrees.json and
 # clear the cache so the next read picks up the change. Returns 1 on success.
 sub _save_worktree_config {
     my ($self, $cfg) = @_;
-    my $file = __FILE__;
-    $file =~ s{lib/Comserv/Util/Git\.pm$}{root/config/worktrees.json};
+    my $file = _worktree_config_path();
 
     # Never let a caller erase keys it does not own. worktrees.json is gitignored and
     # hand-edited, so a dropped key has no history to restore from. Callers own
@@ -2254,9 +2543,7 @@ sub _save_worktree_config {
     }
 
     my $ok = eval {
-        open my $fh, '>', $file or die $!;
-        print $fh encode_json($cfg);
-        close $fh;
+        _write_registry_file($file, $cfg);
         1;
     };
     if ($ok) { $_wt_config = $cfg; }
