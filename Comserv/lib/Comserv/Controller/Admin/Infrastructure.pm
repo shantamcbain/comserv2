@@ -14,6 +14,8 @@ use HTTP::Request;
 use MIME::Base64 qw(encode_base64);
 use Comserv::Util::Logging;
 use Comserv::Util::Opnsense;
+use Comserv::Util::OpnsenseLegacyFile;
+use Digest::SHA qw(sha256_hex);
 use Comserv::Util::GatewayPlan;
 use Comserv::Util::GatewayOrchestrator;
 
@@ -511,8 +513,18 @@ sub opnsense_index :Path('/admin/infrastructure/opnsense') :Args(0) {
     my $gateway_plan = Comserv::Util::GatewayOrchestrator->merged_plan($c, $status);
     my $gateway_audit = Comserv::Util::GatewayOrchestrator->audit($c, $status, $gateway_plan);
 
+    # Never hand the key or secret to the template (todo #2856): the form
+    # shows whether they are stored and encrypted, and blank keeps them.
+    my %public_cfg = map { ($_ => $config->{$_}) } grep { exists $config->{$_} } qw(host port verify_ssl);
+    my $secret_status = try { Comserv::Util::Opnsense::secret_status($c) } catch { {} };
+    my $legacy_status = try { Comserv::Util::OpnsenseLegacyFile::status($c) } catch { {} };
+
     $c->stash(
-        opnsense_config => $config,
+        opnsense_config => \%public_cfg,
+        opnsense_secret_status => $secret_status,
+        opnsense_legacy_file   => $legacy_status,
+        opnsense_csrf   => $self->_opn_csrf_token($c),
+        opnsense_is_admin => $self->_opn_is_admin($c),
         opnsense_status => $status,
         opnsense_error  => $error,
         dev_access      => $self->_dev_zerotier_access_hints($c),
@@ -541,9 +553,11 @@ sub opnsense_save_config :Path('/admin/infrastructure/opnsense/save') :Args(0) {
         verify_ssl => ($params->{verify_ssl} ? 1 : 0),
     };
 
-    $self->_save_opnsense_config($c, $config);
-
-    $c->flash->{success_msg} = 'OPNsense configuration saved.';
+    if ($self->_save_opnsense_config($c, $config)) {
+        $c->flash->{success_msg} = 'OPNsense configuration saved. The API key and secret are stored encrypted.';
+    } else {
+        $c->flash->{error_msg} = 'OPNsense configuration was NOT saved (database or encryption error). See the application log.';
+    }
     $c->response->redirect($c->uri_for('/admin/infrastructure/opnsense'));
 }
 
@@ -744,12 +758,129 @@ sub _save_opnsense_config {
     # in the repo (how the key got committed, todo #2856) or ~/.comserv/secrets.
     # Blank key/secret fields keep the stored values.
     my $who = ($c->can('session') && $c->session->{username}) || 'admin';
-    try {
+    return try {
         Comserv::Util::Opnsense::save_config($c, $config, $who);
+        1;
     } catch {
+        # Message only: DBI errors can echo bound values.
         $self->logging->log_with_details($c, 'error', __FILE__, __LINE__, '_save_opnsense_config',
-            "Failed to save OPNsense config: $_");
+            'Failed to save OPNsense config to app_secrets');
+        0;
     };
+}
+
+# --- Key management (todo #2856): import leftover file, rotate, delete file.
+# Admin role + CSRF token; each step is its own explicit POST.
+sub _opn_is_admin {
+    my ($self, $c) = @_;
+    my $roles = $c->session->{roles} || [];
+    $roles = [ $roles ] unless ref $roles eq 'ARRAY';
+    return (grep { defined $_ && $_ eq 'admin' } @$roles) ? 1 : 0;
+}
+
+sub _opn_csrf_token {
+    my ($self, $c) = @_;
+    my $t = $c->session->{opnsense_key_csrf};
+    unless ($t) {
+        my $rand = '';
+        if (open(my $fh, '<:raw', '/dev/urandom')) { read($fh, $rand, 32); close $fh }
+        $t = sha256_hex($rand . time . $$ . rand());
+        $c->session->{opnsense_key_csrf} = $t;
+    }
+    return $t;
+}
+
+sub _opn_key_post_ok {
+    my ($self, $c) = @_;
+    my $err;
+    if ($c->req->method ne 'POST') {
+        $err = 'Use the buttons on the OPNsense page.';
+    } elsif (!$self->_opn_is_admin($c)) {
+        $err = 'Only an admin can change the OPNsense API key.';
+    } else {
+        my $want = $c->session->{opnsense_key_csrf};
+        my $got  = $c->req->body_parameters->{csrf};
+        my $same = (defined $want && length $want && defined $got && length($got) == length($want)) ? 1 : 0;
+        if ($same) {
+            my $diff = 0;
+            $diff |= ord(substr($want, $_, 1)) ^ ord(substr($got, $_, 1)) for 0 .. length($want) - 1;
+            $same = $diff == 0 ? 1 : 0;
+        }
+        $err = 'Invalid or missing form token. Reload the page and try again.' unless $same;
+    }
+    return 1 unless $err;
+    $c->flash->{error_msg} = $err;
+    $c->response->redirect($c->uri_for('/admin/infrastructure/opnsense'));
+    return 0;
+}
+
+sub _opn_audit {
+    my ($self, $c, $what) = @_;
+    my $who = $c->session->{username} || 'unknown';
+    $self->logging->log_with_details($c, 'info', __FILE__, __LINE__, 'opnsense_key', "$what (by $who)");
+}
+
+sub opnsense_import_legacy :Path('/admin/infrastructure/opnsense/import_legacy') :Args(0) {
+    my ($self, $c) = @_;
+    return unless $self->_opn_key_post_ok($c);
+    my $who = $c->session->{username} || 'admin';
+    my $r = try { Comserv::Util::OpnsenseLegacyFile::import_to_db($c, $who) }
+            catch { +{ ok => 0, error => 'Import failed.' } };
+    $self->_opn_audit($c, 'Import leftover OPNsense file into app_secrets: ' . ($r->{ok} ? 'ok' : 'failed'));
+    if ($r->{ok}) {
+        $c->flash->{success_msg} = 'Imported the leftover file into the database, encrypted. Next: rotate the key (the old one was public on GitHub). The file was not deleted.';
+    } else {
+        $c->flash->{error_msg} = $r->{error};
+    }
+    $c->response->redirect($c->uri_for('/admin/infrastructure/opnsense'));
+}
+
+sub opnsense_rotate_key :Path('/admin/infrastructure/opnsense/rotate_key') :Args(0) {
+    my ($self, $c) = @_;
+    return unless $self->_opn_key_post_ok($c);
+    my $config = $self->_load_opnsense_config($c);
+    my $api = Comserv::Util::Opnsense->new($config);
+    unless ($api && $api->configured) {
+        $c->flash->{error_msg} = 'No OPNsense key in the database yet. Import or save one first.';
+        $c->response->redirect($c->uri_for('/admin/infrastructure/opnsense'));
+        return;
+    }
+    my $who = $c->session->{username} || 'admin';
+    my $r = try {
+        $api->rotate_api_key(save => sub {
+            my ($new) = @_;
+            Comserv::Util::Opnsense::save_config($c, { key => $new->{key}, secret => $new->{secret} }, $who);
+            my $back = Comserv::Util::Opnsense::load_config($c);
+            die "saved key did not read back\n"
+                unless ($back->{key} // '') eq $new->{key} && ($back->{secret} // '') eq $new->{secret};
+            die "saved key is not encrypted\n"
+                unless Comserv::Util::Opnsense::secret_status($c)->{all_encrypted};
+        });
+    } catch {
+        +{ ok => 0, stage => 'error', error => 'Rotation stopped with an internal error. Check that the old key still works.' };
+    };
+    $self->_opn_audit($c, 'Rotate OPNsense API key: ' . ($r->{ok} ? 'ok' : 'failed at ' . ($r->{stage} || '?'))
+        . ($r->{ok} ? ', old key ' . ($r->{old_deleted} ? 'deleted' : 'NOT deleted') : ''));
+    if ($r->{ok}) {
+        $c->flash->{success_msg} = $r->{message};
+    } else {
+        $c->flash->{error_msg} = $r->{error};
+    }
+    $c->response->redirect($c->uri_for('/admin/infrastructure/opnsense'));
+}
+
+sub opnsense_delete_legacy :Path('/admin/infrastructure/opnsense/delete_legacy') :Args(0) {
+    my ($self, $c) = @_;
+    return unless $self->_opn_key_post_ok($c);
+    my $r = try { Comserv::Util::OpnsenseLegacyFile::delete_file($c) }
+            catch { +{ ok => 0, error => 'Delete failed.' } };
+    $self->_opn_audit($c, 'Delete leftover OPNsense file: ' . ($r->{ok} ? 'deleted' : 'refused'));
+    if ($r->{ok}) {
+        $c->flash->{success_msg} = 'Deleted the leftover opnsense.json file on this server. Nothing else in the secrets folder was touched.';
+    } else {
+        $c->flash->{error_msg} = $r->{error};
+    }
+    $c->response->redirect($c->uri_for('/admin/infrastructure/opnsense'));
 }
 
 __PACKAGE__->meta->make_immutable;

@@ -150,12 +150,11 @@ sub _build_config {
     # PRIORITY 0: read from app_secrets DB table — most secure, shared across all machines
     if ($self->dbh) {
         eval {
-            my $sth = $self->dbh->prepare(
-                "SELECT secret_key, secret_value FROM app_secrets WHERE secret_key IN (?,?,?)"
-            );
-            $sth->execute('cloudflare_api_token', 'cloudflare_email', 'cloudflare_api_key');
-            my %row;
-            while (my ($k,$v) = $sth->fetchrow_array) { $row{$k} = $v }
+            # Via Comserv::Util::AppSecret: token/key are ENC:... (legacy
+            # plaintext still loads until re-encrypted); email is not secret.
+            require Comserv::Util::AppSecret;
+            my %row = %{ Comserv::Util::AppSecret::get_many($self->dbh,
+                'cloudflare_api_token', 'cloudflare_email', 'cloudflare_api_key') };
             if ($row{cloudflare_api_token} || $row{cloudflare_api_key}) {
                 $config->{cloudflare} = {
                     api_token => $row{cloudflare_api_token} || '',
@@ -165,7 +164,7 @@ sub _build_config {
                 $self->logger->info("Cloudflare credentials loaded from app_secrets DB table");
             }
         };
-        $self->logger->warn("DB secret lookup failed: $@") if $@;
+        $self->logger->warn("DB secret lookup failed") if $@;
     }
     return $config if $config->{cloudflare}{api_token} || $config->{cloudflare}{api_key};
 

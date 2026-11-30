@@ -579,22 +579,24 @@ sub _cf_secrets_path {
     return File::Spec->catfile($dir, 'cloudflare.json');
 }
 
+# app_secrets via Comserv::Util::AppSecret (todo #2856): the API token is
+# stored ENC:...; cloudflare_email is not a secret and stays plaintext.
 sub _db_get_secret {
     my ($self, $c, $key) = @_;
-    my $row = eval { $c->model('DBEncy')->resultset('AppSecret')->find({ secret_key => $key }) };
-    return $row ? $row->secret_value : undef;
+    require Comserv::Util::AppSecret;
+    return eval { Comserv::Util::AppSecret::get($c, $key) };
 }
 
 sub _db_set_secret {
     my ($self, $c, $key, $value, $desc) = @_;
+    require Comserv::Util::AppSecret;
     my $who = $c->session->{username} || 'admin';
-    my $rs  = $c->model('DBEncy')->resultset('AppSecret');
-    my $row = $rs->find({ secret_key => $key });
-    if ($row) {
-        $row->update({ secret_value => $value, description => $desc || '', updated_by => $who });
-    } else {
-        $rs->create({ secret_key => $key, secret_value => $value, description => $desc || '', updated_by => $who });
-    }
+    my $ok = eval {
+        Comserv::Util::AppSecret::set($c, $key, $value, description => ($desc || ''), by => $who);
+        1;
+    };
+    die "Could not save $key to app_secrets (database or encryption error)\n" unless $ok;
+    return 1;
 }
 
 sub cf_settings :Path('cf_settings') :Args(0) {
