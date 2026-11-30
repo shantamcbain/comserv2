@@ -1069,6 +1069,8 @@ sub api_inventory_photo_upload :Path('inventory/photo/upload') :Args(0) {
     $self->_json_ok($c, {
         item_id      => $r->{item_id},
         image_path   => $r->{image_path},
+        # The Android client originally read "path". Keep both names.
+        path         => $r->{image_path},
         bytes        => $r->{bytes},
         content_type => $r->{content_type},
     });
@@ -1083,6 +1085,7 @@ sub api_inventory_photo_upload :Path('inventory/photo/upload') :Args(0) {
 #   POST /api/app/photo/reparse        {read_id, raw_text}
 #   POST /api/app/photo/confirm        {read_id, lines, create_invoice, supplier_id|supplier_create, ...}
 #   POST /api/app/photo/rerun          {read_id [, sitename (admin)]}  -> 202
+#   POST /api/app/photo/cancel         {read_id [, sitename (admin)]}  stop a reading job
 #   POST /api/app/photo/delete         {read_id [, sitename (admin)]}
 #   GET  /api/app/photo/reads          admin only
 #   POST /api/app/photo/scan           {barcode?, description?}
@@ -1211,6 +1214,18 @@ sub api_app_photo_rerun :Path('app/photo/rerun') :Args(0) {
     return $self->_photo_fail($c, $r) unless $r->{ok};
     $pr->spawn_worker($c, $tsite, $r->{read_id});
     $self->_json_202($c, { read_id => $r->{read_id}, status => $r->{status} });
+}
+
+sub api_app_photo_cancel :Path('app/photo/cancel') :Args(0) {
+    my ($self, $c) = @_;
+    my $site = $self->_api_inventory_session_gate($c) or return;
+    my $p = $self->_photo_post_json($c) or return;
+    my ($tsite, $admin) = $self->_photo_target_site($c, $site, $p);
+    my $r = $self->_photo_reader($c)->cancel($c, sitename => $tsite,
+        user_id => $c->session->{user_id}, read_id => $p->{read_id}, is_admin => $admin);
+    return $self->_photo_fail($c, $r) unless $r->{ok};
+    delete $r->{ok};
+    $self->_json_ok($c, $r);
 }
 
 sub api_app_photo_delete :Path('app/photo/delete') :Args(0) {

@@ -81,18 +81,40 @@ sub read {
 # count has used since 2026-11-05.
 sub _engine_chain {
     my ($self, $c, $b64, $mime, $prompt, %args) = @_;
-    my $res = $self->_ollama_vision($c, $b64, $prompt, $args{model}, $self->_pick_num_gpu);
-    if (!$res->{ok} && $self->{cpu_retry}) {
-        # A CUDA OOM comes back as a generic "unexpected EOF" 500, so retry on CPU
-        # before giving up: one photo on CPU is slow but correct.
-        $self->_log($c, 'warn', "vision failed on (likely) GPU ($res->{error}); retrying on CPU");
-        $res = $self->_ollama_vision($c, $b64, $prompt, $args{model}, 0);
-        $res->{engine} .= ' (cpu)' if $res->{ok} && $res->{engine};
+    my $gpu = $self->_pick_num_gpu;
+    # A GPU encode that cannot fit hangs until the HTTP timeout (600s) and then
+    # the CPU retry starts. A finished GPU read on this card took 202s, so 240s
+    # still allows that, and a hang falls through to CPU instead of a 10-minute wait.
+    # The shortened timeout must never outlive the ollama attempts: set and
+    # restored inside one eval, so an exception out of _ollama_vision still puts
+    # the original value back before the error is rethrown to the caller.
+    my ($res, $err);
+    {
+        my $saved = $self->{timeout};
+        eval {
+            if (!defined $gpu || $gpu) {
+                $self->{timeout} = 240 if ($self->{timeout} || 0) > 240;
+                $self->_log($c, 'info', "vision GPU attempt, timeout $self->{timeout}s");
+            } else {
+                $self->_log($c, 'info', "vision on CPU (GPU free below 6500 MiB), timeout $self->{timeout}s");
+            }
+            $res = $self->_ollama_vision($c, $b64, $prompt, $args{model}, $gpu);
+            if ($res && !$res->{ok} && $self->{cpu_retry} && (!defined $gpu || $gpu)) {
+                # A CUDA OOM comes back as a generic "unexpected EOF" 500, so retry on CPU
+                # before giving up: one photo on CPU is slow but correct.
+                $self->_log($c, 'warn', "vision failed on GPU ($res->{error}); retrying on CPU");
+                $res = $self->_ollama_vision($c, $b64, $prompt, $args{model}, 0);
+                $res->{engine} .= ' (cpu)' if $res->{ok} && $res->{engine};
+            }
+            if ($res && !$res->{ok} && $self->{fallback_model} && !$args{model}) {
+                $self->_log($c, 'warn', "primary vision model failed ($res->{error}); trying $self->{fallback_model}");
+                $res = $self->_ollama_vision($c, $b64, $prompt, $self->{fallback_model});
+            }
+            1;
+        } or $err = $@ || 'vision engine chain died';
+        $self->{timeout} = $saved;
     }
-    if (!$res->{ok} && $self->{fallback_model} && !$args{model}) {
-        $self->_log($c, 'warn', "primary vision model failed ($res->{error}); trying $self->{fallback_model}");
-        $res = $self->_ollama_vision($c, $b64, $prompt, $self->{fallback_model});
-    }
+    die $err if defined $err;
     # Without $c the photo count has never fallen back to Grok (its worker
     # passes a grok object but the guard was `&& $c`); that stays unchanged.
     # PhotoRead opts in with grok_in_worker => 1.

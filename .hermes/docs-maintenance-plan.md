@@ -199,3 +199,30 @@ cron script), `3dPrintingPlan.tt` INV-R1 marked delivered, changelog
 cancelled. STILL OWED: the two tables are not yet created in the live `ency` DB — that is an in-app
 schema-compare "Create Table from Result" step (never hand DDL), so Run Due has nothing to read until
 it runs.
+
+---
+
+## 11. Recent session — consignment container count, end to end (2026-11-30, 3d)
+
+A container count now runs the whole loop from one photo: count page (latest picture + maintained numbers
+per colour + history thumbnails) -> review page (the photo the read came from, the verified text) ->
+apply -> stock, invoice, replacement consignment and print top-up. Proven on count #15, Co-op Sprouting
+Lids: `0 blue, 2 yellow, 2 red, 3 green` against maintained 2 of each; blue -2 billed, green +1 surplus
+left alone; stock 8 -> 7 with a `count_adjust` of -1; invoice `INV-3D-0002` $3.57 (2 x $2.55 less 30%
+Co-op commission); `REPL-3D-15` with 2 blue owed and print job #201 queued. Five defects fell out of the
+pass: `FOREACH c IN colours` clobbered the Catalyst context so every `c.uri_for` rendered empty (loop vars
+must not be `c`); nothing served a count photo at all, so two no-cache inline routes were added and the
+newest of count-photo vs app photo-read is chosen by timestamp after `_ts_key` normalisation; `uri_for`
+path args must be scalars (`[pl.id]` produced `ARRAY(0x...)` links); the `inventory_consignments.invoice_id`
+column was declared in the Result class but absent from the table, which killed every query on that table
+until it was applied through the in-app schema compare; and DBIC emits a `lines` relationship as an
+unquoted join alias, which MariaDB rejects because `LINES` is reserved, so five consignment actions
+reported "not found" for rows that existed — the prefetch is gone and the relations load lazily.
+The read itself is still the weak link: local VL models undercount overlapped lids (7B said 1 red / 2
+green where there were 2 red / 3 green), the 7B encoder needs ~4.9 GiB on an 8 GB card shared with the
+desktop and dies with `500 unexpected EOF`, and `gemma4-64k` returns empty. The count now runs
+`qwen2.5vl:3b` with 7b as fallback, asks for an enumerated lid list so the app does the tally, and caps
+confidence at 0.30 with a note whenever the model hands back only a total. Grok vision stays dead until
+`GROK_API_KEY` or `/run/secrets/grok_api_key` exists. Docs: `Inventory/consignment.tt` section 8
+"Counting a Container" (new, page 1.01) and changelog `2026-11-30-consignment-count-doc.inc` plus the four
+code fragments of 2026-11-29/30. Todo #2666 done with its clock closed.

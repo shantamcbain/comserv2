@@ -4,6 +4,23 @@
 <h1>Edit Item: [% item.name | html %]</h1>
 
 [% IF error_msg %]<p class="error">[% error_msg | html %]</p>[% END %]
+[% IF c.flash.error_msg %]<p class="error">[% c.flash.error_msg | html %]</p>[% END %]
+[% IF c.flash.success_msg %]<p class="success">[% c.flash.success_msg | html %]</p>[% END %]
+
+<form id="attach-picture" method="POST" action="/Inventory/item/photo/[% item.id %]" enctype="multipart/form-data">
+  <input type="hidden" name="back" value="/Inventory/item/edit/[% item.id %]">
+  <p><strong>Picture.</strong> Choose the one photo of this item, then press Attach picture.</p>
+  [% IF image_on_disk %]
+  <p><img src="[% item.image_path | html %]" alt="[% item.name | html %]" width="220" height="160" style="object-fit:cover;border:1px solid var(--border-color);border-radius:6px;"></p>
+  [% ELSE %]
+  <p>No picture is on this server yet.</p>
+  [% END %]
+  <p>
+    <label for="item-photo-[% item.id %]">Photo of this item</label>
+    <input type="file" id="item-photo-[% item.id %]" name="photo" accept="image/*" required>
+    <button type="submit">Attach picture</button>
+  </p>
+</form>
 
 <form method="POST" action="/Inventory/item/edit/[% item.id %]">
   <table>
@@ -107,9 +124,9 @@
       </td>
     </tr>
     <tr>
-      <th><label for="image_path">Image / Photo Path</label></th>
-      <td><input type="text" id="image_path" name="image_path" maxlength="500" value="[% item.image_path | html %]">
-          <small>Optional visual. NFS path or external URL.</small></td>
+      <td colspan="2">
+        <input type="hidden" name="image_path" value="[% item.image_path | html %]">
+      </td>
     </tr>
     <tr>
       <th><label for="reorder_point">Reorder Point</label></th>

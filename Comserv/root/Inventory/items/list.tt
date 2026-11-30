@@ -229,6 +229,7 @@ document.addEventListener('DOMContentLoaded', function() {
       <table class="category-table">
         <thead>
           <tr>
+            <th>Picture</th>
             <th>SKU</th>
             <th>Name</th>
             <th>Unit</th>
@@ -247,6 +248,16 @@ document.addEventListener('DOMContentLoaded', function() {
             [% total_stock = total_stock + sl.quantity_on_hand %]
           [% END %]
           <tr class="category-row-[% item.category || 'Uncategorized' %]">
+            <td>
+              [% IF image_on_disk.${item.id} %]
+              <img src="[% item.image_path | html %]" alt="[% item.name | html %]" width="48" height="48" style="object-fit: cover; border: 1px solid var(--border-color);">
+              [% ELSIF item.image_path %]
+              <span title="[% item.image_path | html %]">file missing</span>
+              <a href="/Inventory/item/edit/[% item.id %]#attach-picture">Attach</a>
+              [% ELSE %]
+              <a href="/Inventory/item/edit/[% item.id %]#attach-picture">Attach</a>
+              [% END %]
+            </td>
             <td class="item-sku">[% item.sku %]</td>
             <td class="item-name"><a href="/Inventory/item/view/[% item.id %]">[% item.name %]</a></td>
             <td>[% item.unit_of_measure %]</td>
