@@ -72,6 +72,24 @@ is $day->{coffees}, 2, 'coffees: slot done + out (not other user)';
 is scalar @{ $day->{drinks_out} }, 1, 'own drinks out only';
 ok $day->{timing_ready}, 'timing ready';
 is $HKFake::WRITES, 0, 'day() wrote nothing';
+
+# Overnight breakfast is a make-record on the previous evening, not inside the eat slot.
+push @{ $HKFake::DB{Recipe} }, HKFake::Row->new(
+    id => 5, name => 'Overnight oats', sitename => 'Shanta', username_of_poster => 'Shanta',
+    instructions => 'chill overnight', _lines => [] );
+push @{ $HKFake::DB{'HealthKitchen::MealPlanEntry'} }, HKFake::Row->new(
+    id => 20, plan_date => '2026-11-10', meal_slot => 'breakfast', recipe_id => 5,
+    meal_plan_id => 7, user_id => 178, sitename => 'Shanta', status => 'draft' );
+my $eve = $MS->day( $c, '2026-11-09' );
+my ($prep) = grep { $_->{kind} eq 'prep' } @{ $eve->{slots} };
+ok $prep, 'previous evening has the overnight make-record';
+is $prep->{start}, '21:00', 'overnight prep is 21:00' if $prep;
+is $prep->{title}, 'Prep: Overnight oats', 'prep card names the dish' if $prep;
+is $eve->{prev}, '2026-11-08', 'previous day date is set';
+my ($eat) = grep { $_->{key} eq 'breakfast' } @{ $MS->day( $c, '2026-11-10' )->{slots} };
+ok $eat->{recipes}[0]{eat_only}, 'eat slot is not the make-record' if $eat;
+is $eat->{recipes}[0]{prep_url}, '/healthkitchen?date=2026-11-09', 'eat slot points at the previous evening' if $eat;
+
 local $HKFake::MISSING{'HealthKitchen::IntakeLog'} = 1;
 ok !$MS->day($c, '2026-11-09')->{timing_ready}, 'timing_ready=0 when IntakeLog columns missing';
 

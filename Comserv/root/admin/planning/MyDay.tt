@@ -9,6 +9,7 @@
 %]
 
 <link rel="stylesheet" href="/static/css/planning/daily-plan.css">
+<script src="/static/js/planning/my-day.js" defer></script>
 
 <div class="daily-index">
 
@@ -43,6 +44,26 @@
             <span class="my-day-site" title="Site">[% item.sitename | html %]</span>
             <a class="my-day-subject" href="[% item.url | html %]">[% item.subject | html %]</a>
             [% IF item.is_personal %]<span class="my-day-flag">personal</span>[% END %]
+            [% IF item.hk_slot %]
+            <span class="my-day-hk[% IF item.hk_done %] my-day-hk--done[% ELSIF item.hk_started %] my-day-hk--started[% END %]"
+                  data-slot="[% item.hk_slot | html %]"
+                  data-sitename="[% item.sitename | html %]"
+                  data-record-id="[% item.record_id | html %]">
+                <span class="my-day-hk-state">
+                    [% IF item.hk_done %]
+                        Done[% IF item.hk_started %] [% item.hk_started | html %][% IF item.hk_ended %]-[% item.hk_ended | html %][% END %][% END %]
+                    [% ELSIF item.hk_started %]
+                        Started [% item.hk_started | html %]
+                    [% ELSE %]
+                        Not started
+                    [% END %]
+                </span>
+                [% UNLESS item.hk_done %]
+                <button type="button" class="my-day-hk-btn" data-action="start" data-slot="[% item.hk_slot | html %]"[% IF item.hk_started %] disabled="disabled"[% END %]>Start</button>
+                <button type="button" class="my-day-hk-btn" data-action="done" data-slot="[% item.hk_slot | html %]">Done</button>
+                [% END %]
+            </span>
+            [% END %]
         </li>
         [% END %]
     </ol>

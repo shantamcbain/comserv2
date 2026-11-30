@@ -222,9 +222,10 @@
             <!-- Panels populated by popup.js -->
             <div id="panel-projects" class="sidebar-panel" style="display:none; padding:12px;">
                 <h4 style="margin:0 0 8px 0; font-size:12px; color:#aaa;">PROJECTS</h4>
-                <!-- Live project file tree (all files) + changed files at top
-                     are rendered by static/js/ai2editor/project-tree.js into
-                     #ai2-changed-files (below) and a generated #ai2-project-tree. -->
+                <!-- Live project file tree (all files) + handoffs and changed
+                     files at top are rendered by static/js/ai2editor/project-tree.js
+                     into #ai2-handoffs, #ai2-changed-files, and #ai2-project-tree. -->
+                <div id="ai2-handoffs" style="margin-top:4px;"></div>
                 <div id="ai2-changed-files" style="margin-top:4px;"></div>
             </div>
 

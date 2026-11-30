@@ -2,9 +2,21 @@
     Each button is a same-origin POST (OriginCheck in HealthKitchen auto). %]
 <div class="hk-meal-slots">
   <p class="doc-muted">
-    Coffees today: <strong>[% hk_day.coffees || 0 %]</strong>
+    <a href="[% c.uri_for('/healthkitchen') %]?date=[% hk_day.prev | html %]">Previous day</a>
+    · <strong>[% hk_day.date | html %]</strong>
+    · <a href="[% c.uri_for('/healthkitchen') %]?date=[% hk_day.next | html %]">Next day</a>
+    · Coffees today: <strong>[% hk_day.coffees || 0 %]</strong>
     · <a href="[% c.uri_for('/healthkitchen/slots') %]">Meal times</a>
   </p>
+  [% SET ns.prep_seen = 0 %]
+  [% FOREACH s IN hk_day.slots %][% IF s.kind == 'prep' %][% SET ns.prep_seen = 1 %][% END %][% END %]
+  [% IF ns.prep_seen %]
+  <p><strong>Preparation this evening:</strong>
+    [% FOREACH s IN hk_day.slots %][% IF s.kind == 'prep' %]
+    <a href="#hk-[% s.key | html %]">[% s.start | html %] [% s.title | html %]</a>
+    [% END %][% END %]
+  </p>
+  [% END %]
   [% IF !hk_day.timing_ready %]
   <div class="alert alert-warning">Start/Stop logging needs the new <code>HealthKitchen::IntakeLog</code> columns. Admin: Schema Compare → apply IntakeLog.</div>
   [% END %]
@@ -12,7 +24,7 @@
   <div class="alert alert-info">[% sg.label | html %]: you usually start at <strong>[% sg.to | html %]</strong> (last [% sg.n %] logs), set to [% sg.from | html %]. <a href="[% c.uri_for('/healthkitchen/slots') %]">Adjust</a></div>
   [% END %]
   [% FOREACH s IN hk_day.slots %]
-  <div class="card mb-2 hk-slot hk-slot-[% s.kind %][% IF s.done %] opacity-60[% END %]" data-slot="[% s.key | html %]">
+  <div class="card mb-2 hk-slot hk-slot-[% s.kind %][% IF s.done %] opacity-60[% END %]" id="hk-[% s.key | html %]" data-slot="[% s.key | html %]">
     <div class="card-body p-2">
       <strong>[% s.start %]–[% s.end %]</strong>
       [% IF s.plan_url %]<a href="[% s.plan_url %]">[% (s.title || s.label) | html %]</a>[% ELSE %][% (s.title || s.label) | html %][% END %]
@@ -22,16 +34,50 @@
       <div class="hk-slot-recipe mt-1">
         <a href="[% r.url %]">[% r.name | html %]</a>
         [% IF r.ingredients.size %]<small class="doc-muted">— [% r.ingredients.join(', ') | html %]</small>[% END %]
+        [% IF r.prep_note %]<div><strong>[% r.prep_note | html %]</strong>[% IF r.prep_url %] <a href="[% r.prep_url | html %]">Open the previous evening</a>[% END %]</div>[% END %]
+        [% IF r.id && !r.eat_only %]
         <form method="post" action="[% c.uri_for('/healthkitchen/recipe_make') %]/[% r.id %]" style="display:inline">
           <input type="hidden" name="return" value="home"><input type="hidden" name="batches" value="1">
+          <input type="hidden" name="date" value="[% hk_day.date | html %]">
           <button class="btn btn-sm btn-outline-success" type="submit">Mark made</button>
         </form>
+        [% END %]
+        [% IF hk_switch_recipes.size && r.entry_id %]
+        <form method="post" action="[% c.uri_for('/healthkitchen/slot_switch') %]" class="mt-1">
+          <input type="hidden" name="scope" value="part">
+          <input type="hidden" name="entry_id" value="[% r.entry_id | html %]">
+          <input type="hidden" name="date" value="[% hk_day.date | html %]">
+          <label>Switch</label>
+          <select name="recipe_id">[% FOREACH opt IN hk_switch_recipes %]<option value="[% opt.id | html %]"[% IF opt.id == r.id %] selected[% END %]>[% opt.name | html %]</option>[% END %]</select>
+          <button class="btn btn-sm btn-outline-secondary" type="submit">Switch</button>
+        </form>
+        [% ELSIF hk_switch_recipes.size && s.kind == 'drink' %]
+        <form method="post" action="[% c.uri_for('/healthkitchen/slot_switch') %]" class="mt-1">
+          <input type="hidden" name="scope" value="drink">
+          <input type="hidden" name="slot" value="[% s.key | html %]">
+          <input type="hidden" name="date" value="[% hk_day.date | html %]">
+          <label>Switch</label>
+          <select name="recipe_id">[% FOREACH opt IN hk_switch_recipes %]<option value="[% opt.id | html %]">[% opt.name | html %]</option>[% END %]</select>
+          <button class="btn btn-sm btn-outline-secondary" type="submit">Switch</button>
+        </form>
+        [% END %]
       </div>
       [% END %]
       [% IF !s.recipes.size && s.kind == 'meal' %]<div class="doc-muted">Nothing planned for this slot today.</div>[% END %]
+      [% IF hk_switch_recipes.size && s.kind == 'meal' && s.plan_slots.size %]
+      <form method="post" action="[% c.uri_for('/healthkitchen/slot_switch') %]" class="mt-1">
+        <input type="hidden" name="scope" value="meal">
+        <input type="hidden" name="plan_slot" value="[% s.plan_slots.0 | html %]">
+        <input type="hidden" name="date" value="[% hk_day.date | html %]">
+        <label>Switch</label>
+        <select name="recipe_id">[% FOREACH opt IN hk_switch_recipes %]<option value="[% opt.id | html %]">[% opt.name | html %]</option>[% END %]</select>
+        <button class="btn btn-sm btn-outline-secondary" type="submit">Switch meal</button>
+      </form>
+      [% END %]
       [% IF hk_day.timing_ready %]
       <form method="post" action="[% c.uri_for('/healthkitchen/slot_log') %]" class="mt-1">
         <input type="hidden" name="slot" value="[% s.key | html %]">
+        <input type="hidden" name="date" value="[% hk_day.date | html %]">
         [% IF s.recipes.size %]<input type="hidden" name="recipe_id" value="[% s.recipes.0.id %]">[% END %]
         [% IF s.started %]
         <button class="btn btn-sm btn-outline-warning" name="action" value="stop">Stop</button>
