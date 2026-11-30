@@ -1127,10 +1127,10 @@ sub available_ips :Path('available_ips') :Args(0) {
     }
 
     require Comserv::Util::Opnsense;
-    my $opnsense_cfg_file = Comserv::Util::Opnsense::secrets_path();
-    if (-f $opnsense_cfg_file) {
+    # Config comes from app_secrets via DBEncy (todo #2856), no file gate.
+    {
         try {
-            my $cfg = Comserv::Util::Opnsense::load_config();
+            my $cfg = Comserv::Util::Opnsense::load_config($c);
             if ($cfg->{host} && $cfg->{key} && $cfg->{secret}) {
                 my $base = "https://$cfg->{host}:${\($cfg->{port}||443)}/api";
                 my $auth = 'Basic ' . encode_base64("$cfg->{key}:$cfg->{secret}", '');

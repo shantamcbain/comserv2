@@ -19,59 +19,89 @@ sub _api_base_url {
 }
 
 # ---------------------------------------------------------------------------
-# Credentials live OUTSIDE the repo, in the shared Comserv secrets dir
-# ($COMSERV_SECRETS_DIR or ~/.comserv/secrets, same resolution as
-# Util/CloudflareManager.pm). The repo only carries
+# Config lives in the ency app_secrets table (todo #2856), the same store
+# Cloudflare uses: shared across servers, never in git, never in
+# ~/.comserv/secrets. The repo only carries
 # config/infrastructure/opnsense.json.example with blank key/secret.
-sub secrets_dir {
-    require File::Spec;
-    return $ENV{COMSERV_SECRETS_DIR}
-        || File::Spec->catfile($ENV{HOME} || '/root', '.comserv', 'secrets');
+# Values are plaintext in app_secrets, same as the Cloudflare rows today.
+# host/port/verify_ssl are not secrets; they share the table so every server
+# sees the same target.
+# Row names: opnsense_host, opnsense_port, opnsense_verify_ssl,
+# opnsense_api_key, opnsense_api_secret.
+my @FIELDS  = qw(host port verify_ssl key secret);
+my %IS_CRED = map { $_ => 1 } qw(key secret);
+my %DB_KEYS = map { $_ => ($IS_CRED{$_} ? "opnsense_api_$_" : "opnsense_$_") } @FIELDS;
+my %DB_DESC = (
+    host       => 'OPNsense API host (not secret)',
+    port       => 'OPNsense API port (not secret)',
+    verify_ssl => 'OPNsense verify SSL flag (not secret)',
+    key        => 'OPNsense API key',
+    secret     => 'OPNsense API secret',
+);
+sub db_keys { return {%DB_KEYS} }
+
+# Accepts a Catalyst $c (uses model DBEncy) or a DBI handle, like
+# CloudflareManager. Returns undef when no handle is available.
+sub _dbh {
+    my ($h) = @_;
+    return undef unless $h;
+    require Scalar::Util;
+    return undef unless Scalar::Util::blessed($h);
+    return $h if $h->can('prepare') && $h->can('do');
+    if ($h->can('model')) {
+        my $m = eval { $h->model('DBEncy') } or return undef;
+        my $dbh = eval { $m->storage->dbh } || eval { $m->schema->storage->dbh };
+        return $dbh;
+    }
+    return undef;
 }
 
-sub secrets_path {
-    require File::Spec;
-    return File::Spec->catfile(secrets_dir(), 'opnsense.json');
-}
-
-# Returns the config hash from the secrets file, or {} if absent/unreadable.
-# Never reads the repo-tree config/infrastructure/opnsense.json.
+# Returns the config hash from app_secrets, or {} if no DB handle / no rows.
+# No file fallback: never reads ~/.comserv/secrets or the repo tree.
 sub load_config {
-    my $path = secrets_path();
-    return {} unless -f $path;
-    my $cfg = eval {
-        open my $fh, '<', $path or die "open: $!";
-        local $/;
-        my $json = <$fh>;
-        close $fh;
-        decode_json($json);
-    };
-    return (ref $cfg eq 'HASH') ? $cfg : {};
+    my ($h) = @_;
+    my $dbh = _dbh($h) or return {};
+    my %by_db = reverse %DB_KEYS;
+    my %cfg;
+    eval {
+        my @names = sort values %DB_KEYS;
+        my $ph = join ',', ('?') x @names;
+        my $sth = $dbh->prepare("SELECT secret_key, secret_value FROM app_secrets WHERE secret_key IN ($ph)");
+        $sth->execute(@names);
+        while (my ($k, $v) = $sth->fetchrow_array) {
+            $cfg{ $by_db{$k} } = $v if exists $by_db{$k};
+        }
+        1;
+    } or return {};
+    $cfg{port} = int($cfg{port}) if defined $cfg{port} && $cfg{port} =~ /^\d+$/;
+    return \%cfg;
 }
 
-# Writes the config to the secrets file with mode 0600 (dir 0700).
-# Returns the path written; dies on failure.
+# Upserts the config into app_secrets. Blank key/secret leave the stored
+# values alone (a blank password field must not wipe the credential).
+# Dies when no DB handle is available; never writes a file.
 sub save_config {
-    my (undef, $config) = @_ == 2 ? @_ : (undef, @_);
-    require File::Path;
-    my $dir  = secrets_dir();
-    my $path = secrets_path();
-    my $old_umask = umask(077);
-    my $ok = eval {
-        File::Path::make_path($dir, { mode => 0700 }) unless -d $dir;
-        my $tmp = "$path.tmp.$$";
-        open my $fh, '>', $tmp or die "Cannot write $tmp: $!";
-        print {$fh} encode_json($config || {});
-        close $fh or die "Cannot close $tmp: $!";
-        chmod 0600, $tmp;
-        rename $tmp, $path or die "Cannot rename to $path: $!";
-        chmod 0600, $path;
-        1;
-    };
-    my $err = $@;
-    umask($old_umask);
-    die $err unless $ok;
-    return $path;
+    my ($h, $config, $who) = @_;
+    my $dbh = _dbh($h) or die "No database handle for app_secrets; OPNsense config not saved\n";
+    $config ||= {};
+    $who = (defined $who && $who =~ /^[A-Za-z0-9_.@-]{1,80}$/) ? $who : 'admin';
+    my $sth = $dbh->prepare(
+        'INSERT INTO app_secrets (secret_key, secret_value, description, updated_by)
+         VALUES (?, ?, ?, ?)
+         ON DUPLICATE KEY UPDATE secret_value = VALUES(secret_value),
+                                 description = VALUES(description),
+                                 updated_by = VALUES(updated_by)'
+    );
+    my @saved;
+    for my $f (@FIELDS) {
+        next unless exists $config->{$f};
+        my $v = $config->{$f};
+        $v = '' unless defined $v;
+        next if $IS_CRED{$f} && $v eq '';
+        $sth->execute($DB_KEYS{$f}, "$v", $DB_DESC{$f}, $who);
+        push @saved, $DB_KEYS{$f};
+    }
+    return \@saved;
 }
 
 sub new {

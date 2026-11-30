@@ -728,9 +728,9 @@ sub _dev_zerotier_access_hints {
 
 sub _load_opnsense_config {
     my ($self, $c) = @_;
-    # Credentials come from $COMSERV_SECRETS_DIR/opnsense.json
-    # (~/.comserv/secrets), never from the repo tree.
-    my $cfg = try { Comserv::Util::Opnsense::load_config() } catch {
+    # Config comes from the app_secrets table (model DBEncy), never from the
+    # repo tree or ~/.comserv/secrets (todo #2856).
+    my $cfg = try { Comserv::Util::Opnsense::load_config($c) } catch {
         $self->logging->log_with_details($c, 'error', __FILE__, __LINE__, '_load_opnsense_config',
             "Failed to load OPNsense config: $_");
         {};
@@ -740,10 +740,12 @@ sub _load_opnsense_config {
 
 sub _save_opnsense_config {
     my ($self, $c, $config) = @_;
-    # Write to the secrets dir (mode 600), never config/infrastructure/ in the
-    # repo: saving there is how the API key got committed (todo #2856).
+    # Upsert into app_secrets (model DBEncy). Never write config/infrastructure/
+    # in the repo (how the key got committed, todo #2856) or ~/.comserv/secrets.
+    # Blank key/secret fields keep the stored values.
+    my $who = ($c->can('session') && $c->session->{username}) || 'admin';
     try {
-        Comserv::Util::Opnsense::save_config($config);
+        Comserv::Util::Opnsense::save_config($c, $config, $who);
     } catch {
         $self->logging->log_with_details($c, 'error', __FILE__, __LINE__, '_save_opnsense_config',
             "Failed to save OPNsense config: $_");
