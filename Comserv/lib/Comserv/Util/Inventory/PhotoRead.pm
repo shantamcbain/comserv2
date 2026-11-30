@@ -103,6 +103,39 @@ sub valid_id { my ($self, $id) = @_; return (defined $id && $id =~ /^[a-f0-9]{24
 sub _dir  { my ($self, $site) = @_; return $self->{root} . '/' . $DIR . '/' . $self->clean_site($site) }
 sub _file { my ($self, $site, $id) = @_; return $self->_dir($site) . "/$id.json" }
 
+# Path to the stored photo of a read, or undef when it was dropped.
+# Lets a page show the picture a read came from.
+sub photo_file {
+    my ($self, $sitename, $read_id) = @_;
+    return undef unless $self->valid_id($read_id);
+    my $site = $self->clean_site($sitename);
+    return undef unless length $site;
+    my $rec = $self->_load($site, $read_id) or return undef;
+    my $p = $rec->{photo} // '';
+    return (length $p && -f $p) ? $p : undef;
+}
+
+# Newest read of one storage location that still holds its photo, for the page
+# that counts that location. -> the record hashref, or undef.
+sub latest_for_location {
+    my ($self, $c, %a) = @_;
+    my $site = $self->clean_site($a{sitename});
+    return undef unless length $site;
+    my $loc = $a{location_id};
+    return undef unless defined $loc && $loc =~ /^\d+$/;
+
+    my $best;
+    for my $f (glob($self->_dir($site) . '/*.json')) {
+        my ($id) = $f =~ m{/([a-f0-9]{24})\.json$} or next;
+        my $rec = $self->_load($site, $id) or next;
+        next unless defined $rec->{location_id} && $rec->{location_id} =~ /^\d+$/;
+        next unless $rec->{location_id} + 0 == $loc + 0;
+        next unless $rec->{photo} && -f $rec->{photo};
+        $best = $rec if !$best || (($rec->{created_at} // '') cmp ($best->{created_at} // '')) > 0;
+    }
+    return $best;
+}
+
 sub _new_id {
     my ($self) = @_;
     my $rand = '';
@@ -416,6 +449,11 @@ sub finish {
         mime       => $rec->{mime},
         prompt     => $self->prompt_for($rec->{mode}),
     );
+    # Stop may have landed while the model call was blocked. Do not overwrite it.
+    my $fresh = $self->_load($site, $id);
+    if ($fresh && ($fresh->{status} // '') eq 'cancelled') {
+        return { ok => 0, status => 'cancelled', error => 'Stopped.' };
+    }
     my $parsed = $r->{ok} ? $self->parse_text($rec->{mode}, $r->{text}) : undef;
     if ($parsed) {
         $rec->{status}   = 'ready';
@@ -480,8 +518,74 @@ sub spawn_worker {
              $self->{root}, $site, $id)
             or POSIX::_exit(1);
     }
+    # Record the pid without rewriting the whole record: the detached child may
+    # already have moved this read on (status/parsed), and a plain _load+_save
+    # would put its older copy back. Take the read lock, re-read, and write only
+    # worker_pid on the copy that is current at that moment.
+    if (my $lock = $self->_lock($site, $id)) {
+        my $rec = $self->_load($site, $id);
+        if ($rec) {
+            $rec->{worker_pid} = $pid;
+            $self->_save($site, $id, $rec);
+        }
+        close $lock;
+    }
     $self->_log($c, 'info', "spawned photo read worker pid $pid for $id");
     return $pid;
+}
+
+# Stop a read that is still in progress. Marks the record cancelled and kills
+# the worker so a late vision result cannot overwrite that. A finished read is
+# left as it is.
+sub cancel {
+    my ($self, $c, %a) = @_;
+    my $site = $self->clean_site($a{sitename});
+    my $rec = $self->_load($site, $a{read_id});
+    return _fail(404, 'not_found', 'Photo read not found.') unless $self->_owned($rec, %a, sitename => $site);
+    my $status = $rec->{status} // '';
+    if ($status ne 'reading') {
+        return { ok => 1, read_id => $rec->{read_id}, status => $status };
+    }
+    $rec->{status} = 'cancelled';
+    $rec->{error}  = 'Stopped.';
+    $self->_save($site, $rec->{read_id}, $rec);
+    $self->_stop_worker($rec->{read_id}, $rec->{worker_pid});
+    $self->_log($c, 'info', "photo read $rec->{read_id} stopped");
+    return { ok => 1, read_id => $rec->{read_id}, status => 'cancelled' };
+}
+
+# Kill only a worker whose command line contains this read id.
+sub _stop_worker {
+    my ($self, $id, $pid) = @_;
+    return unless $self->valid_id($id);
+    my %pids;
+    $pids{$pid} = 1 if defined $pid && $pid =~ /^\d+$/ && $pid > 1;
+    if (opendir my $dh, '/proc') {
+        while (my $p = readdir $dh) {
+            next unless $p =~ /^\d+$/ && $p > 1 && $p != $$;
+            my $cmd = $self->_cmdline($p) // next;
+            $pids{$p} = 1 if $cmd =~ /\Q$id\E/ && $cmd =~ /PhotoRead/;
+        }
+        closedir $dh;
+    }
+    for my $p (keys %pids) {
+        my $cmd = $self->_cmdline($p) // next;
+        next unless $cmd =~ /\Q$id\E/ && $cmd =~ /PhotoRead/;
+        kill 'TERM', $p;
+    }
+    return;
+}
+
+sub _cmdline {
+    my ($self, $pid) = @_;
+    return undef unless $pid =~ /^\d+$/;
+    open my $fh, '<', "/proc/$pid/cmdline" or return undef;
+    local $/;
+    my $cmd = <$fh>;
+    close $fh;
+    return undef unless defined $cmd && length $cmd;
+    $cmd =~ s/\0/ /g;
+    return $cmd;
 }
 
 # ---------------------------------------------------------------- reparse (text only)

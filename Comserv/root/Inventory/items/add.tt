@@ -5,7 +5,7 @@
 
 [% IF error_msg %]<p class="error">[% error_msg %]</p>[% END %]
 
-<form method="POST" action="/Inventory/item/add[% IF is_popup %]?popup=1[% END %]">
+<form method="POST" action="/Inventory/item/add[% IF is_popup %]?popup=1[% END %]" enctype="multipart/form-data">
   <table>
     <tr>
       <th><label for="sku">SKU *</label></th>
@@ -108,10 +108,10 @@
       </td>
     </tr>
     <tr>
-      <th><label for="image_path">Image / Visual</label></th>
+      <th><label for="item-photo">Picture</label></th>
       <td>
-        <input type="text" id="image_path" name="image_path" maxlength="500" placeholder="http://... or /data/nfs/... (leave blank to capture)">
-        <small>External URL for universal items (e.g. can of beans) or NFS path after capture. Use camera below for specific photo (optional — only if you want to keep the picture).</small>
+        <input type="file" id="item-photo" name="photo" accept="image/*">
+        <small>Optional. Saved onto this item. The item page shows it after you save.</small>
       </td>
     </tr>
     <tr>
@@ -128,11 +128,7 @@
         <small> (camera scan will help set this)</small>
       </td>
     </tr>
-    <tr>
-      <th><label for="image_path">Image / Photo Path</label></th>
-      <td><input type="text" id="image_path" name="image_path" maxlength="500" placeholder="NFS path or https://...">
-          <small>Optional visual. <strong>On ZeroTier (no HTTPS):</strong> Use your phone's camera app to take the photo, then upload it via File Manager to get an NFS path (e.g. /data/nfs/inventory/xxx.jpg). Paste that path here. External URLs also work for common items.</small></td>
-    </tr>
+
     <tr>
       <th><label for="reorder_point">Reorder Point</label></th>
       <td><input type="number" id="reorder_point" name="reorder_point" value="0" min="0"></td>
