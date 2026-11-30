@@ -103,7 +103,7 @@
     <tr>
       <td style="padding:2px 14px 2px 0;color:#475569;vertical-align:top">Count</td>
       <td>
-        <a href="[% c.uri_for('/Inventory/consignment/count/review', [ source_count.id ]) %]"># [% source_count.id %]</a>
+        <a href="[% c.uri_for('/Inventory/consignment/count/review', source_count.id) %]"># [% source_count.id %]</a>
         [% IF source_count.counted_at %]<span style="color:#64748b">· read [% source_count.counted_at %]</span>[% END %]
         [% IF source_count.applied_at %]<span style="color:#64748b">· applied [% source_count.applied_at %]</span>[% END %]
       </td>
@@ -119,7 +119,7 @@
     <tr>
       <td style="padding:2px 14px 2px 0;color:#475569;vertical-align:top">Invoice</td>
       <td>
-        <a href="[% c.uri_for('/Inventory/sales/view', [ invoice.id ]) %]">[% invoice.invoice_number | html %]</a>
+        <a href="[% c.uri_for('/Inventory/sales/view', invoice.id) %]">[% invoice.invoice_number | html %]</a>
         <span style="color:#64748b">· [% invoice.total_amount %] · [% invoice.status | html %]</span>
         <span style="color:#64748b">— the sale this batch replaces</span>
       </td>

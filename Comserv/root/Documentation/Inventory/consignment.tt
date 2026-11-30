@@ -4,16 +4,16 @@
     roles = "admin"
     TemplateType = "Documentation"
     category = "Inventory"
-    page_version = "1.00"
-    last_updated = "2026-04-17"
+    page_version = "1.01"
+    last_updated = "2026-11-30"
     site_specific = "false"
 %]
-[% PageVersion = 'Documentation/Inventory/consignment.tt v1.00 2026-04-17' %]
+[% PageVersion = 'Documentation/Inventory/consignment.tt v1.01 2026-11-30' %]
 [% IF c.session.debug_mode == 1 %][% PageVersion %][% END %]
 
 <div class="container">
     <h1 style="color:var(--text-color);font-family:var(--header-font)">Consignment Tracking</h1>
-    <div class="last-updated" style="color:var(--text-muted-color);font-size:var(--font-size-small)">Last Updated: 2026-04-17 | Version: 1.00 | Audience: Administrators &amp; Accounting</div>
+    <div class="last-updated" style="color:var(--text-muted-color);font-size:var(--font-size-small)">Last Updated: 2026-11-30 | Version: 1.01 | Audience: Administrators &amp; Accounting</div>
 
     <div id="toc" class="row" style="margin:var(--spacing-large) 0;background-color:var(--card-bg, rgba(255,255,255,0.15));padding:var(--spacing-medium);border-left:4px solid var(--primary-color);border-radius:4px">
         <div class="col-100">
@@ -26,6 +26,7 @@
                 <a href="#viewing"    style="color:var(--link-color);text-decoration:none;padding:4px 8px;border-radius:3px;background-color:var(--secondary-color);display:inline-block">Viewing a Consignment</a>
                 <a href="#settling"   style="color:var(--link-color);text-decoration:none;padding:4px 8px;border-radius:3px;background-color:var(--secondary-color);display:inline-block">Settlement</a>
                 <a href="#gl"         style="color:var(--link-color);text-decoration:none;padding:4px 8px;border-radius:3px;background-color:var(--secondary-color);display:inline-block">GL Entry</a>
+                <a href="#count"      style="color:var(--link-color);text-decoration:none;padding:4px 8px;border-radius:3px;background-color:var(--secondary-color);display:inline-block">Counting a Container</a>
                 <a href="#replace"    style="color:var(--link-color);text-decoration:none;padding:4px 8px;border-radius:3px;background-color:var(--secondary-color);display:inline-block">Replacement After a Sale</a>
                 <a href="#troubleshoot" style="color:var(--link-color);text-decoration:none;padding:4px 8px;border-radius:3px;background-color:var(--secondary-color);display:inline-block">Troubleshooting</a>
             </div>
@@ -178,9 +179,109 @@
         </div>
     </div>
 
+    <div id="count" class="row">
+        <div class="col-100">
+            <h2 style="color:var(--text-color);font-family:var(--header-font)">8. Counting a Container</h2>
+            <p style="color:var(--text-color);font-family:var(--body-font)">
+                A container is counted <strong>by colour</strong>, not by item. Each placement carries the
+                colours in use (for the Co-op sprouting lids: blue, yellow, red, green) and the
+                <strong>maintained number</strong> for each of them. A count is compared with those numbers,
+                and applying it turns the difference into stock, an invoice and a top-up.
+            </p>
+            <p style="color:var(--text-color);font-family:var(--body-font)">
+                This is deliberately not the stock quantity: the books hold one number per item per location,
+                while the container is maintained colour by colour so that a missing blue is visible even when
+                a surplus green keeps the total level.
+            </p>
+
+            <h3 style="color:var(--text-color);font-family:var(--header-font)">8.1 Open the count</h3>
+            <ol style="color:var(--text-color);font-family:var(--body-font)">
+                <li>Go to <a href="/Inventory/consignment" style="color:var(--link-color)">/Inventory/consignment</a></li>
+                <li>On the container you want, click <strong>Count &lt;container name&gt;</strong></li>
+            </ol>
+            <p style="color:var(--text-color);font-family:var(--body-font)">
+                The page has three parts: the <em>Latest picture</em> of that location, the
+                <em>Maintained numbers</em> card, and the count history with a thumbnail of each photo.
+            </p>
+
+            <h3 style="color:var(--text-color);font-family:var(--header-font)">8.2 Check the maintained numbers first</h3>
+            <p style="color:var(--text-color);font-family:var(--body-font)">
+                Enter one number per colour and press <strong>Save maintained numbers</strong>. These are the
+                figures every future count is measured against — not the stock on hand, and not the previous
+                photo. A colour with <code>0</code> here is normal and useful: it means that colour is meant to
+                be absent, so a lid of it turning up shows as a change.
+            </p>
+
+            <h3 style="color:var(--text-color);font-family:var(--header-font)">8.3 Give the count</h3>
+            <p style="color:var(--text-color);font-family:var(--body-font)">Two ways in, both landing on the same review screen:</p>
+            <ul style="color:var(--text-color);font-family:var(--body-font)">
+                <li><strong>From a picture</strong> — photograph the container, then press
+                    <strong>Count this picture</strong>. The read runs in the background; when it finishes the
+                    review screen opens.</li>
+                <li><strong>By typing</strong> — write the colours in the text box, e.g.
+                    <code>0 blue, 2 yellow, 2 red, 3 green</code>.</li>
+            </ul>
+            <p style="color:var(--text-color);font-family:var(--body-font)">
+                An unedited AI read is a <strong>draft, not a fact</strong>. The review screen shows the picture
+                the read came from and the text it produced. Check every colour against the photo and correct
+                the text. Two signals mean "check all four colours by hand": a confidence below about
+                <code>0.5</code>, and any note saying the model returned a total instead of listing each lid —
+                the reading model is only trusted when it enumerates the lids, and its own sums are routinely
+                short when lids overlap.
+            </p>
+
+            <h3 style="color:var(--text-color);font-family:var(--header-font)">8.4 What the figures mean</h3>
+            <table style="width:100%;border-collapse:collapse;font-family:var(--body-font);font-size:var(--font-size-small)">
+                <thead>
+                    <tr style="background-color:var(--table-header-bg)">
+                        <th style="border:1px solid var(--border-color);padding:6px 10px;color:var(--text-color)">Counted vs maintained</th>
+                        <th style="border:1px solid var(--border-color);padding:6px 10px;color:var(--text-color)">Meaning</th>
+                        <th style="border:1px solid var(--border-color);padding:6px 10px;color:var(--text-color)">What apply does</th>
+                    </tr>
+                </thead>
+                <tbody style="color:var(--text-color)">
+                    <tr>
+                        <td style="border:1px solid var(--border-color);padding:6px 10px">Fewer than maintained</td>
+                        <td style="border:1px solid var(--border-color);padding:6px 10px">Those units sold</td>
+                        <td style="border:1px solid var(--border-color);padding:6px 10px">Billed on a draft invoice at retail less the partner's commission, and queued back as the replacement quantity</td>
+                    </tr>
+                    <tr>
+                        <td style="border:1px solid var(--border-color);padding:6px 10px">Equal</td>
+                        <td style="border:1px solid var(--border-color);padding:6px 10px">Nothing moved</td>
+                        <td style="border:1px solid var(--border-color);padding:6px 10px">Nothing billed, nothing replaced</td>
+                    </tr>
+                    <tr>
+                        <td style="border:1px solid var(--border-color);padding:6px 10px">More than maintained</td>
+                        <td style="border:1px solid var(--border-color);padding:6px 10px">Surplus standing in the container</td>
+                        <td style="border:1px solid var(--border-color);padding:6px 10px">Not invoiced and not replaced; it still moves the total stock figure</td>
+                    </tr>
+                </tbody>
+            </table>
+
+            <h3 style="color:var(--text-color);font-family:var(--header-font)">8.5 Worked example</h3>
+            <p style="color:var(--text-color);font-family:var(--body-font)">
+                Co-op sprouting lids, count #15 on 2026-11-30. Maintained: 2 of each colour. Counted:
+                <code>0 blue, 2 yellow, 2 red, 3 green</code>.
+            </p>
+            <ul style="color:var(--text-color);font-family:var(--body-font)">
+                <li>blue −2 → sold, billed</li>
+                <li>yellow 0 and red 0 → nothing</li>
+                <li>green +1 → surplus, no invoice, no replacement</li>
+                <li>stock on hand 8 → 7, with a <code>count_adjust</code> transaction for −1</li>
+                <li>invoice <code>INV-3D-0002</code>, $3.57: 2 × $2.55 sale less 30% Co-op commission ($1.53)</li>
+                <li>replacement consignment <code>REPL-3D-15</code>, 2 blue owed, plus a print job for 2</li>
+            </ul>
+            <p style="color:var(--text-color);font-family:var(--body-font)">
+                The photo is deleted the moment the count is applied; the verified text is kept as the record of
+                what was standing there.
+            </p>
+            <p style="text-align:right"><a href="#toc" style="color:var(--link-color);font-size:var(--font-size-small)">↑ Back to Top</a></p>
+        </div>
+    </div>
+
     <div id="replace" class="row">
         <div class="col-100">
-            <h2 style="color:var(--text-color);font-family:var(--header-font)">8. Replacement After a Sale</h2>
+            <h2 style="color:var(--text-color);font-family:var(--header-font)">9. Replacement After a Sale</h2>
             <p style="color:var(--text-color);font-family:var(--body-font)">
                 Stock sits with the partner free of charge until it sells. When it sells you bill it
                 and then put it back, so the partner's container stays full and they never lose a
@@ -221,7 +322,7 @@
 
     <div id="troubleshoot" class="row">
         <div class="col-100">
-            <h2 style="color:var(--text-color);font-family:var(--header-font)">9. Troubleshooting</h2>
+            <h2 style="color:var(--text-color);font-family:var(--header-font)">10. Troubleshooting</h2>
             <table style="width:100%;border-collapse:collapse;font-family:var(--body-font);font-size:var(--font-size-small)">
                 <thead>
                     <tr style="background-color:var(--table-header-bg)">
