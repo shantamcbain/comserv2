@@ -28,11 +28,17 @@ sub new {
     my ($class, %args) = @_;
     # Engine settings and defaults (model, timeout, keep_alive, cpu_retry, grok...)
     # come from Comserv::Util::VisionRead; these four keep the count's behaviour.
+    # Model choice measured 2026-11-30 on the real co-op photo: the 7B encoder needs
+    # ~4.9 GiB and this 8 GB GPU is shared with the desktop, so it is only half
+    # resident and dies mid-encode with a bare "unexpected EOF". The 3B fits whole,
+    # so it leads and the 7B is the fallback rather than the other way round.
     return Comserv::Util::VisionRead::new($class,
-        num_predict   => 300,
-        system_prompt => 'You count physical objects in photos and reply with JSON only.',
-        tmp_prefix    => 'consignment_count',
-        log_tag       => 'ConsignmentCountVision',
+        model          => 'qwen2.5vl:3b',
+        fallback_model => 'qwen2.5vl:7b',
+        num_predict    => 500,
+        system_prompt  => 'You count physical objects in photos and reply with JSON only.',
+        tmp_prefix     => 'consignment_count',
+        log_tag        => 'ConsignmentCountVision',
         %args,
     );
 }
@@ -93,14 +99,39 @@ sub analyse {
     }
 
     my $raw_text = format_text($counts, $colours);
+
+    # A tally the model summed itself is the unreliable case. Measured on the real
+    # co-op photo (2026-11-30): the 7B said "1 red, 2 green" where there were 2 red and
+    # 3 green, and the 3B said one of each. Only an enumerated list is counted by us,
+    # so when the model skipped the list the screen must say "guess", not 0.8.
+    my $confidence = $res->{confidence};
+    my $notes      = $res->{notes} // '';
+    unless (_enumerated($res->{text})) {
+        $confidence = 0.3 if !defined $confidence || $confidence > 0.3;
+        $notes = join(' ', grep { length } $notes,
+            'The model returned a total instead of listing each lid, so treat this as a guess and check every colour.');
+    }
+
     return {
         ok         => 1,
         counts     => $counts,
         raw_text   => $raw_text,
-        confidence => $res->{confidence},
+        confidence => $confidence,
         engine     => $res->{engine},
-        notes      => $res->{notes} // '',
+        notes      => $notes,
     };
+}
+
+# Did the model actually enumerate the lids, or just hand back a total?
+sub _enumerated {
+    my $text = ref $_[0] ? $_[1] : $_[0];   # callable as a method or a plain sub
+    return 0 unless defined $text && length $text;
+    my ($json) = $text =~ /(\{.*\})/s;
+    return 0 unless $json;
+    my $d = eval { decode_json($json) };
+    return 0 unless ref $d eq 'HASH';
+    my $items = $d->{items};
+    return (ref $items eq 'ARRAY' && @$items) ? 1 : 0;
 }
 
 # Re-parse edited text from the verify screen (no model involved).
@@ -121,22 +152,27 @@ sub _build_prompt {
     # NOTE: never put the maintained quantities in the prompt. Measured 2026-11-05:
     # with the target in context the model echoed it back ("2 red, 2 green" on a photo
     # holding 1 red and no green). The target belongs on the verify screen, not here.
+    #
+    # Ask for an ENUMERATION, one entry per lid, and let _extract_counts tally it. A
+    # small VL model's own sum is the weak step: on the co-op photo (2026-11-30) a 7B
+    # counted "1 red, 2 green" where there were 2 red and 3 green, while listing the
+    # lids correctly is a task it does not have to add up.
     return <<"END";
 You are counting the physical contents of $where. The items are $item.
 
-Count how many items of EACH colour are visible: $colours.
-Look carefully, including items partly hidden behind other items.
+Look at the photo and list EVERY coloured lid you can see, one JSON entry per lid, with its colour. The colours in use are: $colours.
 
 Rules:
-- Count only the COLOURED lids that are standing/lying in the container.
+- One entry per lid. Ten lids means ten entries. Never summarise.
+- Count only the COLOURED lids that are standing or lying in the container.
 - Ignore white or bare-metal mesh lids, and ignore anything still sealed inside plastic packaging.
-- Count only items you can actually see; never guess to match a tidy quantity.
-- A colour with no visible item MUST still be reported with 0.
-- If the photo is unclear, give your best count and a low confidence.
+- Never guess a lid you cannot see, and never add entries to reach a tidy quantity.
+- If part of a lid is hidden behind another lid, it still counts as one lid.
+- If the photo is unclear, list what you can and give a low confidence.
 
 Reply with JSON only, exactly this shape:
-{"counts":{"blue":0,"yellow":0,"red":0,"green":0},"confidence":0.0,"notes":"short reason"}
-Use the colour names given above as the keys. No prose outside the JSON.
+{"items":[{"colour":"red"},{"colour":"blue"}],"counts":{"blue":0,"yellow":0,"red":0,"green":0},"confidence":0.0,"notes":"short reason"}
+Use the colour names given above as the keys, spelled identically. counts is your own tally of items and may be left empty. No prose outside the JSON.
 END
 }
 

@@ -9,41 +9,57 @@ use warnings;
 use File::Path qw(make_path);
 use File::Copy qw(copy);
 use Comserv::Util::Logging;
+use Comserv::Util::NfsPath;
 
 my $MAX_BYTES = 8 * 1024 * 1024;
+my $NFS_SUBDIR = 'inventory-images';
 
 sub logging { Comserv::Util::Logging->instance }
+
+# $level: expected user mistakes are 'warn'; unexpected failures stay 'error'.
+sub _reject {
+    my ($class, $c, $status, $code, $error, $detail, $level) = @_;
+    $level = 'error' unless defined $level && $level ne '';
+    my $msg = "photo upload rejected code=$code: $error";
+    $msg .= " ($detail)" if defined $detail && $detail ne '';
+    $class->logging->log_with_details($c, $level, __FILE__, __LINE__, 'save', $msg);
+    return { ok => 0, status => $status, code => $code, error => $error };
+}
 
 sub save {
     my ($class, $c, $upload, $sitename, $item_id) = @_;
     unless ($upload) {
-        return { ok => 0, status => 400, code => 'no_file', error => 'No photo uploaded.' };
+        return $class->_reject($c, 400, 'no_file', 'No photo uploaded.');
     }
     my $size = eval { $upload->size };
     $size = 0 unless defined $size && $size =~ /^\d+$/;
     if ($size > $MAX_BYTES) {
-        return { ok => 0, status => 400, code => 'too_large', error => 'Photo is larger than 8 MB.' };
+        return $class->_reject($c, 400, 'too_large', 'Photo is larger than 8 MB.', "size=$size", 'warn');
     }
     my $client = eval { $upload->filename } // '';
     my ($ext) = $client =~ /\.([A-Za-z0-9]+)\z/;
     $ext = lc($ext // '');
     $ext = 'jpg' if $ext eq 'jpeg';
     unless ($ext eq 'jpg' || $ext eq 'png' || $ext eq 'webp') {
-        return { ok => 0, status => 400, code => 'bad_type', error => 'Photo must be jpg, png, or webp.' };
+        return $class->_reject($c, 400, 'bad_type', 'Photo must be jpg, png, or webp.', "filename=$client", 'warn');
     }
 
     my $src = eval { $upload->tempname } // '';
     my $magic = _sniff($src);
     unless ($magic && $magic eq $ext) {
-        return { ok => 0, status => 400, code => 'bad_type', error => 'Photo contents do not match the file type.' };
+        return $class->_reject($c, 400, 'bad_type', 'Photo contents do not match the file type.',
+            "filename=$client ext=$ext sniffed=" . ($magic // 'none'), 'warn');
     }
 
     my $site = _safe_site($sitename);
     unless ($site) {
-        return { ok => 0, status => 400, code => 'bad_type', error => 'Site name cannot be used in a file path.' };
+        return $class->_reject($c, 400, 'bad_site', 'Site name cannot be used in a file path.',
+            'sitename=' . ($sitename // ''));
     }
-    unless (defined $item_id && $item_id =~ /^\d+$/) {
-        return { ok => 0, status => 404, code => 'item_not_found', error => 'Item not found.' };
+    unless (defined $item_id && $item_id =~ /^\d+$/ && $item_id > 0) {
+        return $class->_reject($c, 400, 'item_id_required',
+            'Item id is required. Open the item, then send the photo with that id.',
+            'item_id=' . ($item_id // ''));
     }
 
     my $schema = eval { $c->model('DBEncy') };
@@ -56,7 +72,8 @@ sub save {
         return { ok => 0, status => 500, code => 'item_not_found', error => 'Item lookup failed.' };
     }
     unless ($item && ($item->sitename // '') eq $sitename) {
-        return { ok => 0, status => 404, code => 'item_not_found', error => 'Item not found.' };
+        return $class->_reject($c, 404, 'item_not_found', 'Item not found.',
+            "id=$item_id site=$sitename item_site=" . (eval { $item ? $item->sitename : 'none' } // 'none'));
     }
 
     my $root = _static_root($c);
@@ -79,7 +96,7 @@ sub save {
             "Could not shrink photo for item $item_id");
         return { ok => 0, status => 500, code => 'shrink_failed', error => 'Could not shrink the photo.' };
     }
-    my $file = $item_id . '-' . time() . '.jpg';
+    my $file = $class->_versioned_name($item, $dir);
     my $dest = "$dir/$file";
     my $copied = eval { copy($shrunk, $dest) };
     unlink $shrunk;
@@ -91,7 +108,7 @@ sub save {
     my $bytes = -s $dest;
     if ($bytes > $MAX_BYTES) {
         unlink $dest;
-        return { ok => 0, status => 400, code => 'too_large', error => 'Photo is larger than 8 MB.' };
+        return $class->_reject($c, 400, 'too_large', 'Photo is larger than 8 MB.', "stored=$bytes");
     }
 
     my $image_path = "/static/inventory_images/$site/$file";
@@ -105,13 +122,66 @@ sub save {
             "image_path update failed for item $item_id: $@");
         return { ok => 0, status => 500, code => 'item_not_found', error => 'Could not save the image path.' };
     }
+    # NFS mirror of the same jpg. Resolve the root through NfsPath instead of
+    # assuming /data/nfs; the copy is best-effort, so its real errno is captured
+    # at the failing call (make_path/copy/-f each clobber $!).
+    my $nfs_root = eval { Comserv::Util::NfsPath->new->get_nfs_root } // '';
+    my $nfs_err = '';
+    my $nfs = '';
+    if ($nfs_root eq '') {
+        $nfs_err = 'nfs root unavailable: ' . ($@ || 'NfsPath returned no root');
+    } elsif ($nfs_root eq $root) {
+        $nfs_err = "nfs root equals local static root ($root); mirror skipped";
+    } else {
+        my $nfs_dir = "$nfs_root/$NFS_SUBDIR/$site";
+        $nfs = "$nfs_dir/$file";
+        if (-d $nfs_dir) {
+            # nothing to create
+        } else {
+            eval { make_path($nfs_dir) };
+            $nfs_err = "make_path $nfs_dir: " . ($@ || $! || 'unknown error') unless -d $nfs_dir;
+        }
+        if ($nfs_err eq '') {
+            copy($dest, $nfs) or $nfs_err = "copy $dest -> $nfs: $!";
+        }
+        if ($nfs_err eq '' && !-f $nfs) {
+            $nfs_err = "copy $dest -> $nfs: destination missing after copy";
+        }
+    }
+    my $nfs_ok = $nfs_err eq '';
+    $class->logging->log_with_details($c, $nfs_ok ? 'info' : 'warn', __FILE__, __LINE__, 'save',
+        "photo stored item=$item_id path=$image_path file=$dest bytes=$bytes"
+        . ($nfs_ok ? " nfs=$nfs" : " nfs_copy_failed: $nfs_err"));
     return {
         ok           => 1,
         item_id      => 0 + $item->id,
         image_path   => $image_path,
         bytes        => 0 + ($bytes // 0),
+        file         => $file,
         content_type => $ctype,
     };
+}
+
+# Item name, then a version number. Sprouting Lid Mason Small Mesh -> Sprouting-Lid-Mason-Small-Mesh-1.jpg
+sub _versioned_name {
+    my ($class, $item, $dir) = @_;
+    my $raw = $item->name;
+    $raw = $item->sku if !defined $raw || $raw !~ /\S/;
+    $raw = 'item-' . $item->id if !defined $raw || $raw !~ /\S/;
+    $raw =~ s/[^A-Za-z0-9]+/-/g;
+    $raw =~ s/^-+|-+$//g;
+    $raw = 'item-' . $item->id if $raw eq '';
+    $raw = substr($raw, 0, 60);
+    my $n = 0;
+    if (opendir my $dh, $dir) {
+        while (my $ent = readdir $dh) {
+            $n = $1 if $ent =~ /^\Q$raw\E-(\d+)\.jpg\z/i && $1 > $n;
+        }
+        closedir $dh;
+    }
+    my $file = $raw . '-' . (++$n) . '.jpg';
+    $file = $raw . '-' . (++$n) . '.jpg' while -e "$dir/$file";
+    return $file;
 }
 
 # Long edge at most 1024 px, JPEG. Returns a temp path the caller must unlink.

@@ -80,11 +80,42 @@
         }
         var current = null;
         var locs = [];
+        var stopped = false;
+        var timer = null;
+        function stopRead() {
+            if (stopped) return;
+            stopped = true;
+            if (timer) clearTimeout(timer);
+            k.say('Stopping...');
+            api('/api/app/photo/cancel', { read_id: readId }).then(function (d) {
+                k.say((d && d.success) ? 'Stopped. Pick another photo.' : ((d && d.error) || 'Could not stop the read'), d && d.success ? 0 : 1);
+            }).catch(function (e) { k.say('Network error: ' + e, 1); });
+        }
         function poll() {
+            if (stopped) return;
             api('/api/app/photo/read/' + readId).then(function (d) {
+                if (stopped) return;
                 if (!d.success) { k.say(d.error || 'Read failed', 1); return; }
                 current = d;
-                if (d.status === 'reading') { k.say('Reading the photo... (a cold model can take a few minutes)'); setTimeout(poll, 4000); return; }
+                if (d.status === 'reading') {
+                    k.say('Reading the photo... (a cold model can take a few minutes)');
+                    if (!k.box.querySelector('.pc-stop')) {
+                        var b = document.createElement('button');
+                        b.type = 'button';
+                        b.className = 'pc-stop';
+                        b.textContent = 'Stop';
+                        b.style.marginLeft = '8px';
+                        b.onclick = stopRead;
+                        var st = k.box.querySelector('.pc-status');
+                        if (st && st.parentNode) st.parentNode.insertBefore(b, st.nextSibling);
+                        else k.box.appendChild(b);
+                    }
+                    timer = setTimeout(poll, 4000);
+                    return;
+                }
+                var stopBtn = k.box.querySelector('.pc-stop');
+                if (stopBtn) stopBtn.remove();
+                if (d.status === 'cancelled') { k.say('Stopped. Pick another photo.'); return; }
                 if (d.mode !== 'invoice' && (!d.locations || !d.locations.length)) {
                     api('/api/inventory/locations').then(function (g) { if (g && g.locations) { d.locations = g.locations; locs = g.locations; } render(d); },
                                                           function () { render(d); });
@@ -329,11 +360,13 @@
                     r.reads.map(function (x) {
                         return '<tr data-id="' + x.read_id + '" data-site="' + esc(x.sitename) + '"><td>' + esc(x.created_at) + '</td><td>' + esc(x.sitename) + '</td><td>' + esc(x.username) +
                             '</td><td>' + esc(x.mode) + '</td><td>' + esc(x.status) + '</td><td>' + (x.has_photo ? 'kept' : '-') + '</td><td>' +
+                            (x.status === 'reading' ? '<button class="rl-stop">Stop</button> ' : '') +
                             (x.has_photo ? '<button class="rl-rerun">Re-run</button> <button class="rl-del">Delete photo</button>' : '') + '</td></tr>';
                     }).join('') + '</table>';
                 k.body.querySelectorAll('tr[data-id]').forEach(function (tr) {
                     var b = { read_id: tr.dataset.id, sitename: tr.dataset.site };
-                    var rr = tr.querySelector('.rl-rerun'), dl = tr.querySelector('.rl-del');
+                    var rr = tr.querySelector('.rl-rerun'), dl = tr.querySelector('.rl-del'), sp = tr.querySelector('.rl-stop');
+                    if (sp) sp.onclick = function () { api('/api/app/photo/cancel', b).then(function (r2) { k.say(r2.success ? 'Stopped ' + b.read_id : (r2.error || 'Could not stop'), !r2.success); load(); }); };
                     if (rr) rr.onclick = function () { api('/api/app/photo/rerun', b).then(function (r2) { k.say(r2.success ? 'Re-reading ' + b.read_id : r2.error, !r2.success); load(); }); };
                     if (dl) dl.onclick = function () { if (window.confirm('Delete this photo?')) api('/api/app/photo/delete', b).then(function () { load(); }); };
                 });

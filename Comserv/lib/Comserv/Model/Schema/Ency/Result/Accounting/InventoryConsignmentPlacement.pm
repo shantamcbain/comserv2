@@ -2,6 +2,7 @@ package Comserv::Model::Schema::Ency::Result::Accounting::InventoryConsignmentPl
 use strict;
 use warnings;
 use base 'DBIx::Class::Core';
+use JSON qw(decode_json encode_json);
 
 # A consignment PLACEMENT: one partner's stock of one item standing in one
 # storage location (e.g. Monashee Community Co-op / Sprouting Lid / "Co-op
@@ -124,7 +125,7 @@ sub target_map {
     my ($self) = @_;
     my $raw = $self->target_counts // '';
     return {} unless length $raw;
-    my $decoded = eval { require JSON; JSON::decode_json($raw) };
+    my $decoded = eval { decode_json($raw) };
     return (ref $decoded eq 'HASH') ? $decoded : {};
 }
 
@@ -139,6 +140,42 @@ sub colour_list {
     my @from_csv = grep { length } split /\s*,\s*/, ($self->colours // '');
     return @from_csv if @from_csv;
     return sort keys %{ $self->target_map };
+}
+
+# Save the maintained quantity of each colour for this item in this container.
+# $colours and $qtys are parallel lists from the count-page form. A zero is
+# kept, so a missing colour still shows as a change against the next count.
+# Returns 1, or 0 when no colour was given. Dies if the row will not update.
+sub set_maintained {
+    my ($self, $colours, $qtys, $new_colour, $new_qty) = @_;
+    $colours = [] unless ref $colours eq 'ARRAY';
+    $qtys    = [] unless ref $qtys eq 'ARRAY';
+    require Comserv::Util::ConsignmentCount;
+
+    my (@order, %seen, %qty);
+    for my $i (0 .. $#$colours) {
+        my $colour = Comserv::Util::ConsignmentCount::normalise_colour($colours->[$i]);
+        next unless length $colour;
+        next if $seen{$colour}++;
+        my $n = $qtys->[$i];
+        $n = 0 unless defined $n && $n =~ /^\d+$/;
+        push @order, $colour;
+        $qty{$colour} = $n + 0;
+    }
+    my $extra = Comserv::Util::ConsignmentCount::normalise_colour($new_colour);
+    if (length $extra && !$seen{$extra}) {
+        my $n = $new_qty;
+        $n = 0 unless defined $n && $n =~ /^\d+$/;
+        push @order, $extra;
+        $qty{$extra} = $n + 0;
+    }
+    return 0 unless @order;
+
+    $self->update({
+        colours       => join(',', @order),
+        target_counts => encode_json({ map { $_ => $qty{$_} } @order }),
+    });
+    return 1;
 }
 
 # Effective commission: placement override, else the partner's rate.

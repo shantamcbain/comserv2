@@ -1,4 +1,4 @@
-[% PageVersion = 'root/Inventory/consignment/count.tt,v 1.02 2026/11/06 shanta Exp shanta ' %]
+[% PageVersion = 'root/Inventory/consignment/count.tt,v 1.07 2026/11/29 shanta Exp shanta ' %]
 [% IF debug_mode == 1 %][% PageVersion %][% END %]
 <div class="app-container">
 <div class="content-container">
@@ -19,9 +19,92 @@
     &nbsp;·&nbsp; <strong>Location:</strong> # [% loc.id %]
   </div>
   <div><strong>Maintained here:</strong>
-    [% FOREACH c IN colours %][% c | html %] [% target.$c || 0 %][% UNLESS loop.last %] &nbsp;·&nbsp; [% END %][% END %]
+    [% FOREACH col IN colours %][% col | html %] [% target.$col || 0 %][% UNLESS loop.last %] &nbsp;·&nbsp; [% END %][% END %]
     &nbsp;(total [% total_target %])
   </div>
+</div>
+
+[% IF latest_photo %]
+[% IF latest_photo.kind == 'read' %]
+[% photo_url = c.uri_for('/Inventory/consignment/count/photo-read', latest_photo.id) %]
+[% ELSE %]
+[% photo_url = c.uri_for('/Inventory/consignment/count/photo', latest_photo.id) %]
+[% END %]
+<div class="card" style="border:1px solid var(--border-color);border-radius:4px;padding:12px;margin-bottom:1em;background:var(--bg-color,#fff)">
+  <h3 style="margin-top:0;color:var(--text-color)">Latest picture</h3>
+  <p style="color:var(--text-color);font-size:var(--font-size-small);margin-top:0">
+    [% IF latest_photo.kind == 'read' %]
+      Photo read [% latest_photo.id %] · taken [% latest_photo.at | html %]
+    [% ELSE %]
+      Count #[% latest_photo.id %] · read [% latest_photo.at | html %]
+    [% END %]
+    [% IF latest_photo.engine %] by [% latest_photo.engine | html %][% END %]
+    [% IF latest_photo.status %] · status [% latest_photo.status | html %][% END %].
+    This is the most recent photo still held for this container.
+    [% IF latest_photo.kind == 'count' %]It is deleted when that count is applied.[% END %]
+  </p>
+  <a href="[% photo_url %]" target="_blank" rel="noopener">
+    <img src="[% photo_url %]"
+         alt="The container as photographed for [% IF latest_photo.kind == 'read' %]photo read[% ELSE %]count[% END %] [% latest_photo.id %]"
+         style="max-width:100%;max-height:460px;border:1px solid var(--border-color);border-radius:4px;display:block">
+  </a>
+  <p style="margin:0.5em 0 0;font-size:var(--font-size-small);color:var(--text-color)">
+    <a href="[% photo_url %]" target="_blank" rel="noopener">Open the full picture</a>
+    [% IF latest_photo.read_text %] &nbsp;·&nbsp; read as: <em>[% latest_photo.read_text | html %]</em>[% END %]
+  </p>
+  [% IF latest_photo.kind == 'read' %]
+  <form method="POST" action="[% c.uri_for('/Inventory/consignment/count', placement.id) %]" style="margin:0.6em 0 0">
+    <input type="hidden" name="do" value="count_from_read">
+    <input type="hidden" name="read_id" value="[% latest_photo.id | html %]">
+    <button type="submit" class="btn btn-primary">Count this picture</button>
+    <span style="font-size:var(--font-size-small);color:var(--text-color)">
+      Reads this photo as a count of this container, so it can be checked against the maintained numbers.
+    </span>
+  </form>
+  [% END %]
+</div>
+[% END %]
+
+[% IF c.flash.success_msg %]
+<p style="color:var(--text-color);border:1px solid var(--border-color);border-radius:4px;padding:8px 12px">[% c.flash.success_msg | html %]</p>
+[% END %]
+[% IF c.flash.error_msg %]
+<p style="color:var(--text-color);border:1px solid var(--border-color);border-radius:4px;padding:8px 12px">[% c.flash.error_msg | html %]</p>
+[% END %]
+
+<div class="card" style="border:1px solid var(--border-color);border-radius:4px;padding:12px;margin-bottom:1em;background:var(--bg-color,#fff)">
+  <h3 style="margin-top:0;color:var(--text-color)">Maintained numbers</h3>
+  <p style="color:var(--text-color);font-size:var(--font-size-small)">
+    How many of each colour this item should have in this container.
+    A count is compared with these numbers, not with the last photo.
+    Save them before the next count. A zero is kept, so a missing colour still shows as a change.
+  </p>
+  <form method="POST" action="[% c.uri_for('/Inventory/consignment/count', placement.id) %]">
+    <input type="hidden" name="do" value="save_target">
+    <div style="display:flex;gap:0.8em;flex-wrap:wrap;align-items:flex-end;margin-bottom:0.8em">
+      [% FOREACH col IN colours %]
+      <label style="color:var(--text-color);font-size:var(--font-size-small)">
+        [% col | html %]<br>
+        <input type="hidden" name="colour" value="[% col | html %]">
+        <input type="number" name="qty" min="0" step="1" value="[% target.$col || 0 %]"
+               style="width:5em;color:var(--text-color);background:var(--bg-color,#fff);border:1px solid var(--border-color);border-radius:4px;padding:4px 6px">
+      </label>
+      [% END %]
+    </div>
+    <div style="display:flex;gap:0.8em;flex-wrap:wrap;align-items:flex-end;margin-bottom:0.8em">
+      <label style="color:var(--text-color);font-size:var(--font-size-small)">
+        Add a colour<br>
+        <input type="text" name="new_colour" placeholder="white"
+               style="width:8em;color:var(--text-color);background:var(--bg-color,#fff);border:1px solid var(--border-color);border-radius:4px;padding:4px 6px">
+      </label>
+      <label style="color:var(--text-color);font-size:var(--font-size-small)">
+        Number<br>
+        <input type="number" name="new_qty" min="0" step="1" value="0"
+               style="width:5em;color:var(--text-color);background:var(--bg-color,#fff);border:1px solid var(--border-color);border-radius:4px;padding:4px 6px">
+      </label>
+    </div>
+    <button type="submit" class="btn btn-primary">Save maintained numbers</button>
+  </form>
 </div>
 
 <div class="row" style="display:flex;gap:1em;flex-wrap:wrap;align-items:flex-start">
@@ -32,7 +115,7 @@
       Take a photo of the container as it stands. We read the number and colour of the items
       from it and turn that into text. <strong>The photo is deleted once you confirm the text.</strong>
     </p>
-    <form method="POST" action="[% c.uri_for('/Inventory/consignment/count', [placement.id]) %]" enctype="multipart/form-data">
+    <form method="POST" action="[% c.uri_for('/Inventory/consignment/count', placement.id) %]" enctype="multipart/form-data">
       <input type="file" name="photo" accept="image/*" capture="environment"
              style="display:block;margin-bottom:0.6em;color:var(--text-color)">
       <button type="submit" class="btn btn-primary">Read the photo</button>
@@ -43,11 +126,11 @@
     <h3 style="margin-top:0;color:var(--text-color)">…or type the count</h3>
     <p style="color:var(--text-color);font-size:var(--font-size-small)">
       Same result without a photo — write it as you would say it, e.g.
-      <em>[% FOREACH c IN colours %][% target.$c || 0 %] [% c | html %][% UNLESS loop.last %], [% END %][% END %]</em>
+      <em>[% FOREACH col IN colours %][% target.$col || 0 %] [% col | html %][% UNLESS loop.last %], [% END %][% END %]</em>
     </p>
-    <form method="POST" action="[% c.uri_for('/Inventory/consignment/count', [placement.id]) %]">
+    <form method="POST" action="[% c.uri_for('/Inventory/consignment/count', placement.id) %]">
       <input type="text" name="text" class="form-control" style="width:100%;margin-bottom:0.6em"
-             placeholder="[% FOREACH c IN colours %][% target.$c || 0 %] [% c | html %][% UNLESS loop.last %], [% END %][% END %]">
+             placeholder="[% FOREACH col IN colours %][% target.$col || 0 %] [% col | html %][% UNLESS loop.last %], [% END %][% END %]">
       <button type="submit" class="btn">Use typed count</button>
     </form>
   </div>
@@ -61,6 +144,7 @@
     <tr style="background-color:var(--table-header-bg)">
       <th style="text-align:left;padding:4px 8px">#</th>
       <th style="text-align:left;padding:4px 8px">Status</th>
+      <th style="text-align:left;padding:4px 8px">Photo</th>
       <th style="text-align:left;padding:4px 8px">Verified text</th>
       <th style="text-align:left;padding:4px 8px">Read by</th>
       <th style="text-align:left;padding:4px 8px">Invoice</th>
@@ -71,12 +155,20 @@
     <tr>
       <td style="padding:4px 8px">[% n.id %]</td>
       <td style="padding:4px 8px">[% n.status | html %]</td>
+      <td style="padding:4px 8px">
+        [% IF n.image_path && !n.image_deleted_at %]
+        <a href="[% c.uri_for('/Inventory/consignment/count/photo', n.id) %]" target="_blank" rel="noopener">
+          <img src="[% c.uri_for('/Inventory/consignment/count/photo', n.id) %]" alt="Photo for count [% n.id %]"
+               style="height:52px;border:1px solid var(--border-color);border-radius:3px;display:block">
+        </a>
+        [% ELSE %]—[% END %]
+      </td>
       <td style="padding:4px 8px">[% n.raw_text | html %]</td>
       <td style="padding:4px 8px">[% n.engine | html %]</td>
       <td style="padding:4px 8px">[% IF n.invoice_id %]#[% n.invoice_id %][% ELSE %]—[% END %]</td>
       <td style="padding:4px 8px">[% n.counted_at | html %]</td>
       <td style="padding:4px 8px">
-        [% IF n.status == 'draft' %]<a href="[% c.uri_for('/Inventory/consignment/count/review', [n.id]) %]">Review</a>[% ELSIF n.status == 'reading' %]<a href="[% c.uri_for('/Inventory/consignment/count/review', [n.id]) %]">Reading&hellip;</a>[% ELSIF n.status == 'failed' %]<a href="[% c.uri_for('/Inventory/consignment/count/review', [n.id]) %]">Retry</a>[% END %]
+        [% IF n.status == 'draft' %]<a href="[% c.uri_for('/Inventory/consignment/count/review', n.id) %]">Review</a>[% ELSIF n.status == 'reading' %]<a href="[% c.uri_for('/Inventory/consignment/count/review', n.id) %]">Reading&hellip;</a>[% ELSIF n.status == 'failed' %]<a href="[% c.uri_for('/Inventory/consignment/count/review', n.id) %]">Retry</a>[% END %]
       </td>
     </tr>
     [% END %]
