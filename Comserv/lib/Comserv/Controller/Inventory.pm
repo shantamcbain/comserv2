@@ -295,6 +295,11 @@ sub items :Path('/Inventory/items') :Args(0) {
 
     my @sorted_categories = sort keys %items_by_category;
 
+    my %image_on_disk;
+    for my $item (@items) {
+        $image_on_disk{ $item->id } = 1 if $self->_image_file_ok($c, $item->image_path);
+    }
+
     $c->stash(
         items                => \@items,
         items_by_category    => \%items_by_category,
@@ -303,6 +308,7 @@ sub items :Path('/Inventory/items') :Args(0) {
         sitename             => $sitename,
         status               => $status,
         category             => $category,
+        image_on_disk        => \%image_on_disk,
         template             => 'Inventory/items/list.tt',
     );
 }
@@ -483,6 +489,7 @@ sub item_view :Path('/Inventory/item/view') :Args(1) {
         po_lines       => $po_lines,
         traveler_state => $traveler_state,
         sitename       => $sitename,
+        image_on_disk  => $self->_image_file_ok($c, $item->image_path),
         template       => 'Inventory/items/view.tt',
     );
 }
@@ -539,7 +546,7 @@ sub item_add :Path('/Inventory/item/add') :Args(0) {
             }
             if ($existing) {
                 $c->flash->{success_msg} = 'Item with this barcode already exists — switching to edit form.';
-                $c->res->redirect($c->uri_for('/Inventory/item/edit', [$existing->id]));
+                $c->res->redirect($c->uri_for('/Inventory/item/edit', $existing->id));
                 return;
             }
         }
@@ -558,17 +565,37 @@ sub item_add :Path('/Inventory/item/add') :Args(0) {
             if ($params->{barcode} && $new_item && $new_item->barcode
                 && $new_item->barcode eq $params->{barcode}) {
                 $c->flash->{success_msg} = 'Item with this barcode already exists. Switched to edit mode.';
-                $c->res->redirect($c->uri_for('/Inventory/item/edit', [$new_item->id]));
+                $c->res->redirect($c->uri_for('/Inventory/item/edit', $new_item->id));
                 return;
             }
 
             $c->flash->{success_msg} = $params->{is_assemblable}
                 ? 'Item created. Now add BOM components below.'
                 : 'Item created successfully';
+            if ($new_item) {
+                my $upload = eval { $c->req->upload('photo') };
+                if ($upload) {
+                    require Comserv::Util::ItemImage;
+                    my $saved = eval {
+                        Comserv::Util::ItemImage->save($c, $upload, $sitename, $new_item->id);
+                    };
+                    if ($@ || !$saved || !$saved->{ok}) {
+                        my $err = ($saved && $saved->{error}) || $@ || 'Picture was not saved.';
+                        $self->logging->log_with_details($c, 'error', __FILE__, __LINE__, 'item_add',
+                            "picture save failed item=" . $new_item->id . ": $err");
+                        $c->flash->{error_msg} = "Item created, but the picture was not saved: $err";
+                    } else {
+                        # No early return: the popup and assemblable redirects below still
+                        # have to run, otherwise a picture silently changes where the user
+                        # lands (and loses popup=1 entirely).
+                        $c->flash->{success_msg} = 'Item created. Picture saved.';
+                    }
+                }
+            }
             if ($c->req->params->{popup}) {
                 $c->res->redirect($c->uri_for('/Inventory/item/add', { popup => 1, done => 1 }));
             } elsif ($params->{is_assemblable} && $new_item) {
-                $c->res->redirect($c->uri_for('/Inventory/item/view', [$new_item->id]));
+                $c->res->redirect($c->uri_for('/Inventory/item/view', $new_item->id));
             } else {
                 $c->res->redirect($c->uri_for('/Inventory/items'));
             }
@@ -872,7 +899,7 @@ sub item_edit :Path('/Inventory/item/edit') :Args(1) {
             $c->stash->{error_msg} = "Failed to update item: $@";
         } else {
             $c->flash->{success_msg} = 'Item updated successfully';
-            $c->res->redirect($c->uri_for('/Inventory/item/view', [$id]));
+            $c->res->redirect($c->uri_for('/Inventory/item/view', $id));
             return;
         }
     }
@@ -902,8 +929,71 @@ sub item_edit :Path('/Inventory/item/edit') :Args(1) {
         category_options => $self->_category_options($c),
         current_category_ids => eval { require Comserv::Util::CategoryManager;
             Comserv::Util::CategoryManager->new->item_category_ids($schema, $item->id) } || [],
+        image_on_disk => $self->_image_file_ok($c, $item->image_path),
         template     => 'Inventory/items/edit.tt',
     );
+}
+
+sub item_photo :Path('/Inventory/item/photo') :Args(1) {
+    my ($self, $c, $id) = @_;
+    my $back = $c->req->param('back') // '';
+    $back = "/Inventory/item/view/$id" unless $back =~ m{\A/Inventory/};
+
+    unless (($c->req->method // '') eq 'POST') {
+        $c->res->status(405);
+        $c->res->content_type('text/plain');
+        $c->res->body('Attach a picture with a POST.');
+        return $c->detach;
+    }
+
+    # Site filter here, not only inside ItemImage->save, so a cross-site id cannot
+    # even be looked up.
+    my $photo_site = $self->_sitename($c);
+    my $item = eval {
+        $self->_schema($c)->resultset('Accounting::InventoryItem')->find({
+            'me.id'       => $id,
+            'me.sitename' => $photo_site,
+        });
+    };
+    if ($@ || !$item) {
+        $self->logging->log_with_details($c, 'error', __FILE__, __LINE__, 'item_photo',
+            "Item $id not found for photo attach: " . ($@ || 'missing'));
+        $c->flash->{error_msg} = 'Item not found';
+        $c->res->redirect($c->uri_for('/Inventory/items'));
+        return;
+    }
+
+    my $upload = eval { $c->req->upload('photo') };
+    unless ($upload && ($upload->size // 0) > 0) {
+        $c->flash->{error_msg} = 'Choose a picture file, then Attach picture.';
+        $c->res->redirect($back);
+        return;
+    }
+
+    require Comserv::Util::ItemImage;
+    my $saved = eval {
+        Comserv::Util::ItemImage->save($c, $upload, $self->_sitename($c), $item->id);
+    };
+    if ($@ || !$saved || !$saved->{ok}) {
+        my $err = ($saved && $saved->{error}) || $@ || 'Could not attach the picture.';
+        $self->logging->log_with_details($c, 'error', __FILE__, __LINE__, 'item_photo',
+            "attach failed item=$id: $err");
+        $c->flash->{error_msg} = $err;
+        $c->res->redirect($back);
+        return;
+    }
+
+    $c->flash->{success_msg} = 'Picture attached as ' . $saved->{file};
+    $c->res->redirect($back);
+}
+
+sub _image_file_ok {
+    my ($self, $c, $path) = @_;
+    return 0 unless defined $path && $path =~ m{^/static/inventory_images/([A-Za-z0-9_./-]+)\z};
+    my $rel = $1;
+    return 0 if $rel =~ m{\.\.};
+    my $root = eval { $c->path_to('root', 'static', 'inventory_images') };
+    return ($root && -f "$root/$rel") ? 1 : 0;
 }
 
 sub item_delete :Path('/Inventory/item/delete') :Args(1) {
@@ -976,7 +1066,7 @@ sub equipment_edit :Path('/Inventory/equipment') :Args(1) {
             return;
         }
         $c->flash->{success_msg} = 'Equipment details saved.';
-        $c->res->redirect($c->uri_for('/Inventory/item/view', [$item_id]));
+        $c->res->redirect($c->uri_for('/Inventory/item/view', $item_id));
         $c->detach;
     }
 
@@ -1029,9 +1119,9 @@ sub bom_add :Path('/Inventory/bom/add') :Args(1) {
         $c->flash->{success_msg} = 'Component added to BOM.';
     }
     if ($from eq 'item') {
-        $c->res->redirect($c->uri_for('/Inventory/item/view', [$parent_id]));
+        $c->res->redirect($c->uri_for('/Inventory/item/view', $parent_id));
     } else {
-        $c->res->redirect($c->uri_for('/Inventory/bom', [$parent_id]));
+        $c->res->redirect($c->uri_for('/Inventory/bom', $parent_id));
     }
 }
 
@@ -1042,13 +1132,13 @@ sub bom_print_wizard :Path('/Inventory/bom/print_wizard') :Args(1) {
     my $params   = $c->req->body_parameters;
 
     unless ($c->req->method eq 'POST') {
-        $c->res->redirect($c->uri_for('/Inventory/bom', [$parent_id]));
+        $c->res->redirect($c->uri_for('/Inventory/bom', $parent_id));
         $c->detach;
     }
 
     my $printer_id    = $params->{printer_id}    or do {
         $c->flash->{error_msg} = 'No printer selected.';
-        $c->res->redirect($c->uri_for('/Inventory/bom', [$parent_id]));
+        $c->res->redirect($c->uri_for('/Inventory/bom', $parent_id));
         $c->detach;
     };
     my $print_hours   = $params->{print_hours}   || 0;
@@ -1171,7 +1261,7 @@ sub bom_print_wizard :Path('/Inventory/bom/print_wizard') :Args(1) {
     } else {
         $c->flash->{success_msg} = 'Print job costs added to BOM.';
     }
-    $c->res->redirect($c->uri_for('/Inventory/bom', [$parent_id]));
+    $c->res->redirect($c->uri_for('/Inventory/bom', $parent_id));
 }
 
 sub bom_add_direct_cost :Path('/Inventory/bom/add_cost') :Args(1) {
@@ -1239,7 +1329,7 @@ sub bom_add_direct_cost :Path('/Inventory/bom/add_cost') :Args(1) {
     } else {
         $c->flash->{success_msg} = 'Cost entry added to BOM.';
     }
-    $c->res->redirect($c->uri_for('/Inventory/bom', [$parent_id]));
+    $c->res->redirect($c->uri_for('/Inventory/bom', $parent_id));
 }
 
 sub bom_remove :Path('/Inventory/bom/remove') :Args(1) {
@@ -1264,9 +1354,9 @@ sub bom_remove :Path('/Inventory/bom/remove') :Args(1) {
         $c->flash->{success_msg} = 'Component removed from BOM.';
     }
     if ($from eq 'bom') {
-        $c->res->redirect($c->uri_for('/Inventory/bom', [$parent_id || 0]));
+        $c->res->redirect($c->uri_for('/Inventory/bom', $parent_id || 0));
     } else {
-        $c->res->redirect($c->uri_for('/Inventory/item/view', [$parent_id || 0]));
+        $c->res->redirect($c->uri_for('/Inventory/item/view', $parent_id || 0));
     }
 }
 
@@ -1299,7 +1389,7 @@ sub bom_view :Path('/Inventory/bom') :Args(1) {
     }
     unless ($item->is_assemblable) {
         $c->flash->{error_msg} = 'This item does not have a BOM (not marked as assemblable).';
-        $c->res->redirect($c->uri_for('/Inventory/item/view', [$item_id]));
+        $c->res->redirect($c->uri_for('/Inventory/item/view', $item_id));
         $c->detach;
     }
 
@@ -1439,7 +1529,7 @@ sub bom_edit_line :Path('/Inventory/bom/edit') :Args(1) {
     } else {
         $c->flash->{success_msg} = 'BOM line updated.';
     }
-    $c->res->redirect($c->uri_for('/Inventory/bom', [$parent_id || 0]));
+    $c->res->redirect($c->uri_for('/Inventory/bom', $parent_id || 0));
 }
 
 sub bom_list :Path('/Inventory/bom/list') :Args(0) {
@@ -1696,7 +1786,7 @@ sub item_supplier_add :Path('/Inventory/item_supplier/add') :Args(0) {
     } else {
         $c->flash->{success_msg} = 'Supplier linked successfully';
     }
-    $c->res->redirect($c->uri_for('/Inventory/item/view', [$item_id]));
+    $c->res->redirect($c->uri_for('/Inventory/item/view', $item_id));
 }
 
 sub item_supplier_remove :Path('/Inventory/item_supplier/remove') :Args(1) {
@@ -1719,7 +1809,7 @@ sub item_supplier_remove :Path('/Inventory/item_supplier/remove') :Args(1) {
     } else {
         $c->flash->{success_msg} = 'Supplier link removed';
     }
-    $c->res->redirect($c->uri_for('/Inventory/item/view', [$item_id || 0]));
+    $c->res->redirect($c->uri_for('/Inventory/item/view', $item_id || 0));
 }
 
 sub item_supplier_set_preferred :Path('/Inventory/item_supplier/preferred') :Args(1) {
@@ -1743,7 +1833,7 @@ sub item_supplier_set_preferred :Path('/Inventory/item_supplier/preferred') :Arg
     } else {
         $c->flash->{success_msg} = 'Preferred supplier updated';
     }
-    $c->res->redirect($c->uri_for('/Inventory/item/view', [$item_id || 0]));
+    $c->res->redirect($c->uri_for('/Inventory/item/view', $item_id || 0));
 }
 
 # -------------------------------------------------------------------------
@@ -1980,7 +2070,7 @@ sub stock_receive :Path('/Inventory/stock/receive') :Args(0) {
 
                 $c->flash->{success_msg} = "Draft receiving invoice #$inv_number created with "
                     . scalar(@lines_data) . " line(s) totalling \$$total. Review and post to update stock.";
-                $c->res->redirect($c->uri_for('/Inventory/invoice/view', [$invoice->id]));
+                $c->res->redirect($c->uri_for('/Inventory/invoice/view', $invoice->id));
             });
         };
         if ($@) {
@@ -2662,7 +2752,7 @@ sub po_order_item :Path('/Inventory/po/order_item') :Args(0) {
     unless ($supplier_id) {
         $c->flash->{error_msg} = "No supplier linked to [$item->sku] $item->name. "
             . 'Add a preferred supplier, then order.';
-        $c->res->redirect($c->uri_for('/Inventory/item/edit', [$item_id]));
+        $c->res->redirect($c->uri_for('/Inventory/item/edit', $item_id));
         return;
     }
 
@@ -2689,7 +2779,7 @@ sub po_order_item :Path('/Inventory/po/order_item') :Args(0) {
         "Traveler order: PO $res->{po_number} for item $item_id (supplier $supplier_id, qty $qty)");
     $c->flash->{success_msg} = "Purchase Order $res->{po_number} created for "
         . " [$item->sku] $item->name (supplier: $supplier_name).";
-    $c->res->redirect($c->uri_for('/Inventory/po/view', [$res->{po_id}]));
+    $c->res->redirect($c->uri_for('/Inventory/po/view', $res->{po_id}));
 }
 
 # Group "Order by supplier" from the Stock Levels low-only / orderable list.
@@ -2813,7 +2903,7 @@ sub po_mark_sent :Path('/Inventory/po/mark_sent') :Args(1) {
     my ($self, $c, $id) = @_;
 
     unless (uc($c->req->method || '') eq 'POST') {
-        $c->res->redirect($c->uri_for('/Inventory/po/view', [$id]));
+        $c->res->redirect($c->uri_for('/Inventory/po/view', $id));
         return;
     }
 
@@ -2850,7 +2940,7 @@ sub po_mark_sent :Path('/Inventory/po/mark_sent') :Args(1) {
     }
 
     $c->flash->{success_msg} = "PO marked as sent via $send_via.";
-    $c->res->redirect($c->uri_for('/Inventory/po/view', [$id]));
+    $c->res->redirect($c->uri_for('/Inventory/po/view', $id));
 }
 
 # -------------------------------------------------------------------------
@@ -2979,13 +3069,48 @@ sub _app_sitename {
         $how = "explicit '$clean' rejected: not a site of uid $uid";
     }
 
-    # 2. The login's own site, ahead of any hostname default.
-    if (!$resolved && defined $own_site && $own_site ne '') {
-        $resolved = $own_site;
-        $how = 'login name matches site (beats host default)';
+    # 2. A mapped public host keeps its own site. A login named Shanta must not
+    #    replace 3d.usbm.ca with site Shanta. Same rule as User::do_login.
+    #    The login-name match applies only on a shared or unmapped host.
+    if (!$resolved) {
+        my $req_host = eval { $c->req->uri->host } // '';
+        if (!$@ && $req_host ne '') {
+            eval {
+                require Comserv::Controller::Root;
+                if (!Comserv::Controller::Root::_is_shared_host($req_host)) {
+                    my $sd = $c->model('Site')->get_site_domain($c, $req_host);
+                    if ($sd) {
+                        my $site = $c->model('Site')->get_site_details($c, $sd->site_id);
+                        if ($site && defined $site->name && $site->name ne '') {
+                            my $host_site = $site->name;
+                            # Same allowance as the explicit branch above: a mapped host
+                            # cannot hand a login a site it has no access to.
+                            if ($is_admin || !defined $uid || $uid eq ''
+                                || grep { $_ eq $host_site } @mine) {
+                                $resolved = $host_site;
+                                $how = "public host $req_host";
+                            }
+                            else {
+                                $how = "public host $req_host -> site $host_site rejected: not a site of uid $uid";
+                            }
+                        }
+                    }
+                }
+            };
+            if ($@) {
+                $self->logging->log_with_details($c, 'error', __FILE__, __LINE__, '_app_sitename',
+                    "public host site lookup failed: $@");
+            }
+        }
     }
 
-    # 3. The host/session default (dev.computersystemconsulting.ca -> CSC).
+    # 3. The login's own site, only when the host did not name one.
+    if (!$resolved && defined $own_site && $own_site ne '') {
+        $resolved = $own_site;
+        $how = 'login name matches site (shared host)';
+    }
+
+    # 4. The host/session default (dev.computersystemconsulting.ca -> CSC).
     if (!$resolved) {
         for my $fallback ($stash, $sess) {
             next unless defined $fallback && $fallback =~ /\S/;
@@ -2998,7 +3123,7 @@ sub _app_sitename {
         }
     }
 
-    # 4. Last resort: the first site this login may use.
+    # 5. Last resort: the first site this login may use.
     if (!$resolved) {
         $resolved = $mine[0] // '';
         $how = @mine ? 'first site of this login' : 'nothing resolved';
@@ -4330,7 +4455,7 @@ sub invoice_new :Path('/Inventory/invoice/new') :Args(0) {
                 my $inv_num   = $saved_invoice->invoice_number || ('#' . $saved_invoice->id);
                 my $inv_total = sprintf('$%.2f', $saved_invoice->total_amount || 0);
                 my $inv_date  = $saved_invoice->invoice_date || '';
-                my $inv_url   = $c->uri_for('/Inventory/invoice/view', [$saved_invoice->id]);
+                my $inv_url   = $c->uri_for('/Inventory/invoice/view', $saved_invoice->id);
                 my $poster    = $c->session->{username} || 'system';
                 my $now_date  = Comserv::Util::AppTime->today_utc_ymd;
                 my $now_dt    = $self->_now;
@@ -4438,7 +4563,7 @@ sub invoice_edit :Path('/Inventory/invoice/edit') :Args(1) {
     }
     if ($invoice->status ne 'draft') {
         $c->flash->{error_msg} = 'Only draft invoices can be edited.';
-        $c->res->redirect($c->uri_for('/Inventory/invoice/view', [$id]));
+        $c->res->redirect($c->uri_for('/Inventory/invoice/view', $id));
         return;
     }
 
@@ -4523,7 +4648,7 @@ sub invoice_edit :Path('/Inventory/invoice/edit') :Args(1) {
             $c->stash->{error_msg} = "Failed to update invoice: $@";
         } else {
             $c->flash->{success_msg} = 'Invoice updated.';
-            $c->res->redirect($c->uri_for('/Inventory/invoice/view', [$id]));
+            $c->res->redirect($c->uri_for('/Inventory/invoice/view', $id));
             return;
         }
     }
@@ -4566,7 +4691,7 @@ sub invoice_post :Path('/Inventory/invoice/post') :Args(1) {
     }
     if ($invoice->status ne 'draft') {
         $c->flash->{error_msg} = 'Invoice is already posted.';
-        $c->res->redirect($c->uri_for('/Inventory/invoice/view', [$id]));
+        $c->res->redirect($c->uri_for('/Inventory/invoice/view', $id));
         return;
     }
 
@@ -4739,7 +4864,7 @@ sub invoice_post :Path('/Inventory/invoice/post') :Args(1) {
         $c->flash->{success_msg} = "Invoice posted. Stock: $upd item(s) updated, $skip skipped."
             . ($log ? " Detail: $log" : '');
     }
-    $c->res->redirect($c->uri_for('/Inventory/invoice/view', [$id]));
+    $c->res->redirect($c->uri_for('/Inventory/invoice/view', $id));
 }
 
 sub invoice_reprocess_stock :Path('/Inventory/invoice/reprocess_stock') :Args(1) {
@@ -4816,7 +4941,7 @@ sub invoice_reprocess_stock :Path('/Inventory/invoice/reprocess_stock') :Args(1)
         $c->flash->{success_msg} = "Stock reprocessed: $added lines added, $skipped skipped. "
             . join(' | ', @log);
     }
-    $c->res->redirect($c->uri_for('/Inventory/invoice/view', [$id]));
+    $c->res->redirect($c->uri_for('/Inventory/invoice/view', $id));
 }
 
 sub invoice_create_gl :Path('/Inventory/invoice/create_gl') :Args(1) {
@@ -4834,7 +4959,7 @@ sub invoice_create_gl :Path('/Inventory/invoice/create_gl') :Args(1) {
     }
     if ($invoice->gl_entry_id) {
         $c->flash->{error_msg} = 'GL entry already exists for this invoice (GL #' . $invoice->gl_entry_id . ').';
-        return $c->res->redirect($c->uri_for('/Inventory/invoice/view', [$id]));
+        return $c->res->redirect($c->uri_for('/Inventory/invoice/view', $id));
     }
 
     # Find AP account: prefer invoice's own, fall back to first COA account starting with '2'
@@ -4856,7 +4981,7 @@ sub invoice_create_gl :Path('/Inventory/invoice/create_gl') :Args(1) {
 
     unless ($ap_acct_id) {
         $c->flash->{error_msg} = 'No Accounts Payable account found. Please seed COA accounts first.';
-        return $c->res->redirect($c->uri_for('/Inventory/invoice/view', [$id]));
+        return $c->res->redirect($c->uri_for('/Inventory/invoice/view', $id));
     }
 
     eval {
@@ -4947,7 +5072,7 @@ sub invoice_create_gl :Path('/Inventory/invoice/create_gl') :Args(1) {
     } else {
         $c->flash->{success_msg} = 'GL entry created successfully.';
     }
-    $c->res->redirect($c->uri_for('/Inventory/invoice/view', [$id]));
+    $c->res->redirect($c->uri_for('/Inventory/invoice/view', $id));
 }
 
 sub invoice_view :Path('/Inventory/invoice/view') :Args(1) {
@@ -5521,7 +5646,7 @@ sub customer_invoice_post :Path('/Inventory/sales/post') :Args(1) {
     } else {
         $c->flash->{success_msg} = 'Invoice posted. Stock updated and GL entries created.';
     }
-    $c->res->redirect($c->uri_for('/Inventory/sales/view', [$id]));
+    $c->res->redirect($c->uri_for('/Inventory/sales/view', $id));
 }
 
 # -------------------------------------------------------------------------
@@ -6807,9 +6932,13 @@ sub consignment_list :Path('/Inventory/consignment') :Args(0) {
 
     my @consignments;
     eval {
+        # No prefetch of 'lines': DBIC emits that relationship as the join alias
+        # "lines", and LINES is a reserved word in MariaDB, so every prefetch of it
+        # is a syntax error and the whole list came back empty. Lazy loading the
+        # lines is the path that works.
         @consignments = $schema->resultset('Accounting::InventoryConsignment')->search(
             \%where,
-            { prefetch => ['partner', { 'lines' => 'item' }], order_by => { -desc => 'me.date_sent' } }
+            { order_by => { -desc => 'me.date_sent' } }
         )->all;
     };
     push @{$c->stash->{debug_errors}}, "Consignment list error: $@" if $@;
@@ -6987,15 +7116,14 @@ sub consignment_view :Path('/Inventory/consignment/view') :Args(1) {
     my $schema   = $self->_schema($c);
 
     my $consignment;
+    # Never prefetch 'lines': DBIC emits that relationship as the join alias "lines",
+    # and LINES is reserved in MariaDB, so the query is a syntax error and the page
+    # reported a real batch as "Consignment not found". Lazy relation access works.
     eval {
         $consignment = $schema->resultset('Accounting::InventoryConsignment')->find(
-            { 'me.id' => $id, 'me.sitename' => $sitename },
-            { prefetch => ['partner', { 'lines' => 'item' }] }
+            { 'me.id' => $id, 'me.sitename' => $sitename }
         );
     };
-    # prefetch can die on this schema (relname_to_table_alias) and take the whole page with
-    # it, turning a real batch into "Consignment not found". Fall back to a plain find and
-    # let the template's lazy relation access do the rest.
     unless ($consignment) {
         eval {
             $consignment = $schema->resultset('Accounting::InventoryConsignment')
@@ -7056,9 +7184,10 @@ sub consignment_queue :Path('/Inventory/consignment/queue') :Args(1) {
 
     my $consignment;
     eval {
+        # 'lines' cannot be prefetched here: MariaDB reserves LINES, so DBIC's join
+        # alias is a syntax error. Lazy loading works.
         $consignment = $schema->resultset('Accounting::InventoryConsignment')->find(
-            { 'me.id' => $id, 'me.sitename' => $sitename },
-            { prefetch => ['partner', { 'lines' => 'item' }] }
+            { 'me.id' => $id, 'me.sitename' => $sitename }
         );
     };
     unless ($consignment) {
@@ -7109,7 +7238,7 @@ sub consignment_queue :Path('/Inventory/consignment/queue') :Args(1) {
     } else {
         $c->flash->{success_msg} = "$queued print job(s) added to the queue.";
     }
-    $c->res->redirect($c->uri_for('/Inventory/consignment/view', [$id]));
+    $c->res->redirect($c->uri_for('/Inventory/consignment/view', $id));
     $c->detach;
 }
 
@@ -7120,9 +7249,10 @@ sub consignment_print :Path('/Inventory/consignment/print') :Args(1) {
 
     my $consignment;
     eval {
+        # See consignment_queue: prefetching 'lines' is a MariaDB syntax error
+        # (LINES is reserved), so the print page could never find its batch.
         $consignment = $schema->resultset('Accounting::InventoryConsignment')->search(
-            { 'me.id' => $id, 'me.sitename' => $sitename },
-            { prefetch => ['partner', { 'lines' => 'item' }] }
+            { 'me.id' => $id, 'me.sitename' => $sitename }
         )->first;
     };
     unless ($consignment) {
@@ -7160,6 +7290,22 @@ sub _count_root {
     my ($self, $c) = @_;
     my $home = eval { $c->config->{home} } || eval { $c->path_to()->stringify } || '.';
     return $home;
+}
+
+# One comparable key for the two timestamp shapes in play ("2026-11-29 16:49:31"
+# from the photo reads, "2026-11-06T16:07:43" from DBIC). Plain string compare
+# only works once the T and any zone/subseconds are gone.
+sub _ts_key {
+    my ($self, $t) = @_;
+    # A DateTime has to stringify first: returning '' for any reference made the count
+    # photo lose every newest-photo comparison whenever a column was inflated.
+    $t = "$t" if ref $t;
+    $t = '' unless defined $t;
+    $t =~ s/T/ /;
+    $t =~ s/\.\d+//;
+    $t =~ s/\s*Z$//;
+    $t =~ s/\s+$//;
+    return $t;
 }
 
 # Start the photo-reading worker detached from the request. The child exec()s a
@@ -7200,6 +7346,25 @@ sub _spawn_count_worker {
     return $pid;
 }
 
+# Stop only the worker whose command line is this count id.
+sub _stop_count_worker {
+    my ($self, $count_id) = @_;
+    return unless $count_id =~ /^\d+$/;
+    return unless opendir my $dh, '/proc';
+    while (my $p = readdir $dh) {
+        next unless $p =~ /^\d+$/ && $p > 1;
+        open my $fh, '<', "/proc/$p/cmdline" or next;
+        local $/;
+        my $cmd = <$fh> // '';
+        close $fh;
+        $cmd =~ s/\0/ /g;
+        next unless $cmd =~ /consignment_count_worker\.pl\s+\Q$count_id\E(?:\s|$)/;
+        kill 'TERM', $p;
+    }
+    closedir $dh;
+    return;
+}
+
 sub _count_placement {
     my ($self, $c, $placement_id) = @_;
     my $schema = $self->_schema($c);
@@ -7208,6 +7373,93 @@ sub _count_placement {
             { 'me.id' => $placement_id, 'me.status' => 'active' },
             { prefetch => [qw(location partner item)] });
     };
+}
+
+# Stream a stored photo back to the browser inline (not as an attachment) so a
+# page can show it, with no caching so a replaced photo is never stale.
+sub _send_inline_image {
+    my ($self, $c, $path, $mime) = @_;
+    open(my $fh, '<:raw', $path) or do {
+        $self->logging->log_with_details($c, 'error', __FILE__, __LINE__, '_send_inline_image',
+            "Cannot read stored photo $path: $!");
+        $c->res->status(500);
+        $c->res->content_type('text/plain');
+        $c->res->body('The stored photo could not be read.');
+        return $c->detach;
+    };
+    $c->res->content_type($mime || 'image/jpeg');
+    $c->res->header('Content-Length' => -s $path);
+    $c->res->header('Cache-Control' => 'no-cache, no-store, must-revalidate');
+    $c->res->header('Pragma' => 'no-cache');
+    $c->res->header('Expires' => '0');
+    local $/ = undef;
+    $c->res->body(<$fh>);
+    close $fh;
+    return $c->detach;
+}
+
+sub _image_mime_for {
+    my ($self, $path) = @_;
+    return 'image/png'  if $path =~ /\.png$/i;
+    return 'image/webp' if $path =~ /\.webp$/i;
+    return 'image/gif'  if $path =~ /\.gif$/i;
+    return 'image/jpeg';
+}
+
+# Same, for a photo read of this location (data/photo_reads). The app photo reader
+# keeps those as debug backups, and the container page shows the last one taken.
+sub consignment_count_photo_read :Path('/Inventory/consignment/count/photo-read') :Args(1) {
+    my ($self, $c, $read_id) = @_;
+    require Comserv::Util::Inventory::PhotoRead;
+    my $pr   = Comserv::Util::Inventory::PhotoRead->new(root => $self->_count_root($c));
+    my $path = $pr->photo_file($self->_sitename($c), $read_id);
+    unless ($path) {
+        $self->logging->log_with_details($c, 'info', __FILE__, __LINE__, 'consignment_count_photo_read',
+            "No stored photo for read $read_id");
+        $c->res->status(404);
+        $c->res->content_type('text/plain');
+        $c->res->body('No photo is held for this read.');
+        return $c->detach;
+    }
+    return $self->_send_inline_image($c, $path, $self->_image_mime_for($path));
+}
+
+sub consignment_count_photo :Path('/Inventory/consignment/count/photo') :Args(1) {
+    my ($self, $c, $count_id) = @_;
+    my $schema = $self->_schema($c);
+
+    # Scoped to the caller's site, like the photo-read route beside it: a count id
+    # alone must not let another site's photo be fetched by guessing.
+    my $sitename = $self->_sitename($c);
+    my $count = eval {
+        $schema->resultset('Accounting::InventoryLocationCount')->find({
+            'me.id'       => $count_id,
+            'me.sitename' => $sitename,
+        });
+    };
+    unless ($count) {
+        $self->logging->log_with_details($c, 'info', __FILE__, __LINE__, 'consignment_count_photo',
+            "Count $count_id not found for site $sitename");
+        $c->res->status(404);
+        $c->res->content_type('text/plain');
+        $c->res->body('No photo is held for this count.');
+        return $c->detach;
+    }
+
+    my $path = $count->image_path // '';
+    unless (length $path && -f $path) {
+        $self->logging->log_with_details($c, 'info', __FILE__, __LINE__, 'consignment_count_photo',
+            "No stored photo for count $count_id (path: " . ($path || 'none') . ')');
+        $c->res->status(404);
+        $c->res->content_type('text/plain');
+        $c->res->body($count->image_deleted_at
+            ? 'The photo for this count was deleted when the count was applied.'
+            : 'No photo is held for this count.');
+        return $c->detach;
+    }
+
+    return $self->_send_inline_image($c, $path,
+        ($count->image_mime && $count->image_mime =~ m{^image/}) ? $count->image_mime : $self->_image_mime_for($path));
 }
 
 sub consignment_count :Path('/Inventory/consignment/count') :Args(1) {
@@ -7223,10 +7475,64 @@ sub consignment_count :Path('/Inventory/consignment/count') :Args(1) {
         return $c->detach;
     }
 
+    if ($c->req->method eq 'POST' && ($c->req->param('do') // '') eq 'save_target') {
+        my @colours = $c->req->param('colour');
+        my @qtys    = $c->req->param('qty');
+        # scalar, not list: an absent field returns an empty list, which shifts every
+        # later argument left (new_qty would land in new_colour).
+        my $new_colour = scalar $c->req->param('new_colour');
+        my $new_qty    = scalar $c->req->param('new_qty');
+        my $ok = eval {
+            $placement->set_maintained(\@colours, \@qtys, $new_colour, $new_qty);
+        };
+        if ($@ || !$ok) {
+            $self->logging->log_with_details($c, 'error', __FILE__, __LINE__, 'consignment_count',
+                "Could not save maintained counts for placement $placement_id: " . ($@ || 'no colours'));
+            $c->flash->{error_msg} = $@
+                ? 'Could not save the maintained numbers.'
+                : 'Enter at least one colour.';
+        }
+        else {
+            $c->flash->{success_msg} = 'Maintained numbers saved. The next count is compared with these.';
+        }
+        $c->res->redirect($c->uri_for('/Inventory/consignment/count', $placement_id));
+        return $c->detach;
+    }
+
     if ($c->req->method eq 'POST') {
         my %args = (placement_id => $placement_id);
         my $upload = $c->req->upload('photo');
         my $text   = $c->req->param('text') // '';
+
+        # Count a picture that is already stored. The app photo reader keeps photos
+        # of this location; asking for the same shot again so it can be counted is
+        # wasted work. The file is copied into the count flow exactly like an upload.
+        if (($c->req->param('do') // '') eq 'count_from_read') {
+            require Comserv::Util::Inventory::PhotoRead;
+            my $read_id = $c->req->param('read_id') // '';
+            my $path = Comserv::Util::Inventory::PhotoRead->new(root => $self->_count_root($c))
+                ->photo_file($placement->sitename || $self->_sitename($c), $read_id);
+            unless ($path) {
+                $self->logging->log_with_details($c, 'info', __FILE__, __LINE__, 'consignment_count',
+                    "count_from_read: no photo on disk for read $read_id");
+                $c->flash->{error_msg} = 'That photo is no longer on disk. Take a new one.';
+                $c->res->redirect($c->uri_for('/Inventory/consignment/count', $placement_id));
+                return $c->detach;
+            }
+            my $q = $run->queue_from_photo($c,
+                placement_id => $placement_id,
+                image_path   => $path,
+                mime         => $self->_image_mime_for($path),
+            );
+            if ($q->{ok}) {
+                $self->_spawn_count_worker($c, $q->{count_id});
+                $c->res->redirect($c->uri_for('/Inventory/consignment/count/review', $q->{count_id}));
+                return $c->detach;
+            }
+            $c->flash->{error_msg} = $q->{error} || 'Could not start the count.';
+            $c->res->redirect($c->uri_for('/Inventory/consignment/count', $placement_id));
+            return $c->detach;
+        }
 
         if ($upload) {
             # Reading the photo is a CPU vision pass (minutes cold, ~20s warm). The
@@ -7241,11 +7547,11 @@ sub consignment_count :Path('/Inventory/consignment/count') :Args(1) {
             );
             if ($q->{ok}) {
                 $self->_spawn_count_worker($c, $q->{count_id});
-                $c->res->redirect($c->uri_for('/Inventory/consignment/count/review', [$q->{count_id}]));
+                $c->res->redirect($c->uri_for('/Inventory/consignment/count/review', $q->{count_id}));
                 return $c->detach;
             }
             $c->flash->{error_msg} = $q->{error} || 'Could not store the photo.';
-            $c->res->redirect($c->uri_for('/Inventory/consignment/count', [$placement_id]));
+            $c->res->redirect($c->uri_for('/Inventory/consignment/count', $placement_id));
             return $c->detach;
         }
 
@@ -7255,7 +7561,7 @@ sub consignment_count :Path('/Inventory/consignment/count') :Args(1) {
         }
         else {
             $c->flash->{error_msg} = 'Upload a photo of the container, or type the count.';
-            $c->res->redirect($c->uri_for('/Inventory/consignment/count', [$placement_id]));
+            $c->res->redirect($c->uri_for('/Inventory/consignment/count', $placement_id));
             return $c->detach;
         }
 
@@ -7264,11 +7570,11 @@ sub consignment_count :Path('/Inventory/consignment/count') :Args(1) {
             $c->flash->{success_msg} = 'Draft count created from '
                 . ($res->{engine} // 'entry') . ': ' . ($res->{raw_text} // '')
                 . '. Check the text, then tick "text is correct" to apply it.';
-            $c->res->redirect($c->uri_for('/Inventory/consignment/count/review', [$res->{count_id}]));
+            $c->res->redirect($c->uri_for('/Inventory/consignment/count/review', $res->{count_id}));
             return $c->detach;
         }
         $c->flash->{error_msg} = $res->{error} || 'Could not read the count.';
-        $c->res->redirect($c->uri_for('/Inventory/consignment/count', [$placement_id]));
+        $c->res->redirect($c->uri_for('/Inventory/consignment/count', $placement_id));
         return $c->detach;
     }
 
@@ -7278,17 +7584,63 @@ sub consignment_count :Path('/Inventory/consignment/count') :Args(1) {
             { order_by => { -desc => 'id' }, rows => 20 })->all;
     };
 
+    # The newest picture still held for this container. Two things can hold one:
+    # a consignment count (its photo lives until the count is applied) and an app
+    # photo read of this location (kept as a debug backup). Show whichever was
+    # taken last, so the page reflects the last photo, not the last count photo.
+    my $latest_photo;
+    my $by_count = eval {
+        $schema->resultset('Accounting::InventoryLocationCount')->search(
+            {
+                placement_id     => $placement_id,
+                image_path       => { '!=', undef },
+                image_deleted_at => undef,
+            },
+            { order_by => { -desc => 'id' }, rows => 1 })->single;
+    };
+    if ($by_count) {
+        $latest_photo = {
+            kind      => 'count',
+            id        => $by_count->id,
+            at        => $self->_ts_key($by_count->counted_at),
+            read_text => $by_count->raw_text,
+            engine    => $by_count->engine,
+            status    => $by_count->status,
+        };
+    }
+
+    require Comserv::Util::Inventory::PhotoRead;
+    my $read = eval {
+        Comserv::Util::Inventory::PhotoRead->new(root => $self->_count_root($c))
+            ->latest_for_location($c,
+                sitename    => ($placement->sitename || $self->_sitename($c)),
+                location_id => $placement->location_id);
+    };
+    if ($read && (!$latest_photo || $self->_ts_key($read->{created_at}) gt $latest_photo->{at})) {
+        $latest_photo = {
+            kind      => 'read',
+            id        => $read->{read_id},
+            at        => $self->_ts_key($read->{created_at}),
+            read_text => $read->{raw_text},
+            engine    => $read->{engine},
+            status    => $read->{status},
+        };
+    }
+
     my $target = $placement->target_map;
     my $total_target = 0;
     $total_target += $_ for values %$target;
+    my @colours = $placement->colour_list;
+    @colours = qw(blue yellow red green) unless @colours;
 
     $c->stash(
         placement    => $placement,
         item         => $placement->item,
         counts       => \@counts,
+        latest_photo => $latest_photo,
         target       => $target,
         total_target => $total_target,
-        colours      => [ $placement->colour_list ],
+        colours      => \@colours,
         sitename     => $placement->sitename,
         template     => 'Inventory/consignment/count.tt',
     );
@@ -7328,7 +7680,7 @@ sub consignment_count_review :Path('/Inventory/consignment/count/review') :Args(
 
     if ($c->req->method eq 'POST') {
         my $action = $c->req->param('do') || 'save';
-        my $back   = $c->uri_for('/Inventory/consignment/count/review', [$count_id]);
+        my $back   = $c->uri_for('/Inventory/consignment/count/review', $count_id);
 
         if ($action eq 'retry') {
             unless (($count->status // '') eq 'failed') {
@@ -7339,6 +7691,16 @@ sub consignment_count_review :Path('/Inventory/consignment/count/review') :Args(
             $count->update({ status => 'reading', notes => undef });
             $self->_spawn_count_worker($c, $count->id);
             $c->flash->{success_msg} = 'Reading the photo again — the text will appear here.';
+            $c->res->redirect($back);
+            return $c->detach;
+        }
+
+        if ($action eq 'stop') {
+            $self->_stop_count_worker($count->id);
+            if (($count->status // '') eq 'reading') {
+                $count->update({ status => 'failed', notes => 'Stopped. Pick another photo.' });
+            }
+            $c->flash->{success_msg} = 'Stopped.';
             $c->res->redirect($back);
             return $c->detach;
         }
@@ -7354,7 +7716,7 @@ sub consignment_count_review :Path('/Inventory/consignment/count/review') :Args(
             $c->flash->{ $r->{ok} ? 'success_msg' : 'error_msg' } =
                 $r->{ok} ? 'Draft count discarded and its photo deleted.' : ($r->{error} || 'Could not discard.');
             $c->res->redirect($placement
-                ? $c->uri_for('/Inventory/consignment/count', [ $placement->id ])
+                ? $c->uri_for('/Inventory/consignment/count', $placement->id)
                 : $c->uri_for('/Inventory/consignment'));
             return $c->detach;
         }
@@ -7382,9 +7744,9 @@ sub consignment_count_review :Path('/Inventory/consignment/count/review') :Args(
             # on the count screen left it hidden in a list that only grows.
             $c->res->redirect(
                 ($res->{ok} && $res->{consignment_id})
-                    ? $c->uri_for('/Inventory/consignment/view', [ $res->{consignment_id} ])
+                    ? $c->uri_for('/Inventory/consignment/view', $res->{consignment_id})
                     : ($placement
-                        ? $c->uri_for('/Inventory/consignment/count', [ $placement->id ])
+                        ? $c->uri_for('/Inventory/consignment/count', $placement->id)
                         : $c->uri_for('/Inventory/consignment')));
             return $c->detach;
         }
@@ -7439,16 +7801,17 @@ sub consignment_settle :Path('/Inventory/consignment/settle') :Args(1) {
     my $now      = $self->_now();
 
     unless ($c->req->method eq 'POST') {
-        $c->res->redirect($c->uri_for('/Inventory/consignment/view', [$id]));
+        $c->res->redirect($c->uri_for('/Inventory/consignment/view', $id));
         $c->detach;
     }
 
     my $p = $c->req->body_parameters;
 
     eval {
+        # No prefetch of 'lines' — MariaDB reserves LINES, so DBIC's join alias is a
+        # syntax error and the settle page failed with "not found".
         my $consignment = $schema->resultset('Accounting::InventoryConsignment')->find(
-            { 'me.id' => $id, 'me.sitename' => $sitename },
-            { prefetch => ['partner', 'lines'] }
+            { 'me.id' => $id, 'me.sitename' => $sitename }
         ) or die "Consignment not found\n";
 
         die "Already settled\n" if $consignment->status eq 'settled';
@@ -7556,7 +7919,7 @@ sub consignment_settle :Path('/Inventory/consignment/settle') :Args(1) {
     } else {
         $c->flash->{success_msg} = 'Settlement recorded.';
     }
-    $c->res->redirect($c->uri_for('/Inventory/consignment/view', [$id]));
+    $c->res->redirect($c->uri_for('/Inventory/consignment/view', $id));
     $c->detach;
 }
 
