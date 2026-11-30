@@ -73,7 +73,9 @@ paths = ['''(^|/)\.env\.example$''']
 [[rules]]
 id = "secret-file-credentials-json"
 description = "Credentials JSON committed"
-path = '''(^|/)(db_config|credentials|auth)\.json(?:~|\.[^/]+)?$'''
+path = '''(^|/)(db_config|credentials|auth|opnsense)\.json(?:~|\.[^/]+)?$'''
+[rules.allowlist]
+paths = ['''(^|/)opnsense\.json\.example$''']
 
 # ---------------------------------------------------------------------------
 # Content rules for Perl / Catalyst conf / YAML / .env style literals.

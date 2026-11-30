@@ -16,6 +16,12 @@
 db_config.json.*
 credentials.json.*
 auth.json.*
+# OPNsense API key file (todo #2856); real copy lives in ~/.comserv/secrets.
+opnsense.json
+*/opnsense.json
+*opnsense.json.*
+*opnsense.json~
+!*opnsense.json.example
 .env.*
 !.env.example
 

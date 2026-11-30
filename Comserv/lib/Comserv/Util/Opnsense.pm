@@ -18,6 +18,62 @@ sub _api_base_url {
     return "https://$host:$port/api";
 }
 
+# ---------------------------------------------------------------------------
+# Credentials live OUTSIDE the repo, in the shared Comserv secrets dir
+# ($COMSERV_SECRETS_DIR or ~/.comserv/secrets, same resolution as
+# Util/CloudflareManager.pm). The repo only carries
+# config/infrastructure/opnsense.json.example with blank key/secret.
+sub secrets_dir {
+    require File::Spec;
+    return $ENV{COMSERV_SECRETS_DIR}
+        || File::Spec->catfile($ENV{HOME} || '/root', '.comserv', 'secrets');
+}
+
+sub secrets_path {
+    require File::Spec;
+    return File::Spec->catfile(secrets_dir(), 'opnsense.json');
+}
+
+# Returns the config hash from the secrets file, or {} if absent/unreadable.
+# Never reads the repo-tree config/infrastructure/opnsense.json.
+sub load_config {
+    my $path = secrets_path();
+    return {} unless -f $path;
+    my $cfg = eval {
+        open my $fh, '<', $path or die "open: $!";
+        local $/;
+        my $json = <$fh>;
+        close $fh;
+        decode_json($json);
+    };
+    return (ref $cfg eq 'HASH') ? $cfg : {};
+}
+
+# Writes the config to the secrets file with mode 0600 (dir 0700).
+# Returns the path written; dies on failure.
+sub save_config {
+    my (undef, $config) = @_ == 2 ? @_ : (undef, @_);
+    require File::Path;
+    my $dir  = secrets_dir();
+    my $path = secrets_path();
+    my $old_umask = umask(077);
+    my $ok = eval {
+        File::Path::make_path($dir, { mode => 0700 }) unless -d $dir;
+        my $tmp = "$path.tmp.$$";
+        open my $fh, '>', $tmp or die "Cannot write $tmp: $!";
+        print {$fh} encode_json($config || {});
+        close $fh or die "Cannot close $tmp: $!";
+        chmod 0600, $tmp;
+        rename $tmp, $path or die "Cannot rename to $path: $!";
+        chmod 0600, $path;
+        1;
+    };
+    my $err = $@;
+    umask($old_umask);
+    die $err unless $ok;
+    return $path;
+}
+
 sub new {
     my ($class, $config) = @_;
     $config ||= {};

@@ -728,25 +728,22 @@ sub _dev_zerotier_access_hints {
 
 sub _load_opnsense_config {
     my ($self, $c) = @_;
-    my $config_file = Catalyst::Utils::home('Comserv') . '/config/infrastructure/opnsense.json';
-    return {} unless -f $config_file;
-    try {
-        my $json = read_file($config_file);
-        return decode_json($json);
-    } catch {
+    # Credentials come from $COMSERV_SECRETS_DIR/opnsense.json
+    # (~/.comserv/secrets), never from the repo tree.
+    my $cfg = try { Comserv::Util::Opnsense::load_config() } catch {
         $self->logging->log_with_details($c, 'error', __FILE__, __LINE__, '_load_opnsense_config',
             "Failed to load OPNsense config: $_");
-        return {};
+        {};
     };
+    return $cfg || {};
 }
 
 sub _save_opnsense_config {
     my ($self, $c, $config) = @_;
-    my $config_dir  = Catalyst::Utils::home('Comserv') . '/config/infrastructure';
-    my $config_file = "$config_dir/opnsense.json";
-    make_path($config_dir) unless -d $config_dir;
+    # Write to the secrets dir (mode 600), never config/infrastructure/ in the
+    # repo: saving there is how the API key got committed (todo #2856).
     try {
-        write_file($config_file, encode_json($config));
+        Comserv::Util::Opnsense::save_config($config);
     } catch {
         $self->logging->log_with_details($c, 'error', __FILE__, __LINE__, '_save_opnsense_config',
             "Failed to save OPNsense config: $_");

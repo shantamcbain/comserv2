@@ -635,7 +635,7 @@ secret=anotherLongRandomString...</pre>
             </tbody>
         </table>
         <p style="margin:10px 0 0;">
-            Stored in: <code>config/infrastructure/opnsense.json</code> on the Comserv server (admin access only).
+            Stored in: <code>~/.comserv/secrets/opnsense.json</code> (or <code>$COMSERV_SECRETS_DIR</code>) on the Comserv server, mode 600, outside the git repo. Copy that file to each server that talks to OPNsense.
             The API user needs permission to read/write firewall, NAT, and Unbound — typically membership in <code>admins</code>.
         </p>
     </div>

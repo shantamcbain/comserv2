@@ -60,6 +60,12 @@ Comserv/speechfire/
 /Comserv/db_config.json.template
 /Comserv/config/api_credentials.json
 /Comserv/config/api/api_credentials.json
+# OPNsense API key/secret live in ~/.comserv/secrets/opnsense.json (todo #2856).
+/Comserv/config/infrastructure/opnsense.json
+opnsense.json
+opnsense.json.*
+!opnsense.json.example
+opnsense.json~
 # Credential-file backups and editor leftovers (AI/dev dumps). Never commit.
 # Covers .backup.N, .bak, .orig, .old, and any other suffix, in any directory.
 db_config.json.*

@@ -787,12 +787,8 @@ sub _needs_specific_unbound {
 
 sub _opnsense_client {
     my ($c) = @_;
-    my $config_file = Catalyst::Utils::home('Comserv') . '/config/infrastructure/opnsense.json';
-    return unless -f $config_file;
-    my $cfg = eval {
-        require JSON::MaybeXS;
-        JSON::MaybeXS::decode_json(do { local $/; open my $f, '<', $config_file; <$f> });
-    };
+    # Credentials live in $COMSERV_SECRETS_DIR/opnsense.json, not the repo.
+    my $cfg = Comserv::Util::Opnsense::load_config();
     return unless $cfg && $cfg->{host};
     return Comserv::Util::Opnsense->new($cfg);
 }

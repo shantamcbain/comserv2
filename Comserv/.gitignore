@@ -13,6 +13,12 @@ credentials.json~
 auth.json
 auth.json.*
 auth.json~
+# OPNsense API key/secret live in ~/.comserv/secrets/opnsense.json (todo #2856).
+/config/infrastructure/opnsense.json
+opnsense.json
+opnsense.json.*
+!opnsense.json.example
+opnsense.json~
 *.json.bak
 .env
 .env.*
