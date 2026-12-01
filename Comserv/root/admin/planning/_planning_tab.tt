@@ -48,7 +48,7 @@
                         [% NEXT IF b.external %][%# externals have no Catalyst port to open %]
                         <option value="[% scheme %]://[% open_host %]:[% b.port %][% b.url %]"
                             [% IF b.name == cur_branch %]selected[% END %]>
-                            [% b.label %] :[% b.port %][% IF b.name == cur_branch %] ←[% END %]
+                            [% b.label | html %] :[% b.port %][% IF b.name == cur_branch %] ←[% END %]
                         </option>
                         [% END %]
                     </select>
@@ -89,7 +89,7 @@
                     [% FOREACH b IN all_branches %]
                     [% NEXT IF b.external %][%# externals render below: no port, no server to start %]
                     <tr style="border-bottom:1px solid var(--border-color);[% IF b.name == cur_branch %]background:color-mix(in srgb,#fd7e14 8%,var(--bg-color));[% END %]">
-                        <td style="padding:5px 8px;white-space:nowrap;"><code>[% b.label %]</code>
+                        <td style="padding:5px 8px;white-space:nowrap;"><code>[% b.label | html %]</code>
                             [% IF b.name == cur_branch %]<span style="color:#fd7e14;font-size:0.8em;"> ← current</span>[% END %]
                         </td>
                         <td style="padding:5px 8px;white-space:nowrap;"><code>:[% b.port %]</code></td>
