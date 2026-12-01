@@ -77,6 +77,15 @@
             <option value="2" [% IF priority_filter == '2' %]selected[% END %]>Medium</option>
             <option value="3" [% IF priority_filter == '3' %]selected[% END %]>Low</option>
         </select>
+        <label for="attention_filter" style="white-space:nowrap;margin:0;">Attention:</label>
+        <select id="attention_filter" name="filter" class="form-control" style="width:auto;">
+            <option value="">All</option>
+            <option value="blocking_stale" [% IF blocking_stale_filter %]selected[% END %]>Blocking / stale</option>
+        </select>
+        <label for="stale_days" style="white-space:nowrap;margin:0;">Stale after (days):</label>
+        <input type="number" id="stale_days" name="stale_days" class="form-control"
+               style="width:5.5em;" min="1" max="3650"
+               value="[% stale_days || 30 %]">
         [% IF is_csc_admin && sites.size %]
         <div class="dropdown" style="position:relative;display:inline-block;">
             <button type="button" class="btn btn-outline-secondary btn-sm dropdown-toggle" id="siteFilterBtn"
@@ -140,6 +149,25 @@
     </div>
 </div>
 
+[% IF blocking_stale_filter %]
+<div class="alert alert-info" id="blocking_stale_summary" role="status">
+    Showing <strong id="blocking_stale_visible">[% blocking_stale_counts.visible || 0 %]</strong>
+    of <strong id="blocking_stale_total">[% blocking_stale_counts.total || 0 %]</strong>
+    blocking / stale project[% IF blocking_stale_counts.total != 1 %]s[% END %]
+    (blocking: [% blocking_stale_counts.blocking || 0 %],
+    named as blockers: [% blocking_stale_counts.referenced || 0 %],
+    stale &ge; [% stale_days %] days: [% blocking_stale_counts.stale || 0 %]).
+    A project can match more than one reason. Parents of matches stay visible so you can reach them.
+    [% IF all_link && blocking_stale_counts.visible != blocking_stale_counts.total %]
+        [% IF c.request.query_parameters.all %]
+            Some matches may sit outside this site selection.
+        [% ELSE %]
+            <a href="[% all_link %]&amp;filter=blocking_stale&amp;stale_days=[% stale_days %]">Show All Projects</a> includes orphan projects that also match.
+        [% END %]
+    [% END %]
+</div>
+[% END %]
+
 <!-- Recursive macro to display projects and sub-projects as vertical cards -->
 [% MACRO display_project_tree(projects) BLOCK %]
     [% FOREACH project IN projects.sort('name') %]
@@ -148,6 +176,9 @@
         
         <!-- Skip this project if filtering by priority and it doesn't match -->
         [% NEXT IF priority_filter && priority_filter != project.priority %]
+
+        <!-- Skip if Blocking / stale filter is on and this node is not a match or ancestor -->
+        [% NEXT IF blocking_stale_filter && !blocking_stale_show.item(project.id) %]
         
         [% SET proj_search_text = project.id _ ' ' _ project.name _ ' ' _ (project.project_code || '') _ ' ' _ (project.description || '') _ ' ' _ (project.sitename || '') %]
         <div class="collapsible-card" id="project-[% project.id %]"
@@ -428,6 +459,9 @@
         
         <!-- Skip this subproject if filtering by priority and it doesn't match -->
         [% NEXT IF priority_filter && priority_filter != subproject.priority %]
+
+        <!-- Skip if Blocking / stale filter is on and this node is not a match or ancestor -->
+        [% NEXT IF blocking_stale_filter && !blocking_stale_show.item(subproject.id) %]
         
         [% SET sub_search_text = subproject.id _ ' ' _ subproject.name _ ' ' _ (subproject.project_code || '') _ ' ' _ (subproject.description || '') _ ' ' _ (subproject.sitename || '') %]
         <div class="collapsible-card mb-3" id="subproject-[% subproject.id %]"

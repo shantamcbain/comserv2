@@ -15,6 +15,10 @@ our %ALLOWED_KEYS = (
     'dev_server.saved_commands' => 'object',
     'calendar.visible_sites'  => 'array',    # subset of the user's SiteNames shown on the calendar
     'healthkitchen.meal_slots' => 'object',  # { sitename => [ slot ] } (HealthKitchen::MealSlots)
+    # HH:MM 24-hour America/Vancouver, or 'off' to disable. Default for
+    # Shanta is 05:15 (about 1.5 h before her average first start). Stored
+    # in the existing user_preference table; no new column.
+    'planning.agenda_email_time' => 'string',
 );
 
 sub new { bless {}, shift }
@@ -89,6 +93,14 @@ sub validate_value {
         require Comserv::Util::TextTranslate;
         return Comserv::Util::TextTranslate->is_supported(
             Comserv::Util::TextTranslate->normalize_lang($code)) ? 1 : 0;
+    }
+
+    if ($key eq 'planning.agenda_email_time') {
+        return 1 if !defined $value || $value eq '';
+        return 0 if ref $value;
+        (my $hm = $value) =~ s/^\s+|\s+$//g;
+        return 1 if lc($hm) eq 'off';
+        return $hm =~ /^(?:[01]?\d|2[0-3]):[0-5]\d$/ ? 1 : 0;
     }
 
     return 0;

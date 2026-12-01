@@ -264,3 +264,19 @@
 #project_search_results[hidden] {
     display: none !important;
 }
+/* Collapsible project cards: bodies stay hidden until .show is toggled.
+   Restored after commit f60e12d63 removed the inline rules from project.tt
+   and never moved them. The selectors are direct children (.collapsible-card
+   > .card > .card-body) so only the project / sub-project body is collapsed.
+   A descendant selector would also hide .card-body inside embedded todo
+   cards (todo_card.tt uses <details class="card">). project-search.js
+   toggleCollapse / auto-expand only add or remove .show; nested
+   .collapsible-card bodies stay closed until they also receive .show.
+   The search-results card is a plain .card, not .collapsible-card, so it
+   stays visible. */
+.collapsible-card > .card > .card-body {
+    display: none;
+}
+.collapsible-card > .card > .card-body.show {
+    display: block;
+}

@@ -183,6 +183,12 @@
     <link rel="stylesheet" type="text/css" href="/static/css/git-dashboard.css?v=[% cv %]">
     [% END %]
 
+    [% IF additional_css %]
+    [% FOREACH css_file IN additional_css %]
+    <link rel="stylesheet" type="text/css" href="[% css_file | html %]">
+    [% END %]
+    [% END %]
+
     <!-- Back to Top Button CSS -->
     <link rel="stylesheet" type="text/css" href="/static/css/back-to-top.css?v=[% cv %]">
 
