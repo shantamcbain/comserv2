@@ -4036,10 +4036,18 @@ sub match_user_nav_link :Path('/navigation/match_user_nav_link') :Args(0) {
 
 sub user_nav_links :Path('/navigation/user_nav_links') :Args(0) {
     my ($self, $c) = @_;
-    my $root_controller = $c->controller('Root');
-    unless ($root_controller->user_exists($c) && $c->session->{username}) {
-        $c->response->status(401);
-        $c->stash->{json} = { success => 0, error => 'Login required' };
+    # Same cookie session (or Bearer) as /api/app/context. user_exists()
+    # required both session username and user_id, so a live login that only
+    # populated one key, or $c->user without those keys, was a 401.
+    require Comserv::Util::AppSessionAuth;
+    my $id = Comserv::Util::AppSessionAuth->identify($c);
+    unless ($id && $id->{ok}) {
+        $c->response->status(($id && $id->{status}) ? $id->{status} : 401);
+        $c->stash->{json} = {
+            success => 0,
+            error   => ($id && $id->{error}) ? $id->{error} : 'Login required',
+            code    => ($id && $id->{code}) ? $id->{code} : 'not_authenticated',
+        };
         $c->forward('View::JSON');
         return;
     }

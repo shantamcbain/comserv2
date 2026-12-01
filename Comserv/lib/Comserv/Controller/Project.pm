@@ -8,6 +8,7 @@ use POSIX qw(strftime);
 use JSON ();
 use Comserv::Util::Logging;
 use Comserv::Util::AdminAuth;
+use Comserv::Util::ProjectBlockingStale;
 use Comserv::Controller::Site;
 BEGIN { extends 'Catalyst::Controller'; }
 
@@ -422,6 +423,11 @@ sub project :Path('project') :Args(0) {
     my $priority_filter_raw = $c->request->query_parameters->{priority} || '';
     my $project_filter  = ($project_filter_raw  =~ /^\d+$/) ? int($project_filter_raw)  : '';
     my $priority_filter = ($priority_filter_raw =~ /^\d+$/) ? int($priority_filter_raw) : '';
+    my $filter_raw = $c->request->query_parameters->{filter} || '';
+    my $blocking_stale_filter = ($filter_raw eq 'blocking_stale') ? 1 : 0;
+    my $stale_days = Comserv::Util::ProjectBlockingStale->normalize_stale_days(
+        $c->request->query_parameters->{stale_days}
+    );
 
     # CSC admin SiteName multi-select (reuses the existing site list — no new table).
     my $is_admin     = $c->session->{is_admin} || 0;
@@ -442,6 +448,7 @@ sub project :Path('project') :Args(0) {
     # Log the filter parameters
     $self->logging->log_with_details($c, 'debug', __FILE__, __LINE__, 'project', 
         "Filter parameters - Role: $role_filter, Project: $project_filter, Priority: $priority_filter"
+        . ($blocking_stale_filter ? ", filter=blocking_stale stale_days=$stale_days" : "")
         . ($is_csc_admin ? ", SiteNames: " . join(',', @selected_sites) : ""));
 
     # Read ?all=1 query parameter
@@ -456,6 +463,40 @@ sub project :Path('project') :Args(0) {
     
     # Enhance project data with additional fields needed for filtering
     $projects = $self->enhance_project_data($c, $projects);
+
+    my $blocking_stale_ids    = {};
+    my $blocking_stale_show   = {};
+    my $blocking_stale_counts = { total => 0, blocking => 0, referenced => 0, stale => 0 };
+    if ($blocking_stale_filter) {
+        my $collected = eval {
+            Comserv::Util::ProjectBlockingStale->collect(
+                $c->model('DBEncy'),
+                stale_days => $stale_days,
+            );
+        };
+        if ($@ || !$collected) {
+            $self->logging->log_with_details($c, 'error', __FILE__, __LINE__, 'project',
+                "Blocking/stale collect failed: $@");
+            $collected = {
+                ids    => {},
+                counts => $blocking_stale_counts,
+            };
+        }
+        $blocking_stale_ids    = $collected->{ids} || {};
+        $blocking_stale_counts = $collected->{counts} || $blocking_stale_counts;
+        $blocking_stale_show   = Comserv::Util::ProjectBlockingStale->expand_show_ids(
+            $projects, $blocking_stale_ids
+        );
+        my $flat_for_view = $self->_flatten_project_tree($projects);
+        my %in_tree = map { $_->{id} => 1 } @$flat_for_view;
+        $blocking_stale_counts->{visible} = scalar grep { $in_tree{$_} } keys %$blocking_stale_ids;
+        $self->logging->log_with_details($c, 'info', __FILE__, __LINE__, 'project',
+            "Blocking/stale filter matches=$blocking_stale_counts->{total} "
+            . "visible=$blocking_stale_counts->{visible} "
+            . "blocking=$blocking_stale_counts->{blocking} "
+            . "referenced=$blocking_stale_counts->{referenced} "
+            . "stale=$blocking_stale_counts->{stale} days=$stale_days");
+    }
 
     # Live/GET search: flatten the tree and return a ranked LIST of matching
     # projects (name / project_code / id). Word-or-prefix, not substring.
@@ -474,6 +515,9 @@ sub project :Path('project') :Args(0) {
         @search_hits = sort {
             ($b->{score} <=> $a->{score}) || ($a->{id} <=> $b->{id})
         } @scored;
+        if ($blocking_stale_filter) {
+            @search_hits = grep { $blocking_stale_show->{ $_->{id} } } @search_hits;
+        }
         $self->logging->log_with_details($c, 'info', __FILE__, __LINE__, 'project',
             "Project search q='$project_search' hits=" . scalar(@search_hits));
     }
@@ -486,6 +530,11 @@ sub project :Path('project') :Args(0) {
         priority_filter => $priority_filter,
         project_search => $project_search,
         search_hits => \@search_hits,
+        blocking_stale_filter => $blocking_stale_filter,
+        stale_days => $stale_days,
+        blocking_stale_ids => $blocking_stale_ids,
+        blocking_stale_show => $blocking_stale_show,
+        blocking_stale_counts => $blocking_stale_counts,
         all_link => $all_link,
         sites => $sites,
         is_csc_admin => $is_csc_admin,

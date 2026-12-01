@@ -1,0 +1,657 @@
+package Comserv::Util::DailyAgenda;
+
+# Daily agenda grouping + email for My day data.
+# Groups CalendarFeed::my_day_items into:
+#   1. personal and HealthKitchen items
+#   2. open blocking / priority work, grouped by worktree or project (max 4)
+#   3. data entry (priority 6-7)
+# The same structure is attached to GET /api/planning/my_day as `agenda`.
+#
+# Scheduling: maybe_run() is called from the :3001 health-primary hardware
+# monitor tick (every 5 minutes). It sends only inside a 90-minute window
+# after the per-user send time (default 05:15 America/Vancouver) and only
+# once per user per PT day (state file under ~/.comserv/state/daily_agenda).
+
+use strict;
+use warnings;
+use HTML::Entities qw(encode_entities);
+use File::Path qw(make_path);
+use File::Spec;
+use DateTime;
+
+use constant DEFAULT_SEND_HM     => '05:15';
+use constant DEFAULT_TZ          => 'America/Vancouver';
+use constant SEND_WINDOW_MIN     => 90;
+use constant MAX_WORK_GROUPS     => 4;
+use constant DEFAULT_USERNAME    => 'shanta';
+use constant DEFAULT_EMAIL       => 'shanta@computersystemconsulting.ca';
+use constant PREF_SEND_TIME      => 'planning.agenda_email_time';
+
+my $STATE_DIR = ($ENV{HOME} && $ENV{HOME} ne '/' ? $ENV{HOME} : '/home/shanta')
+              . '/.comserv/state/daily_agenda';
+
+sub default_send_hm { DEFAULT_SEND_HM }
+sub max_work_groups { MAX_WORK_GROUPS }
+sub send_window_min { SEND_WINDOW_MIN }
+sub pref_key        { PREF_SEND_TIME }
+sub state_dir       { $STATE_DIR }
+
+# ---- classification --------------------------------------------------------
+
+sub is_personal_or_hk {
+    my ($class, $h) = @_;
+    return 0 unless $h && ref $h eq 'HASH';
+    return 1 if $h->{is_personal};
+    return 1 if $h->{hk_slot};
+    return 0;
+}
+
+sub is_data_entry_item {
+    my ($class, $h) = @_;
+    return 0 unless $h && ref $h eq 'HASH';
+    my $p = $h->{priority};
+    return 0 unless defined $p && $p ne '';
+    $p = 0 + $p;
+    return ($p >= 6 && $p <= 7) ? 1 : 0;
+}
+
+# Open blocking or priority work (P1-P5, or unset/0, or is_blocking).
+# Data-entry and personal items are classified first and never reach here.
+sub is_work_item {
+    my ($class, $h) = @_;
+    return 0 unless $h && ref $h eq 'HASH';
+    return 1 if $h->{is_blocking};
+    my $p = $h->{priority};
+    return 1 if !defined $p || $p eq '';
+    return (0 + $p) <= 5 ? 1 : 0;
+}
+
+sub group_key {
+    my ($class, $h) = @_;
+    return 'other' unless $h && ref $h eq 'HASH';
+    my $wt = $h->{worktree};
+    return _slug($wt) if defined $wt && length $wt;
+    my $pn = $h->{project_name};
+    return 'project:' . _slug($pn) if defined $pn && length $pn;
+    my $pid = $h->{project_id};
+    return "project_id:$pid" if defined $pid && "$pid" =~ /^\d+$/ && $pid > 0;
+    return 'other';
+}
+
+sub group_label {
+    my ($class, $h, $key) = @_;
+    return $h->{worktree}     if $h && $h->{worktree};
+    return $h->{project_name} if $h && $h->{project_name};
+    return 'Other work'       if !$key || $key eq 'other';
+    $key =~ s/^project://;
+    $key =~ s/^project_id:/Project /;
+    return $key;
+}
+
+sub _slug {
+    my ($s) = @_;
+    $s = '' unless defined $s;
+    $s = lc $s;
+    $s =~ s/^\s+|\s+$//g;
+    $s =~ s/\s+/_/g;
+    return $s;
+}
+
+# ---- worktree map ----------------------------------------------------------
+
+sub project_worktree_map {
+    my ($class) = @_;
+    my %map;
+    my $cfg = eval {
+        require Comserv::Util::Git;
+        Comserv::Util::Git->_worktree_config();
+    } || {};
+    my $branches = (ref $cfg eq 'HASH' && ref $cfg->{branches} eq 'HASH')
+        ? $cfg->{branches} : {};
+    for my $name (keys %$branches) {
+        my $b = $branches->{$name} || {};
+        my $pid = $b->{project_id};
+        next unless defined $pid && "$pid" =~ /^\d+$/ && $pid > 0;
+        $map{0 + $pid} = $b->{label} || $name;
+    }
+    return \%map;
+}
+
+sub worktree_for_project {
+    my ($class, $project_id, $map, $schema) = @_;
+    return unless defined $project_id && "$project_id" =~ /^\d+$/ && $project_id > 0;
+    $map ||= $class->project_worktree_map;
+    my $pid = 0 + $project_id;
+    my $guard = 0;
+    while ($pid && $guard++ < 12) {
+        return $map->{$pid} if $map->{$pid};
+        last unless $schema;
+        my $row = eval { $schema->resultset('Project')->find($pid) } or last;
+        my $parent = eval { $row->get_column('parent_id') };
+        last unless defined $parent && "$parent" =~ /^\d+$/ && $parent > 0 && $parent != $pid;
+        $pid = 0 + $parent;
+    }
+    return;
+}
+
+sub enrich_items {
+    my ($class, $items, %opts) = @_;
+    return [] unless $items && ref $items eq 'ARRAY';
+    my $map = $opts{worktree_map} || $class->project_worktree_map;
+    for my $it (@$items) {
+        next unless $it && ref $it eq 'HASH';
+        next if defined $it->{worktree} && length $it->{worktree};
+        my $wt = $class->worktree_for_project($it->{project_id}, $map, $opts{schema});
+        $it->{worktree} = $wt if defined $wt && length $wt;
+    }
+    return $items;
+}
+
+# ---- grouping --------------------------------------------------------------
+
+sub build {
+    my ($class, $items, %opts) = @_;
+    $items = [] unless $items && ref $items eq 'ARRAY';
+    $class->enrich_items($items, %opts) unless $opts{no_enrich};
+
+    my (@personal, @data_entry, @work);
+    for my $it (@$items) {
+        next unless $it && ref $it eq 'HASH';
+        if ($class->is_personal_or_hk($it)) {
+            push @personal, $it;
+        }
+        elsif ($class->is_data_entry_item($it)) {
+            push @data_entry, $it;
+        }
+        elsif ($class->is_work_item($it)) {
+            push @work, $it;
+        }
+    }
+
+    my (@order, %groups);
+    for my $it (@work) {
+        my $key = $class->group_key($it);
+        if (!$groups{$key}) {
+            push @order, $key;
+            $groups{$key} = {
+                key          => $key,
+                label        => $class->group_label($it, $key),
+                worktree     => $it->{worktree},
+                project_id   => $it->{project_id},
+                project_name => $it->{project_name},
+                items        => [],
+            };
+        }
+        my $g = $groups{$key};
+        $g->{worktree}     ||= $it->{worktree};
+        $g->{project_name} ||= $it->{project_name};
+        $g->{project_id}   ||= $it->{project_id};
+        $g->{label} = $class->group_label($it, $key) if $it->{worktree} || $it->{project_name};
+        push @{ $g->{items} }, $it;
+    }
+
+    my @work_groups = map { $groups{$_} } @order;
+    my $overflow = 0;
+    if (@work_groups > MAX_WORK_GROUPS) {
+        $overflow     = @work_groups - MAX_WORK_GROUPS;
+        @work_groups  = @work_groups[ 0 .. MAX_WORK_GROUPS - 1 ];
+    }
+
+    return {
+        personal              => \@personal,
+        work_groups           => \@work_groups,
+        work_overflow_groups  => $overflow,
+        data_entry            => \@data_entry,
+    };
+}
+
+# ---- links / rendering -----------------------------------------------------
+
+sub planning_links {
+    return [
+        { label => 'CSC Daily Planning (workstation.local)', href => 'http://workstation.local:3001/planning/daily' },
+        { label => 'CSC Daily Planning (172.30.131.126)',    href => 'http://172.30.131.126:3001/planning/daily' },
+        { label => 'My day (workstation.local)',             href => 'http://workstation.local:4006/planning/my_day' },
+        { label => 'My day (172.30.131.126)',                href => 'http://172.30.131.126:4006/planning/my_day' },
+    ];
+}
+
+sub _item_href {
+    my ($it) = @_;
+    my $url = $it->{url} || '';
+    return $url if $url =~ /^https?:/i;
+    return "http://workstation.local:3001$url" if $url =~ m{^/};
+    my $id = $it->{record_id};
+    return $id ? "http://workstation.local:3001/todo/details?record_id=$id" : '';
+}
+
+sub _item_line {
+    my ($it) = @_;
+    my $time = $it->{time_lbl} || '';
+    my $subj = $it->{subject}  || '(no subject)';
+    my $site = $it->{sitename} || '';
+    my $bits = [];
+    push @$bits, $time if $time;
+    push @$bits, $subj;
+    push @$bits, "($site)" if $site;
+    if ($it->{hk_slot}) {
+        my $st = $it->{hk_done} ? 'done' : ($it->{hk_started} ? 'started' : 'not started');
+        push @$bits, "[HealthKitchen $it->{hk_slot} $st]";
+    }
+    return join(' ', @$bits);
+}
+
+sub render_text {
+    my ($class, $agenda, %opts) = @_;
+    $agenda ||= {};
+    my $date_lbl = $opts{date_label} || $opts{date} || '';
+    my @out;
+    push @out, $date_lbl ? "Your Comserv agenda — $date_lbl" : 'Your Comserv agenda';
+    push @out, '';
+
+    push @out, 'Personal and HealthKitchen';
+    push @out, '--------------------------';
+    my $pers = $agenda->{personal} || [];
+    if (@$pers) {
+        push @out, '- ' . _item_line($_) for @$pers;
+    } else {
+        push @out, '(none)';
+    }
+    push @out, '';
+
+    my $groups = $agenda->{work_groups} || [];
+    push @out, 'Priority and blocking work';
+    push @out, '--------------------------';
+    if (@$groups) {
+        for my $g (@$groups) {
+            push @out, ($g->{label} || $g->{key} || 'Work') . ':';
+            push @out, '  - ' . _item_line($_) for @{ $g->{items} || [] };
+        }
+        my $ov = $agenda->{work_overflow_groups} || 0;
+        push @out, "($ov more work group" . ($ov == 1 ? '' : 's') . " not shown; cap is 4)"
+            if $ov;
+    } else {
+        push @out, '(none)';
+    }
+    push @out, '';
+
+    push @out, 'Data entry';
+    push @out, '----------';
+    my $de = $agenda->{data_entry} || [];
+    if (@$de) {
+        push @out, '- ' . _item_line($_) for @$de;
+    } else {
+        push @out, '(none)';
+    }
+    push @out, '';
+
+    push @out, 'Links';
+    push @out, '-----';
+    for my $l (@{ $class->planning_links }) {
+        push @out, '- ' . $l->{label} . ': ' . $l->{href};
+    }
+    push @out, '';
+    return join("\n", @out) . "\n";
+}
+
+sub render_html {
+    my ($class, $agenda, %opts) = @_;
+    $agenda ||= {};
+    my $date_lbl = encode_entities($opts{date_label} || $opts{date} || '');
+    my $esc_line = sub {
+        my ($it) = @_;
+        my $href = _item_href($it);
+        my $text = encode_entities(_item_line($it));
+        return $href
+            ? qq{<a href="} . encode_entities($href) . qq{">$text</a>}
+            : $text;
+    };
+    my $list = sub {
+        my ($items) = @_;
+        $items ||= [];
+        return '<p style="margin:0 0 1em;color:#666">(none)</p>' unless @$items;
+        my $html = "<ul>\n";
+        for my $it (@$items) {
+            $html .= '  <li>' . $esc_line->($it) . "</li>\n";
+        }
+        $html .= "</ul>\n";
+        return $html;
+    };
+
+    my $html = qq{<div style="font-family:Georgia,serif;font-size:16px;line-height:1.4;color:#222">\n};
+    $html .= '<h1 style="font-size:1.25em">Your Comserv agenda';
+    $html .= " — $date_lbl" if $date_lbl;
+    $html .= "</h1>\n";
+
+    $html .= "<h2 style=\"font-size:1.1em\">Personal and HealthKitchen</h2>\n";
+    $html .= $list->($agenda->{personal});
+
+    $html .= "<h2 style=\"font-size:1.1em\">Priority and blocking work</h2>\n";
+    my $groups = $agenda->{work_groups} || [];
+    if (@$groups) {
+        for my $g (@$groups) {
+            my $lab = encode_entities($g->{label} || $g->{key} || 'Work');
+            $html .= "<h3 style=\"font-size:1em;margin-bottom:0.3em\">$lab</h3>\n";
+            $html .= $list->($g->{items});
+        }
+        my $ov = $agenda->{work_overflow_groups} || 0;
+        if ($ov) {
+            my $s = $ov == 1 ? 'group' : 'groups';
+            $html .= "<p style=\"color:#666\">$ov more work $s not shown (cap is 4).</p>\n";
+        }
+    } else {
+        $html .= '<p style="margin:0 0 1em;color:#666">(none)</p>';
+    }
+
+    $html .= "<h2 style=\"font-size:1.1em\">Data entry</h2>\n";
+    $html .= $list->($agenda->{data_entry});
+
+    $html .= "<h2 style=\"font-size:1.1em\">Links</h2>\n<ul>\n";
+    for my $l (@{ $class->planning_links }) {
+        my $lab  = encode_entities($l->{label});
+        my $href = encode_entities($l->{href});
+        $html .= qq{  <li><a href="$href">$lab</a></li>\n};
+    }
+    $html .= "</ul>\n</div>\n";
+    return $html;
+}
+
+sub date_label {
+    my ($class, $ymd) = @_;
+    return '' unless $ymd && $ymd =~ /^(\d{4})-(\d{2})-(\d{2})$/;
+    my $dt = eval { DateTime->new(year => $1, month => $2, day => $3, time_zone => DEFAULT_TZ) };
+    return $ymd unless $dt;
+    return $dt->strftime('%A, %B %d, %Y');
+}
+
+sub subject_for {
+    my ($class, $ymd, %opts) = @_;
+    my $label = $class->date_label($ymd);
+    my $subj  = $label ? "Your Comserv agenda — $label" : 'Your Comserv agenda';
+    $subj = '[TEST] ' . $subj if $opts{test};
+    return $subj;
+}
+
+# ---- send time / window ----------------------------------------------------
+
+sub parse_hm {
+    my ($class, $value) = @_;
+    return unless defined $value;
+    $value =~ s/^\s+|\s+$//g;
+    return if $value eq '' || lc($value) eq 'off';
+    return unless $value =~ /^([01]?\d|2[0-3]):([0-5]\d)$/;
+    return sprintf('%02d:%02d', $1, $2);
+}
+
+sub hm_to_minutes {
+    my ($class, $hm) = @_;
+    my $norm = $class->parse_hm($hm);
+    return unless defined $norm;
+    $norm =~ /^(\d{2}):(\d{2})$/;
+    return $1 * 60 + $2;
+}
+
+sub now_pt {
+    return DateTime->now(time_zone => DEFAULT_TZ);
+}
+
+sub today_ymd_pt {
+    my ($class, $now) = @_;
+    $now ||= $class->now_pt;
+    return $now->ymd;
+}
+
+sub now_minutes_pt {
+    my ($class, $now) = @_;
+    $now ||= $class->now_pt;
+    return $now->hour * 60 + $now->minute;
+}
+
+# True when $now is in [send_hm, send_hm + 90 minutes) in America/Vancouver.
+sub in_send_window {
+    my ($class, $send_hm, $now) = @_;
+    my $send_m = $class->hm_to_minutes($send_hm);
+    return 0 unless defined $send_m;
+    my $now_m  = $class->now_minutes_pt($now);
+    my $delta  = $now_m - $send_m;
+    $delta += 24 * 60 if $delta < 0;
+    return ($delta >= 0 && $delta < SEND_WINDOW_MIN) ? 1 : 0;
+}
+
+sub send_hm_for_user {
+    my ($class, $user, %opts) = @_;
+    my $pref;
+    if (exists $opts{pref}) {
+        $pref = $opts{pref};
+    }
+    elsif ($opts{c} && $user && $user->{user_id}) {
+        $pref = eval {
+            require Comserv::Util::UserPreferences;
+            Comserv::Util::UserPreferences->new->get($opts{c}, $user->{user_id}, PREF_SEND_TIME);
+        };
+    }
+    if (defined $pref && !ref $pref) {
+        (my $stripped = $pref) =~ s/^\s+|\s+$//g;
+        return if lc($stripped) eq 'off';
+        my $parsed = $class->parse_hm($pref);
+        return $parsed if defined $parsed;
+        # Invalid value: fall through to the username default.
+    }
+    # Default 05:15 only for Shanta (about 1.5 h before her 6:47 AM average start).
+    # Other users opt in by setting planning.agenda_email_time.
+    my $un = lc($user->{username} // '');
+    return DEFAULT_SEND_HM if $un eq DEFAULT_USERNAME;
+    return;
+}
+
+# ---- sent-today marker -----------------------------------------------------
+
+sub _state_path {
+    my ($class, $user_id, $ymd) = @_;
+    $user_id = 'unknown' unless defined $user_id && "$user_id" =~ /^\d+$/;
+    $ymd = $class->today_ymd_pt unless $ymd && $ymd =~ /^\d{4}-\d{2}-\d{2}$/;
+    return File::Spec->catfile($STATE_DIR, "sent.$user_id.$ymd");
+}
+
+sub already_sent {
+    my ($class, $user_id, $ymd) = @_;
+    return -e $class->_state_path($user_id, $ymd) ? 1 : 0;
+}
+
+sub mark_sent {
+    my ($class, $user_id, $ymd) = @_;
+    eval { make_path($STATE_DIR, { mode => 0700 }) };
+    my $path = $class->_state_path($user_id, $ymd);
+    open my $fh, '>', $path or return 0;
+    print {$fh} $class->now_pt->strftime('%Y-%m-%d %H:%M:%S %Z'), "\n";
+    close $fh;
+    eval { chmod 0600, $path };
+    return 1;
+}
+
+# ---- load day + send -------------------------------------------------------
+
+sub load_user_day {
+    my ($class, $schema, $user, $date, %opts) = @_;
+    require Comserv::Util::CalendarFeed;
+    my $visible = $opts{visible};
+    return Comserv::Util::CalendarFeed->my_day_items(
+        $schema,
+        user    => $user,
+        scope   => undef,
+        visible => $visible,
+        date    => $date,
+    );
+}
+
+sub build_for_user {
+    my ($class, $schema, $user, $date, %opts) = @_;
+    my $out = eval {
+        $class->load_user_day($schema, $user, $date, %opts);
+    } || { date => $date, sites => [], items => [] };
+    my $items = [ map { { %$_ } } @{ $out->{items} || [] } ];
+    my $agenda = $class->build($items, schema => $schema);
+    return {
+        date     => $out->{date} || $date,
+        sites    => $out->{sites} || [],
+        items    => $items,
+        agenda   => $agenda,
+        username => $user->{username},
+    };
+}
+
+sub recipient_email {
+    my ($class, $user) = @_;
+    my $email = $user && $user->{email};
+    return $email if $email && $email =~ /^[^@\s]+@[^@\s]+$/;
+    my $un = lc($user->{username} // '');
+    return DEFAULT_EMAIL if $un eq DEFAULT_USERNAME;
+    return;
+}
+
+sub send_agenda {
+    my ($class, $c, %opts) = @_;
+    my $user    = $opts{user} or return { ok => 0, error => 'no user' };
+    my $to      = $opts{to} || $class->recipient_email($user);
+    return { ok => 0, error => 'no recipient email' } unless $to;
+    my $date    = $opts{date} || $class->today_ymd_pt;
+    my $schema  = $opts{schema} || eval { $c->model('DBEncy') };
+    return { ok => 0, error => 'no schema' } unless $schema;
+
+    my $day = $opts{day} || $class->build_for_user($schema, $user, $date, %opts);
+    my $agenda = $day->{agenda};
+    my $label  = $class->date_label($date);
+    my $html   = $class->render_html($agenda, date => $date, date_label => $label);
+    my $text   = $class->render_text($agenda, date => $date, date_label => $label);
+    my $subj   = $class->subject_for($date, test => $opts{test} ? 1 : 0);
+
+    if ($opts{preview_path}) {
+        if (open my $fh, '>', $opts{preview_path}) {
+            print {$fh} $html;
+            close $fh;
+        }
+    }
+    if ($opts{dry_run}) {
+        return { ok => 1, dry_run => 1, to => $to, subject => $subj, html => $html, text => $text, day => $day };
+    }
+
+    my $ok = eval {
+        $c->model('Mail')->send_email(
+            $c, $to, $subj, $html,
+            $opts{site_id} || $c->stash->{site_id} || $c->session->{site_id},
+            {
+                html      => 1,
+                text_body => $text,
+                leader_name => 'Comserv Planning',
+                reply_to    => 'csc@computersystemconsulting.ca',
+            },
+        );
+    };
+    if ($@ || !$ok) {
+        my $err = $@ || ($c && $c->stash->{debug_msg}) || 'send_email failed';
+        $err =~ s/\s+at\s+\S+\s+line\s+\d+.*//s;
+        return { ok => 0, error => $err, to => $to, subject => $subj };
+    }
+    $class->mark_sent($user->{user_id}, $date) unless $opts{test} || $opts{no_mark};
+    return { ok => 1, to => $to, subject => $subj, date => $date };
+}
+
+# Users who should receive the agenda: Shanta (default 05:15) plus anyone
+# who has set planning.agenda_email_time to a clock time (not "off").
+sub candidate_users {
+    my ($class, $schema, $c) = @_;
+    my @users;
+    my $seen = {};
+    my $add = sub {
+        my ($row) = @_;
+        return unless $row;
+        my $id = eval { $row->id } || eval { $row->get_column('id') };
+        return unless $id && !$seen->{$id}++;
+        push @users, {
+            user_id  => $id,
+            username => scalar(eval { $row->get_column('username') } || ''),
+            email    => scalar(eval { $row->get_column('email') } || ''),
+            roles    => scalar(eval { $row->get_column('roles') } || ''),
+        };
+    };
+    my $rs = eval { $schema->resultset('User') } or return [];
+    my $shanta = eval {
+        $rs->search(\[ 'LOWER(username) = ?', DEFAULT_USERNAME ], { rows => 1 })->first;
+    };
+    $add->($shanta) if $shanta;
+
+    if ($c && eval { require Comserv::Util::UserPreferences; 1 }) {
+        my $prefs = eval {
+            $schema->resultset('UserPreference')->search({ pref_key => PREF_SEND_TIME });
+        };
+        if ($prefs) {
+            while (my $row = $prefs->next) {
+                my $uid = eval { $row->user_id } or next;
+                my $val = eval { $row->decoded_value };
+                next unless $class->parse_hm($val);
+                my $u = eval { $rs->find($uid) } or next;
+                $add->($u);
+            }
+        }
+    }
+    return \@users;
+}
+
+# Called from the :3001 health-primary tick. Never dies to the caller.
+sub maybe_run {
+    my ($class, $c, %opts) = @_;
+    my $out = eval { $class->_maybe_run($c, %opts) };
+    return $out if $out;
+    return { skipped => 1, reason => ($@ ? "error: $@" : 'unknown') };
+}
+
+sub _maybe_run {
+    my ($class, $c, %opts) = @_;
+    return { skipped => 1, reason => 'no context' } unless $c;
+    unless ($opts{force_primary}) {
+        require Comserv::Util::HealthPrimary;
+        my ($ok, $why) = Comserv::Util::HealthPrimary->decide($c);
+        return { skipped => 1, reason => "not health primary ($why)" } unless $ok;
+    }
+    my $schema = eval { $c->model('DBEncy') };
+    return { skipped => 1, reason => 'no schema' } unless $schema;
+
+    my $now  = $opts{now} || $class->now_pt;
+    my $date = $opts{date} || $class->today_ymd_pt($now);
+    my $users = $opts{users} || $class->candidate_users($schema, $c);
+    my @sent;
+    my @skipped;
+    for my $user (@$users) {
+        my %hm_opts = (c => $c);
+        $hm_opts{pref} = $opts{pref} if exists $opts{pref};
+        my $hm = $class->send_hm_for_user($user, %hm_opts);
+        unless ($hm) {
+            push @skipped, { username => $user->{username}, reason => 'no send time' };
+            next;
+        }
+        unless ($opts{force} || $class->in_send_window($hm, $now)) {
+            push @skipped, { username => $user->{username}, reason => "outside window ($hm)" };
+            next;
+        }
+        if (!$opts{force} && $class->already_sent($user->{user_id}, $date)) {
+            push @skipped, { username => $user->{username}, reason => 'already sent today' };
+            next;
+        }
+        my $res = $class->send_agenda($c, user => $user, date => $date, schema => $schema, test => $opts{test});
+        if ($res->{ok}) {
+            push @sent, $res;
+            eval {
+                require Comserv::Util::Logging;
+                Comserv::Util::Logging->instance->log_with_details(
+                    $c, 'info', __FILE__, __LINE__, 'daily_agenda',
+                    "Sent daily agenda to $res->{to} subject=$res->{subject}"
+                );
+            };
+        } else {
+            push @skipped, { username => $user->{username}, reason => $res->{error} };
+        }
+    }
+    return { skipped => (@sent ? 0 : 1), sent => \@sent, not_sent => \@skipped, date => $date };
+}
+
+1;
