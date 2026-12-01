@@ -637,8 +637,17 @@ sub _todo_to_my_day_item {
         sort_order      => 0 + (eval { $t->get_column('sort_order') } || 0),
         status          => scalar(_col_str($t, 'status')),
         priority        => 0 + (eval { $t->get_column('priority') } || 0),
+        is_blocking     => (eval { $t->get_column('is_blocking') } || 0) ? 1 : 0,
         url             => "/todo/details?record_id=$id",
     };
+    my $pid = eval { $t->get_column('project_id') };
+    if (defined $pid && "$pid" =~ /^\d+$/ && $pid > 0) {
+        $h->{project_id} = 0 + $pid;
+        $h->{project_url} = "/project/details?project_id=" . $h->{project_id};
+        my $proj = eval { $t->project };
+        my $pname = $proj ? eval { $proj->name } : undef;
+        $h->{project_name} = $pname if defined $pname && length $pname;
+    }
     $h->{is_personal} = $class->is_personal_item($h);
     my $hk = Comserv::Util::HealthKitchen::SlotRecipe->parse_slot(_col_str($t, 'comments'));
     $h->{hk_slot} = $hk if $hk && Comserv::Util::HealthKitchen::MealSlots->is_hk_day_slot($hk);

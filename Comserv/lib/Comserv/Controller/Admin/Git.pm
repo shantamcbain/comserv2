@@ -1214,7 +1214,8 @@ sub index :Path('/admin/git') :Args(0) {
         git_targets     => $self->git_service->list_targets($c),
         git_target      => $target_key,
         # Develop-server (zenflow worktree) registry — single source of truth via
-        # Comserv::Util::Git->build_worktree_list (reads root/config/worktrees.json).
+        # Comserv::Util::Git->build_worktree_list (worktrees.json branches/ports,
+        # plus external_repos merged from the shared registry).
         # The Git dashboard's "Develop Servers" card reuses the same data the planning
         # tab's "Branch Servers" panel shows, so the two can never drift.
         worktree_list   => $self->git_service->build_worktree_list,
@@ -2678,6 +2679,59 @@ Switch to a different Git branch
 sub switch_branch {
     my ($self, $c, $branch_name) = @_;
     return $self->git_service->switch_branch($c, $branch_name);
+}
+
+=head2 register_external_repo
+
+POST /admin/git/register_external_repo  (admin only)
+
+Write one external repo into the shared registry
+(~/.comserv/config/external_repos.json) so every Git page can list it.
+Validates key, path (must be a git repo under the process home directory), label, and
+optional hermes_port. CSRF uses the same token as Update-all. Does not
+edit a checkout's worktrees.json and does not start or stop any server.
+
+=cut
+
+sub register_external_repo :Path('/admin/git/register_external_repo') :Args(0) {
+    my ($self, $c) = @_;
+
+    return unless $self->admin_auth->require_admin_access($c, 'git_dashboard');
+
+    unless (($c->request->method || '') eq 'POST') {
+        $c->flash->{error_msg} = 'Registering an external repo requires a POST.';
+        $c->response->redirect($c->uri_for('/admin/git'));
+        return;
+    }
+    unless ($self->_update_all_csrf_ok($c)) {
+        $c->flash->{error_msg} = 'Security token expired. Reload the Git page and try again.';
+        $c->response->redirect($c->uri_for('/admin/git'));
+        return;
+    }
+
+    my $res = eval {
+        $self->git_service->register_shared_external_repo({
+            key         => $c->req->params->{key},
+            repo        => $c->req->params->{repo} // $c->req->params->{path},
+            label       => $c->req->params->{label},
+            hermes_port => $c->req->params->{hermes_port},
+        });
+    };
+    if (!$res) {
+        my $err = $@ || 'unknown error';
+        $self->logging->log_with_details($c, 'error', __FILE__, __LINE__, 'git_dashboard',
+            "register_external_repo died: $err");
+        $c->flash->{error_msg} = 'Could not register the external repo; see the application log.';
+        $c->response->redirect($c->uri_for('/admin/git'));
+        return;
+    }
+    if ($res->{ok}) {
+        $c->flash->{success_msg} = "Registered external repo '$res->{key}' in the shared registry.";
+        $c->response->redirect($c->uri_for('/admin/git', { target => $res->{key} }));
+        return;
+    }
+    $c->flash->{error_msg} = $res->{error} || 'Could not register the external repo.';
+    $c->response->redirect($c->uri_for('/admin/git'));
 }
 
 =head2 worktree_list

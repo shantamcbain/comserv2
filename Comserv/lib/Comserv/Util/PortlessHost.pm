@@ -20,7 +20,15 @@ Exempt (port kept untouched): dev.* hosts (dev.computersystemconsulting.ca),
 IP literals, localhost, single-label names and *.local/.localhost/.lan/.internal/
 .zero/.test/.example style dev names.
 
-Disable with COMSERV_PORTLESS_HOST=0.
+Public (non-exempt) hosts are also forced to psgi.url_scheme=https and
+SERVER_PORT 443. Production nginx listens only on :80 and sets
+X-Forwarded-Proto to $scheme (http), which overwrites Cloudflare's https and
+leaves Catalyst building http:// Location / uri_for URLs. Android then
+refuses the redirect as cleartext. Forcing https on public hostnames keeps
+redirects on https even when that header is wrong. Local http://workstation.local
+is exempt and is not changed. This does not trust a client-supplied
+X-Forwarded-Proto; the decision is the Host name. Disable the whole
+normalisation (including this) with COMSERV_PORTLESS_HOST=0.
 
 =cut
 
@@ -61,7 +69,12 @@ sub normalize_env {
     $env->{'comserv.orig_http_host'} = $hh if defined $hh && length $hh && $hh ne $h;  # for RequestTrace logging
     $env->{HTTP_HOST} = $h if defined $hh && length $hh;
     $env->{SERVER_NAME} = $h if defined $env->{SERVER_NAME} && $env->{SERVER_NAME} =~ /^\Q$h\E$/i;
-    $env->{SERVER_PORT} = (($env->{'psgi.url_scheme'} // '') eq 'https') ? 443 : 80;
+    # Public hostnames are https by Host name, not by a client header.
+    # Production nginx sets X-Forwarded-Proto to http and may omit
+    # CF-Visitor. Trusting either header leaves Android with a cleartext
+    # redirect. Exempt hosts already returned above and are not changed.
+    $env->{'psgi.url_scheme'} = 'https';
+    $env->{SERVER_PORT} = 443;
     return $env;
 }
 
