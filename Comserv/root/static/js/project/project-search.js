@@ -158,7 +158,11 @@
     function directSubCards(card) {
         var body = bodyFor(card);
         if (!body) return [];
-        return Array.prototype.slice.call(body.querySelectorAll(':scope > .collapsible-card'));
+        // Sub-projects are wrapped in .sub-projects-container, not direct
+        // children of the card body.
+        return Array.prototype.slice.call(body.querySelectorAll(
+            ':scope > .collapsible-card, :scope > .sub-projects-container > .collapsible-card'
+        ));
     }
 
     function allDescendantCards(card) {
@@ -293,6 +297,16 @@
             if (pf) pf.value = '';
             var pj = document.getElementById('project_filter');
             if (pj) pj.value = '';
+            var att = document.getElementById('attention_filter');
+            var hadServerFilter = att && att.value;
+            if (att) att.value = '';
+            var sd = document.getElementById('stale_days');
+            if (sd) sd.value = '30';
+            // Blocking / stale is applied on the server; reload the unfiltered page.
+            if (hadServerFilter) {
+                window.location.href = '/project/project';
+                return;
+            }
             this._apply();
         },
         _apply: function (searchValue) {

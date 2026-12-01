@@ -226,12 +226,12 @@ my %TARGET_HOSTS = (
 
 # A registered repo that is NOT a Comserv worktree. Key match is
 # case-insensitive because resolve_target lowercases the selector value.
-# Path comes only from worktrees.json — never from the browser.
+# Path comes from the merged shared registry plus any per-checkout
+# worktrees.json entry — never from the browser.
 sub external_repo {
     my ($self, $key) = @_;
     return undef unless defined $key && length $key;
-    my $cfg = eval { _worktree_config() } || {};
-    my $ext = $cfg->{external_repos} || {};
+    my $ext = eval { _merged_external_repos() } || {};
     return undef unless ref $ext eq 'HASH';
     for my $k (keys %$ext) {
         next unless lc($k) eq lc($key);
@@ -306,13 +306,13 @@ sub resolve_target {
         # UNKNOWN TARGET FAILS CLOSED. This used to fall back to the local repo, so
         # /admin/git?target=<typo-or-lost-registry-key> quietly showed -- and committed
         # to -- the Comserv checkout while the URL claimed another repo. An empty
-        # `external_repos` in worktrees.json is the usual cause (that file is gitignored
-        # and hand-edited, so an outside rewrite can drop a key with no trace). Return a
-        # target with NO repo so every op fails with this reason instead.
+        # an empty or stale `external_repos` in worktrees.json (that file is gitignored
+        # and hand-edited) or a missing shared registry entry is the usual cause. Return
+        # a target with NO repo so every op fails with this reason instead.
         $self->logging->log_with_details($c, 'error', __FILE__, __LINE__, 'git_target',
             "Unknown git target '$target' — no %TARGET_HOSTS entry and no matching "
-          . "external_repos key in root/config/worktrees.json; refusing to fall back to "
-          . "the local repo");
+          . "external_repos key in the shared registry or root/config/worktrees.json; "
+          . "refusing to fall back to the local repo");
         return {
             mode  => 'unknown',
             repo  => undef,
@@ -320,7 +320,8 @@ sub resolve_target {
             label => "Unknown target '$target'",
             key   => $target,
             error => "Unknown git target '$target': register it under external_repos in "
-                   . "root/config/worktrees.json (label, repo, hermes_port) or add a host row.",
+                   . "~/.comserv/config/external_repos.json or root/config/worktrees.json "
+                   . "(label, repo, hermes_port) or add a host row.",
         };
     }
 
@@ -347,8 +348,7 @@ sub list_targets {
     for my $k (sort keys %TARGET_HOSTS) {
         push @out, { key => $k, label => $TARGET_HOSTS{$k}{label} // $k };
     }
-    my $cfg = eval { _worktree_config() } || {};
-    my $ext = $cfg->{external_repos} || {};
+    my $ext = eval { _merged_external_repos() } || {};
     if (ref $ext eq 'HASH') {
         for my $k (sort keys %$ext) {
             my $spec = $ext->{$k};
@@ -1861,6 +1861,15 @@ sub _worktree_row {
 # Tests set this to a temp file. Production leaves it unset.
 our $WORKTREE_CONFIG_CANONICAL;
 
+# Shared external-repo registry (android, OpenBafangTool, ...). Tests set this
+# to a temp file. Production reads $HOME/.comserv/config/external_repos.json.
+# Not an environment key: a missing file is fail-soft and is not required.
+our $EXTERNAL_REPOS_REGISTRY;
+
+# Tests may point this at a temp directory. The default is the process home
+# directory ($ENV{HOME}), overridable by $EXTERNAL_REPOS_ALLOWED_ROOT.
+our $EXTERNAL_REPOS_ALLOWED_ROOT;
+
 # One path for the excluded registry. An env var wins, then the primary
 # checkout derived from this file's git dir. No home-directory constant: on
 # another host that constant would miss and every checkout would keep a
@@ -1970,6 +1979,11 @@ sub _worktree_config {
     return $_wt_config;
 }
 
+sub _reset_worktree_config_cache {
+    undef $_wt_config;
+    undef $_wt_config_mtime;
+}
+
 sub worktree_base_dir { return _worktree_config()->{base_dir}; }
 
 # Fresh, cache-bypassing read of worktrees.json used by the PORT-ALLOCATION path
@@ -1987,6 +2001,189 @@ sub _worktree_json_fresh {
     };
     return $j if $j && ref $j eq 'HASH';
     return { base_dir => "$ENV{HOME}/.comserv/worktrees", branches => {} };
+}
+
+# Path of the machine-wide external repo registry. Missing is fine (fail-soft).
+sub _external_repos_registry_path {
+    return $EXTERNAL_REPOS_REGISTRY
+        if defined $EXTERNAL_REPOS_REGISTRY && length $EXTERNAL_REPOS_REGISTRY;
+    my $home = $ENV{HOME} // '';
+    return unless length $home;
+    return "$home/.comserv/config/external_repos.json";
+}
+
+sub _external_repos_allowed_root {
+    return $EXTERNAL_REPOS_ALLOWED_ROOT
+        if defined $EXTERNAL_REPOS_ALLOWED_ROOT && length $EXTERNAL_REPOS_ALLOWED_ROOT;
+    my $home = $ENV{HOME};
+    return $home if defined $home && length $home;
+    return '';
+}
+
+# Fail-soft: missing, unreadable, or invalid JSON becomes {}. Accepts a flat
+# { key => { repo, label, hermes_port? } } object, or the same object wrapped
+# as { external_repos => { ... } }.
+sub _shared_external_repos {
+    my $file = _external_repos_registry_path();
+    return {} unless defined $file && length $file && -f $file;
+    my $j = eval {
+        my $raw = do { local $/; open my $fh, '<', $file or die $!; <$fh> };
+        decode_json($raw);
+    };
+    return {} unless $j && ref $j eq 'HASH';
+    if (exists $j->{external_repos} && ref $j->{external_repos} eq 'HASH') {
+        my $has_direct = 0;
+        for my $k (keys %$j) {
+            next if $k eq 'external_repos';
+            next unless ref $j->{$k} eq 'HASH';
+            if (exists $j->{$k}{repo} || exists $j->{$k}{label}) {
+                $has_direct = 1;
+                last;
+            }
+        }
+        $j = $j->{external_repos} unless $has_direct;
+    }
+    my %out;
+    for my $k (keys %$j) {
+        next unless defined $k && $k =~ /^[a-z0-9_-]+$/;
+        next unless ref $j->{$k} eq 'HASH';
+        $out{$k} = $j->{$k};
+    }
+    return \%out;
+}
+
+sub _local_external_repos {
+    my $cfg = eval { _worktree_config() } || {};
+    my $ext = $cfg->{external_repos};
+    return {} unless $ext && ref $ext eq 'HASH';
+    return $ext;
+}
+
+# Shared first, then per-checkout entries. A per-checkout key wins on clash.
+# Branches and ports stay in worktrees.json and are not read from the shared file.
+sub _merged_external_repos {
+    my $shared = _shared_external_repos();
+    my $local  = _local_external_repos();
+    return { %$shared, %$local };
+}
+
+=head2 register_shared_external_repo(\%spec)
+
+Admin helper: validate and write one external repo into the shared registry
+file. C<key> must match C<[a-z0-9_-]>. C<repo> (or C<path>) must exist, be a
+git checkout, and stay under the allowed root (the process home directory
+C<$ENV{HOME}>, overridable by C<$EXTERNAL_REPOS_ALLOWED_ROOT>).
+C<label> is required. C<hermes_port> is optional. Does not edit worktrees.json.
+Returns C<{ ok =E<gt> 1, key, repo, label, hermes_port? }> or C<{ ok =E<gt> 0, error =E<gt> ... }>.
+
+=cut
+
+sub register_shared_external_repo {
+    my ($self, $args) = @_;
+    $args = {} unless $args && ref $args eq 'HASH';
+
+    my $key = defined $args->{key} ? lc($args->{key}) : '';
+    $key =~ s/^\s+|\s+$//g;
+    unless ($key =~ /^[a-z0-9_-]+$/) {
+        return { ok => 0, error => 'Key must be lowercase letters, digits, underscore or hyphen.' };
+    }
+
+    my $label = defined $args->{label} ? $args->{label} : '';
+    $label =~ s/^\s+|\s+$//g;
+    return { ok => 0, error => 'Label is required.' } unless length $label;
+    return { ok => 0, error => 'Label is too long.' } if length $label > 120;
+    return { ok => 0, error => 'Label contains invalid characters.' } if $label =~ /[\x00-\x1f<>]/;
+
+    my $repo = defined $args->{repo} ? $args->{repo}
+             : defined $args->{path} ? $args->{path}
+             : '';
+    $repo =~ s/^\s+|\s+$//g;
+    my $root = _external_repos_allowed_root();
+    $root =~ s{/+$}{};
+    # An empty root makes index($repo, "/") == 0 and would allow every absolute path.
+    return { ok => 0, error => 'Allowed root is not configured.' } unless length $root;
+    unless (length $repo && $repo =~ m{^/} && $repo !~ m{/\.\.(?:/|$)}
+            && ($repo eq $root || index($repo, "$root/") == 0)) {
+        return { ok => 0, error => "Path must be an absolute path under $root." };
+    }
+    my $real = eval { Cwd::realpath($repo) };
+    unless ($real && -d $real && ($real eq $root || index($real, "$root/") == 0)) {
+        return { ok => 0, error => "Path does not exist or is not a directory under $root." };
+    }
+    unless (-e "$real/.git") {
+        return { ok => 0, error => 'Path is not a git repository.' };
+    }
+
+    my $port;
+    my $hp = $args->{hermes_port};
+    if (defined $hp && $hp ne '') {
+        unless ($hp =~ /^\d+$/ && $hp >= 1 && $hp <= 65535) {
+            return { ok => 0, error => 'hermes_port must be an integer 1-65535.' };
+        }
+        $port = int($hp);
+    }
+
+    my $file = _external_repos_registry_path();
+    return { ok => 0, error => 'Shared registry path is not configured.' }
+        unless defined $file && length $file;
+
+    my $dir = $file;
+    $dir =~ s{/[^/]+$}{};
+    if (length $dir && !-d $dir) {
+        require File::Path;
+        my $ok_dir = eval { File::Path::make_path($dir); 1 };
+        return { ok => 0, error => "Cannot create registry directory $dir: $@" }
+            unless $ok_dir && -d $dir;
+    }
+
+    my $entry  = { repo => $real, label => $label };
+    $entry->{hermes_port} = $port if defined $port;
+
+    # Lock a sibling, not the registry file. _write_registry_file renames a
+    # temp into place, so a flock on $file would stick to the old inode.
+    my $lock = $file . '.lock';
+    open my $lfh, '>>', $lock or do {
+        my $err = $!;
+        $self->_ext_repo_log("Cannot lock shared registry: $err");
+        return { ok => 0, error => "Cannot lock shared registry: $err" };
+    };
+    unless (flock($lfh, LOCK_EX)) {
+        my $err = $!;
+        close $lfh;
+        $self->_ext_repo_log("Cannot lock shared registry: $err");
+        return { ok => 0, error => "Cannot lock shared registry: $err" };
+    }
+
+    my $shared = _shared_external_repos();
+    $shared->{$key} = $entry;
+
+    my $ok = eval { _write_registry_file($file, $shared); 1 };
+    my $write_err = $@;
+    close $lfh;
+    unless ($ok) {
+        # Caller flashes $error. This log is what the audit trail sees.
+        $self->_ext_repo_log("Failed to write shared registry: $write_err");
+        return { ok => 0, error => "Failed to write shared registry: $write_err" };
+    }
+
+    my $out = { ok => 1, key => $key, repo => $real, label => $label };
+    $out->{hermes_port} = $port if defined $port;
+    return $out;
+}
+
+# Lock/write failures are returned to the admin flash. The audit trail only
+# sees log_with_details, so those failures are logged here. $c is not in scope.
+# The eval guards the logger only: a logging failure must not replace the
+# error this method returns to the caller.
+sub _ext_repo_log {
+    my ($self, $msg) = @_;
+    eval {
+        return unless $self && $self->can('logging');
+        my $log = $self->logging;
+        return unless $log;
+        $log->log_with_details(undef, 'error', __FILE__, __LINE__,
+            'register_shared_external_repo', $msg);
+    };
 }
 
 # Build the worktree/develop-server registry for UI surfaces (the planning tab's
@@ -2064,7 +2261,9 @@ sub build_worktree_list {
 
     # Repos that are not Comserv checkouts. No Catalyst port, no server cmd.
     # The row is a git + Hermes target only. Files stay in their own tree.
-    my $ext = $cfg->{external_repos} || {};
+    # Union of the shared registry and this checkout's worktrees.json
+    # (per-checkout wins on a key clash).
+    my $ext = eval { _merged_external_repos() } || {};
     if (ref $ext eq 'HASH') {
         for my $name (sort keys %$ext) {
             my $b = $ext->{$name} || {};

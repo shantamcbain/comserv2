@@ -91,15 +91,45 @@ sub send_email {
     }
 
     # Create Email::MIME message (Email::MIME is installed; MIME::Lite is not)
-    my $msg = Email::MIME->create(
-        header_str => \@headers,
-        attributes => {
-            content_type => $is_html ? 'text/html' : 'text/plain',
-            encoding     => 'quoted-printable',
-            charset      => 'UTF-8',
-        },
-        body_str => $body,
-    );
+    my $text_alt = $opts->{text_body};
+    $text_alt = undef if defined $text_alt && (ref $text_alt || $text_alt eq '');
+
+    my $msg;
+    if ($is_html && defined $text_alt) {
+        # multipart/alternative: plain text first, HTML last (preferred part).
+        my $text_part = Email::MIME->create(
+            attributes => {
+                content_type => 'text/plain',
+                encoding     => 'quoted-printable',
+                charset      => 'UTF-8',
+            },
+            body_str => $text_alt,
+        );
+        my $html_part = Email::MIME->create(
+            attributes => {
+                content_type => 'text/html',
+                encoding     => 'quoted-printable',
+                charset      => 'UTF-8',
+            },
+            body_str => $body,
+        );
+        $msg = Email::MIME->create(
+            header_str => \@headers,
+            attributes => { content_type => 'multipart/alternative' },
+            parts      => [ $text_part, $html_part ],
+        );
+    }
+    else {
+        $msg = Email::MIME->create(
+            header_str => \@headers,
+            attributes => {
+                content_type => $is_html ? 'text/html' : 'text/plain',
+                encoding     => 'quoted-printable',
+                charset      => 'UTF-8',
+            },
+            body_str => $body,
+        );
+    }
 
     $self->logging->log_with_details($c, 'info', __FILE__, __LINE__, 'send_email',
         "Message built: From='$from_header' To='$to' Subject='$subject'" .

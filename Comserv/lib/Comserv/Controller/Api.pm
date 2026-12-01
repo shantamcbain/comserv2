@@ -756,17 +756,22 @@ sub api_app_ping :Path('app/ping') :Args(0) {
 sub api_app_context :Path('app/context') :Args(0) {
     my ($self, $c) = @_;
     require JSON;
+    require Comserv::Util::AppSessionAuth;
 
-    # Same gate as the other inventory app routes: a live session (or a token)
-    # from a real client; LAN/local calls pass, which is how the build is tested.
-    $self->_api_authenticate_inventory($c);
+    # Cookie session (comserv_session / comserv_session_<port>) or Bearer.
+    # No LAN bypass: an unauthenticated caller must get 401 {success:0, code}.
+    my $id = Comserv::Util::AppSessionAuth->identify($c);
+    unless ($id && $id->{ok}) {
+        Comserv::Util::AppSessionAuth->reject($c, $id);
+    }
 
-    my $username = eval { $c->session->{username} } || '';
+    my $username = $id->{username} || '';
     my $inv      = $c->controller('Inventory');
     my ($sites, $current) = $inv->_app_site_names($c);
 
-    # A shared host name that resolves to no site: use the user's own site rather
-    # than any hardcoded default.
+    # A shared host name that resolves to no site: use the identity's site,
+    # then the user's own site, rather than any hardcoded default.
+    $current = $id->{sitename} if (!defined $current || !length $current) && $id->{sitename};
     $current = $sites->[0] // '' unless defined $current && length $current;
 
     my ($item_count, $supplier_count) = (0, 0);
@@ -789,12 +794,11 @@ sub api_app_context :Path('app/context') :Args(0) {
     $c->res->content_type('application/json');
     $c->res->body(JSON::encode_json({
         success        => 1,
-        sitename       => $current,
+        username       => $username,
         user           => $username,
-        # 0 means the request carried no live session: every API call will then be
-        # answered as an anonymous visitor on this host, which reads as CSC. The
-        # app must ask the user to log in again rather than silently show CSC.
-        authenticated  => (length($username) ? 1 : 0),
+        sitename       => $current,
+        roles          => $id->{roles} || [],
+        authenticated  => 1,
         domain         => scalar($c->req->uri->host // ''),
         sites          => $sites,
         item_count     => $item_count,
@@ -2572,9 +2576,11 @@ sub api_todo_get :Path('todo') :Args(1) {
 GET /api/planning/my_day?date=YYYY-MM-DD
 
 The caller's todos for that day (default today) across every SiteName from
-calendar phase 1 (CalendarFeed::feed_sites + my_day_items). Auth: session or
-Bearer token (no LAN bypass). A calendar-feed token is accepted when its
-scope is calendar,todo / read / own_only.
+calendar phase 1 (CalendarFeed::feed_sites + my_day_items). Also returns
+an C<agenda> object that groups those items: personal/HealthKitchen first,
+then up to four worktree/project work groups, then data entry. Auth:
+session or Bearer token (no LAN bypass). A calendar-feed token is accepted
+when its scope is calendar,todo / read / own_only.
 
 =cut
 
@@ -2615,10 +2621,29 @@ sub api_planning_my_day :Path('planning/my_day') :Args(0) {
         return;
     }
     my @items = map { { %$_ } } @{ $out->{items} || [] };
+    # Build the agenda from 0/1 flags first. JSON boolean refs (\1/\0)
+    # are always true in Perl, so they must be applied after grouping.
+    my $agenda = eval {
+        require Comserv::Util::DailyAgenda;
+        Comserv::Util::DailyAgenda->build(\@items, schema => $schema);
+    };
+    my $agenda_err = $@;
+    if ($agenda_err || ref($agenda) ne 'HASH') {
+        $self->logging->log_with_details($c, 'error', __FILE__, __LINE__, 'api_planning_my_day',
+            "DailyAgenda->build failed for user=" . _api_log_name($gate->{username}) . ": " . ($agenda_err || 'empty result'));
+        $agenda = {
+            personal             => [],
+            work_groups          => [],
+            work_overflow_groups => 0,
+            data_entry           => [],
+        };
+    }
     for my $it (@items) {
         $it->{is_personal} = $it->{is_personal} ? \1 : \0;
         $it->{is_fixed}    = $it->{is_fixed}    ? \1 : \0;
+        $it->{is_blocking} = $it->{is_blocking} ? \1 : \0;
     }
+
     $self->logging->log_with_details($c, 'info', __FILE__, __LINE__, 'api_planning_my_day',
         sprintf("my_day user=%s via=%s date=%s items=%d sites=%s",
             _api_log_name($gate->{username}), _api_log_name($gate->{via}), $date,
@@ -2628,6 +2653,7 @@ sub api_planning_my_day :Path('planning/my_day') :Args(0) {
         username => $gate->{username},
         sites    => $out->{sites} || [],
         items    => \@items,
+        agenda   => $agenda,
     });
 }
 
@@ -4787,11 +4813,14 @@ sub _app_server_targets {
 sub api_app_server_info :Path('app/server-info') :Args(0) {
     my ($self, $c) = @_;
 
-    unless ($c->session->{username} && $c->session->{user_id}) {
-        $c->res->status(401);
-        $c->res->content_type('application/json');
-        $c->res->body(encode_json({ success => 0, error => 'not_authenticated' }));
-        $c->detach();
+    require Comserv::Util::AppSessionAuth;
+    my $ident = Comserv::Util::AppSessionAuth->identify($c);
+    unless ($ident && $ident->{ok}) {
+        # Keep error='not_authenticated' so existing app clients still match,
+        # and add code so the 401 shape is {success:0, error, code}.
+        $ident = { %{ $ident || {} }, error => 'not_authenticated', code => 'not_authenticated', status => 401 }
+            if !$ident || ($ident->{code} // '') eq 'not_authenticated';
+        Comserv::Util::AppSessionAuth->reject($c, $ident);
     }
 
     require Comserv::Util::SystemInfo;

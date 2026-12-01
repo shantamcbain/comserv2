@@ -374,6 +374,15 @@ sub run :Path('/admin/hardware_monitor/run') :Args(0) {
     }
     return if Comserv::Util::HealthPrimary->skip_response($c, 'hardware_monitor.run');
 
+    # Daily My day agenda email (05:15 PT default). Only runs on the health
+    # primary (:3001). Failures here must never affect hardware monitoring.
+    eval {
+        require Comserv::Util::DailyAgenda;
+        Comserv::Util::DailyAgenda->maybe_run($c);
+        1;
+    };
+
+
     # Canonical, deterministic node identity shared by `run` (writes heartbeat)
     # and `watchdog` (queries it). get_system_identifier() appends a volatile
     # runtime tag (" (Standalone)"/" (Docker)") and the listening port, which is
