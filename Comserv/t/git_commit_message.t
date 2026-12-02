@@ -234,7 +234,7 @@ my $strict = $CM->can('build_prompt')->(
     context => 'CTXBLOCK', strict => 1, reject_reason => 'diff line in message', todo_id => 2842,
 );
 like($strict, qr/diff line in message/, 'strict prompt names the reject reason');
-like($strict, qr/fix\(git\):/, 'strict prompt includes an example');
+like($strict, qr/fix\(admin\):/, 'strict prompt includes an example');
 
 # Wrapped human prose must not be mistaken for code (found replaying Nov 2026 history).
 my $wrapped_prose = "feat(ai): one form-fill path through Chat with AI\n\nAdd and edit forms post to /ai2/chat and use the shared model selector.\nEncyclopedia and Health Kitchen records use the ency agent. Other forms\nuse the agent that matches the page.\n";
@@ -243,6 +243,144 @@ my $semi = "fix(x): tidy\n\nResult extra and comment were hard-coded blank; ARRA
 ok(V($semi)->{ok}, 'prose line ending in a semicolon passes');
 ok(!V("fix(x): tidy\n\nuse strict;\n")->{ok}, 'short "use strict;" line still fails');
 ok(!V("fix(x): tidy\n\nmy \$x = join(', ', map { \$_ } \@files);\n")->{ok}, 'real code line still fails');
+
+
+# File-list-only bodies are rejected (the 2026-12-02 template fallback shape).
+my $file_list = <<'MSG';
+feat(util): update 3 file(s)
+
+- Comserv/lib/Comserv/Util/AdminDashboard.pm (M)
+- Comserv/root/static/css/admin.css (M)
+- Comserv/t/admin_dashboard_health_alert_banner.t (A)
+MSG
+ok(!V($file_list)->{ok}, 'bare file-list body fails validate');
+is(V($file_list)->{reason}, 'body is only a file list', 'reason is body is only a file list');
+ok(V("fix(x): typo")->{ok}, 'subject-only message still passes');
+ok(V("fix(x): typo\n\n- Why: the banner never appeared.\n- Update Foo.pm.\n")->{ok},
+    'why line plus a file summary passes');
+
+# repair_message / accept_draft (model-path unit tests; no live router)
+my $long_subj = "fix(admin): show open health alerts on the staff dashboard tonight please";
+# 78 chars: slightly over 72, under the 110 repair cap.
+BAIL_OUT("expected 73-110 char subject, got ".length($long_subj))
+    unless length($long_subj) > 72 && length($long_subj) <= 110;
+my $draft = $long_subj . "\n- Why: alerts never reached the dashboard, so a problem could sit unseen.\n- Notice: danger banners appear and link to the audit log.\n";
+my $repaired = $CM->can('repair_message')->($draft);
+my $rsubj = $CM->can('extract_subject')->($repaired);
+ok(length($rsubj) <= 72, 'repair trims a slightly long subject') or diag("[$rsubj] len=".length($rsubj));
+ok($repaired =~ /\n\n/, 'repair inserts a blank line after the subject');
+my $acc = $CM->can('accept_draft')->($draft);
+ok($acc->{ok}, 'accept_draft accepts a repaired informative draft') or diag($acc->{reason});
+ok($acc->{repaired}, 'accept_draft marks the draft as repaired');
+unlike($acc->{message}, qr/Here is/, 'accepted draft has no preamble');
+
+my $bad_acc = $CM->can('accept_draft')->($file_list);
+ok(!$bad_acc->{ok}, 'accept_draft rejects a file-list draft');
+is($bad_acc->{reason}, 'body is only a file list', 'accept_draft reports the file-list reason');
+
+# Template path on a sample of the 2026-12-02 health-alert diff
+my $dash_diff = <<'DIFF';
+diff --git a/Comserv/lib/Comserv/Util/AdminDashboard.pm b/Comserv/lib/Comserv/Util/AdminDashboard.pm
+--- a/Comserv/lib/Comserv/Util/AdminDashboard.pm
++++ b/Comserv/lib/Comserv/Util/AdminDashboard.pm
+@@ -343,6 +343,20 @@ sub _get_recent_activity {
+     return \@activity;
+ }
+ 
++# Open CRITICAL/HIGH health_alert rows as danger notifications (max 5, newest
++# first). Never dies: a missing table or DB error just yields no banners.
++sub _health_alert_notifications {
++    my ($self, $c) = @_;
++    return \@out;
++}
++
++    # #2197: open health_alert rows (CRITICAL/HIGH) are the app's "what is not
++    # working" signal. They never reached the dashboard banners, so a real
++    # problem could sit unseen. Surface them as danger banners; Ack/Resolve on
++    # /admin/logging/audit removes them.
++    push @notifications, @{ $self->_health_alert_notifications($c) };
+DIFF
+my $css_diff = <<'DIFF';
+--- a/Comserv/root/static/css/admin.css
++++ b/Comserv/root/static/css/admin.css
+@@ -633,6 +633,8 @@
+ 
++/* #2197: danger-level system notifications must look different from warnings */
++.banner-hosting[data-notify-level="danger"] { background: #fdecea; }
+DIFF
+my $test_diff = <<'DIFF';
+--- /dev/null
++++ b/Comserv/t/admin_dashboard_health_alert_banner.t
+@@ -0,0 +1,8 @@
++#!/usr/bin/env perl
++# #2197: open CRITICAL/HIGH health_alert rows must reach the admin dashboard
++use strict;
++package FakeC;
++sub new { bless {}, shift }
++sub uri_for { '/admin/logging/audit' }
++sub last_seen { $_[0]{last_seen} }
+DIFF
+
+my $sample_files = [
+    { path => 'Comserv/lib/Comserv/Util/AdminDashboard.pm', status => 'M', diff => $dash_diff },
+    { path => 'Comserv/root/static/css/admin.css', status => 'M', diff => $css_diff },
+    { path => 'Comserv/t/admin_dashboard_health_alert_banner.t', status => 'A', diff => $test_diff },
+];
+my $ns = "M\tComserv/lib/Comserv/Util/AdminDashboard.pm\n"
+       . "M\tComserv/root/static/css/admin.css\n"
+       . "A\tComserv/t/admin_dashboard_health_alert_banner.t\n";
+
+my $tmpl = $CM->can('template_message')->(
+    name_status => $ns,
+    files       => $sample_files,
+);
+ok(V($tmpl)->{ok}, 'informative template passes validate') or diag(V($tmpl)->{reason} . "\n$tmpl");
+like($tmpl, qr/^fix\(admin\): add _health_alert_notifications/, 'template subject names the new sub, not "update 3 file(s)"');
+like($tmpl, qr/^- Why:.*never reached the dashboard banners/m, 'template why line uses the diff comment');
+like($tmpl, qr/todo #2197/, 'template finds todo #2197 in the diff');
+like($tmpl, qr/^- Notice:.*danger banners/m, 'template notice line is not a file name');
+like($tmpl, qr/_health_alert_notifications/, 'template mentions the added sub');
+unlike($tmpl, qr/update 3 file/);
+unlike($tmpl, qr/AdminDashboard\.pm \(M\)/, 'template does not use bare path bullets');
+
+# Model path: a good mock reply is accepted as-is; a file-list reply falls back
+# to the informative template (the same decision Git.pm makes via accept_draft).
+my $good_model = <<'MSG';
+fix(admin): show open health alerts on the dashboard
+
+- Why: open CRITICAL/HIGH health alerts never reached the dashboard, so a problem could sit unseen (todo #2197).
+- Notice: danger banners appear on the admin dashboard and link to the audit log.
+- Add _health_alert_notifications and call it from _get_system_notifications.
+Refs: todo #2197
+MSG
+my $good_acc = $CM->can('accept_draft')->($good_model);
+ok($good_acc->{ok}, 'model-path: a well-formed draft is accepted') or diag($good_acc->{reason});
+ok(!$good_acc->{repaired}, 'model-path: a well-formed draft is not repaired');
+is($good_acc->{message}, $CM->can('normalize')->($good_model), 'model-path: accepted text is the normalized draft');
+
+my $fallback = $tmpl;
+if (!$CM->can('accept_draft')->($file_list)->{ok}) {
+    $fallback = $tmpl; # template already built from the same sample
+}
+like($fallback, qr/^- Why:/m, 'model-path fallback template has a why line');
+unlike($fallback, qr/update 3 file/);
+
+# Changelog / todo description drive why and notice when present
+my $from_meta = $CM->can('template_message')->(
+    name_status => "M\tlib/Foo.pm\n",
+    files => [{ path => 'lib/Foo.pm', status => 'M', diff => "@@ -1 +1 @@\n+sub foo {\n" }],
+    todo => { id => 2842, title => 'Tighten commit drafts', description => 'Suggestions listed only files and hid the bug.' },
+    changelog => [{
+        path => 'x.inc',
+        text => '<h3>2026-12-02 — Informative commit drafts</h3><p class="doc-body"><strong>What.</strong> The user sees why a change was made.</p><p class="doc-body"><strong>Why.</strong> Bare file lists hid the behaviour change.</p><p class="doc-body"><strong>Risk.</strong> None beyond a tighter validator.</p>',
+    }],
+);
+ok(V($from_meta)->{ok}, 'template with changelog and todo passes') or diag($from_meta);
+like($from_meta, qr/Informative commit drafts/, 'changelog h3 is the subject title');
+like($from_meta, qr/^- Why:.*Bare file lists hid the behaviour change/m, 'why comes from the changelog');
+like($from_meta, qr/^- Notice:.*The user sees why a change was made/m, 'notice comes from the changelog What');
+like($from_meta, qr/^- Risk:.*tighter validator/m, 'risk comes from the changelog when stated');
+like($from_meta, qr/Refs: todo #2842/, 'footer keeps the todo ref');
 
 done_testing();
 

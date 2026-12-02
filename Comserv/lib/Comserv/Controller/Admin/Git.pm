@@ -817,7 +817,7 @@ sub _suggest_commit_bundle {
     }
 
     my @changelog = $self->_suggest_changelog($c, \@files);
-    my $todo = $self->_suggest_todo($c, \@changelog);
+    my $todo = $self->_suggest_todo($c, \@changelog, \@files);
     return {
         scope       => $scope,
         name_status => $name_status,
@@ -870,7 +870,7 @@ sub _suggest_changelog {
 }
 
 sub _suggest_todo {
-    my ($self, $c, $changelog) = @_;
+    my ($self, $c, $changelog, $files) = @_;
     my $todo_id = $c->req->param('todo_id');
     if (defined $todo_id && $todo_id =~ /^(\d+)$/) {
         $todo_id = $1;
@@ -879,6 +879,12 @@ sub _suggest_todo {
         $todo_id = undef;
         my $blob = join "\n", map { $_->{text} // '' } @{ $changelog || [] };
         $todo_id = Comserv::Util::CommitMessage::todo_id_from_text($blob);
+        if (!$todo_id && $files) {
+            $blob = join "\n", map {
+                ref $_ eq 'HASH' ? (($_->{path} // '') . "\n" . ($_->{diff} // '')) : ''
+            } @$files;
+            $todo_id = Comserv::Util::CommitMessage::todo_id_from_text($blob);
+        }
         if (!$todo_id) {
             my $branch = eval { $self->get_current_branch($c) };
             if ($@) {
@@ -891,18 +897,31 @@ sub _suggest_todo {
     }
     return undef unless $todo_id;
     my $title = '';
+    my $desc  = '';
     eval {
         my $row = $c->model('DBEncy')->resultset('Todo')->find($todo_id);
-        $title = $row->subject if $row && $row->can('subject');
+        if ($row) {
+            $title = $row->subject if $row->can('subject');
+            for my $meth (qw(description details body)) {
+                next unless $row->can($meth);
+                my $v = $row->$meth;
+                if (defined $v && $v =~ /\S/) {
+                    $desc = "$v";
+                    last;
+                }
+            }
+        }
         1;
     };
     if ($@) {
         $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__,
             '_suggest_todo', "todo lookup failed: $@");
-        $title = '';
+        $title = '' unless defined $title;
+        $desc  = '' unless defined $desc;
     }
     $title = '' unless defined $title;
-    return { id => $todo_id, title => $title };
+    $desc  = '' unless defined $desc;
+    return { id => $todo_id, title => $title, description => $desc };
 }
 
 # Provider/auth/quota failures stay success=>0, same wording as before.
@@ -1032,13 +1051,16 @@ sub suggest_commit_message :Path('/admin/git/suggest_message') :Args(0) {
     my $used_model;
     my $reason = '';
     if ($resp && $resp->{success} && length($resp->{response} // '')) {
-        $message = Comserv::Util::CommitMessage::normalize($resp->{response});
-        my $v = Comserv::Util::CommitMessage::validate($message);
-        if ($v->{ok}) {
+        my $acc = Comserv::Util::CommitMessage::accept_draft($resp->{response});
+        if ($acc->{ok}) {
+            $message = $acc->{message};
             $used_model = $resp->{model} // $requested_model // 'unknown';
+            if ($acc->{repaired}) {
+                $notice = 'AI draft was repaired to meet the commit-message rules.';
+            }
         }
         else {
-            $reason = $v->{reason} || 'invalid commit message';
+            $reason = $acc->{reason} || 'invalid commit message';
             $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__,
                 'suggest_commit_message', "AI draft rejected: $reason");
             $message = undef;
@@ -1049,7 +1071,8 @@ sub suggest_commit_message :Path('/admin/git/suggest_message') :Args(0) {
         $message = undef;
     }
 
-    # Never return unvalidated model output. One stricter retry, then a template.
+    # Never return unvalidated model output. Repair first, then one stricter
+    # retry, then an informative template.
     if (!defined $message) {
         my $strict = Comserv::Util::CommitMessage::build_prompt(
             context       => $context,
@@ -1059,15 +1082,15 @@ sub suggest_commit_message :Path('/admin/git/suggest_message') :Args(0) {
         );
         my $resp2 = $dispatch->('', $strict);
         if ($resp2 && $resp2->{success} && length($resp2->{response} // '')) {
-            my $m2 = Comserv::Util::CommitMessage::normalize($resp2->{response});
-            my $v2 = Comserv::Util::CommitMessage::validate($m2);
-            if ($v2->{ok}) {
-                $message = $m2;
+            my $acc2 = Comserv::Util::CommitMessage::accept_draft($resp2->{response});
+            if ($acc2->{ok}) {
+                $message = $acc2->{message};
                 $used_model = $resp2->{model} // 'unknown';
                 $notice = "First AI draft was rejected ($reason); second attempt used.";
+                $notice .= ' The retry was repaired to meet the commit-message rules.' if $acc2->{repaired};
             }
             else {
-                $reason = $v2->{reason} || $reason || 'invalid commit message';
+                $reason = $acc2->{reason} || $reason || 'invalid commit message';
                 $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__,
                     'suggest_commit_message', "AI retry rejected: $reason");
                 $message = undef;
