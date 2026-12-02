@@ -1,0 +1,6 @@
+<div id="2026-12-02-git-commit-message-informative" class="cl-entry">
+<h3>2026-12-02 — Git Suggest message explains why, not just which files changed</h3>
+<p class="doc-body"><strong>What.</strong> A suggested commit message now has a subject that names the behaviour change, then Why / Notice / Risk bullets, and a short per-file summary (hunks and added or changed sub names). A body that is only a file list is rejected. Mild format mistakes (a subject slightly over 72 characters, or a missing blank line) are repaired so a useful draft is kept. The template fallback is built from the changelog, the todo title or description, and comments in the diff, not from a bare name-status list.</p>
+<p class="doc-body"><strong>Why.</strong> On 2 Dec the first Nemotron draft was rejected for a subject over 72 characters, the retry from a local vision model missed the blank line, and the template fallback produced "feat(util): update 3 file(s)" plus three path bullets (commit d97c6084f). That told Shanta which files changed and nothing else.</p>
+<p class="doc-body"><strong>Files.</strong> <code>lib/Comserv/Util/CommitMessage.pm</code>, <code>lib/Comserv/Controller/Admin/Git.pm</code>, <code>t/git_commit_message.t</code>.</p>
+</div>
