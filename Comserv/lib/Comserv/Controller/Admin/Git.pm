@@ -1007,6 +1007,10 @@ sub suggest_commit_message :Path('/admin/git/suggest_message') :Args(0) {
                 # classifier. An empty model lets the Router pick that chain.
                 purpose         => 'coding',
                 no_llm_classify => 1,
+                # A commit message is short: let a thinking model (Nemotron) use
+                # at most ~2K tokens thinking so it cannot spend the whole reply
+                # cap and return nothing (finish_reason=length, 2026-12-01).
+                reasoning_max_tokens => 2048,
             );
         } catch {
             $self->logging->log_with_details($c, 'error', __FILE__, __LINE__,
