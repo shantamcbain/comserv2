@@ -1121,6 +1121,16 @@ sub _chat_one {
             # widget but dropped here, so Grok's search_parameters never fired.
             ($opts{use_search} ? (use_search => 1) : ()),
             ($opts{max_tokens} ? (max_tokens => 0 + $opts{max_tokens}) : ()),
+            # purpose + phase decide the reply budget (ReplyBudget::is_coding_call)
+            # and the OpenRouter reasoning cap. They were dropped here, so a Git
+            # suggest call (purpose coding) stayed at 4096 tokens (todo #2883).
+            # via_router tells the OpenRouter ledger this purpose is a routing
+            # class, not an audit tag.
+            (defined $opts{purpose} && !ref $opts{purpose} && length $opts{purpose}
+                ? (purpose => $opts{purpose}, via_router => 1) : ()),
+            (defined $opts{phase} && !ref $opts{phase} && length $opts{phase}
+                ? (phase => $opts{phase}) : ()),
+            ($opts{reasoning_max_tokens} ? (reasoning_max_tokens => 0 + $opts{reasoning_max_tokens}) : ()),
         );
     } catch {
         $self->logging->log_with_details($c, 'error', __FILE__, __LINE__, '_chat_one',
@@ -1637,6 +1647,11 @@ sub chat_with_fallback {
     my %pass    = (
         ($opts{use_search} ? (use_search => 1) : ()),
         ($opts{max_tokens} ? (max_tokens => $opts{max_tokens}) : ()),
+        # Forwarded to the provider call (todo #2883): purpose/phase pick the
+        # reply budget, reasoning_max_tokens caps a thinking model's thinking.
+        ($opts{purpose} ? (purpose => $opts{purpose}) : ()),
+        ($opts{phase}   ? (phase   => $opts{phase})   : ()),
+        ($opts{reasoning_max_tokens} ? (reasoning_max_tokens => $opts{reasoning_max_tokens}) : ()),
     );
 
     my $guard   = $opts{guard} || $self->supergrok_guard($c);
@@ -1850,6 +1865,9 @@ sub dispatch_chat {
     my $sel_agent  = delete $opts{agent_id};
     my $sel_phase  = delete $opts{phase};
     my $sel_nollm  = delete $opts{no_llm_classify};
+    # The phase is ALSO a reply-budget input (implement => coding budget), so it
+    # goes back into %opts for chat_with_fallback after selection (todo #2883).
+    $opts{phase} = $sel_phase if defined $sel_phase && !ref $sel_phase && length $sel_phase;
     # log_usage => 'purpose': write the success row to the one ledger
     # (Model::AI::Usage::log -> /ai/usage, tagged branch/sitename/username) for
     # callers that do not log themselves (git commit message, GitFix, TodoRank,

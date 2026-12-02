@@ -317,6 +317,19 @@ sub _diff_line {
     return 0;
 }
 
+# A wrapped English sentence (6+ words, mostly plain words) is prose, even when it
+# ends in ';' or starts with a word such as "use". Real code has sigils and
+# operators, so it fails this test. Found by replaying the Nov 2026 history:
+# human messages like "use the agent that matches the page." were being rejected.
+sub _prose {
+    my ($text) = @_;
+    return 0 unless defined $text;
+    my @tok = grep { length } split /\s+/, $text;
+    return 0 if @tok < 6;
+    my $plain = grep { /\A[A-Za-z][A-Za-z'-]*[,;.:]?\z/ } @tok;
+    return ($plain / @tok >= 0.65) ? 1 : 0;
+}
+
 sub _code_like {
     my ($line) = @_;
     return 0 unless defined $line;
@@ -324,6 +337,7 @@ sub _code_like {
     $t =~ s/^\s+//;
     $t =~ s/\s+$//;
     return 0 unless length $t;
+    return 0 if _prose($t);
     return 1 if $t =~ /[;{]\z/;
     return 1 if $t =~ /^(?:package|use|sub|my|our|def|import|class|function|return)(?:\s|;)/;
     return 1 if $t =~ /^\}(?:\s|;)/;
@@ -334,6 +348,7 @@ sub _ends_code {
     my ($text) = @_;
     $text //= '';
     $text =~ s/\s+$//;
+    return 0 if _prose($text);
     return $text =~ /[;{]\z/ ? 1 : 0;
 }
 
