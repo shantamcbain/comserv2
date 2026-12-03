@@ -31,8 +31,8 @@ my $high = { ok => 1, model => 'anthropic/claude-sonnet-5.5', review => { verdic
   my $low = { %$high, review => { %{ $high->{review} }, findings => [ { severity => 'low', issue => 'naming' } ] } };
   ok(!$rv->gate_view($low)->{blocking}, 'low finding does not block');
 }
-my $cap = $rv->gate_view({ ok => 0, skipped => 1, reason => 'daily cap reached and no free reviewer model' });
-ok(!$cap->{allow} && $cap->{blocking} && $cap->{retry} && $cap->{warning} =~ /^Not reviewed, commit blocked: daily cap/, 'cap hit, no free reviewer -> blocked with Retry review');
+my $unreviewed = $rv->gate_view({ ok => 0, skipped => 1, reason => 'all reviewer models failed' });
+ok(!$unreviewed->{allow} && $unreviewed->{blocking} && $unreviewed->{retry} && $unreviewed->{warning} =~ /^Not reviewed, commit blocked: all reviewer models failed/, 'unreviewed -> blocked with Retry review');
 my $err = $rv->gate_view({ ok => 0, reason => 'review call failed: 500', blocking => 0 });
 ok(!$err->{allow} && $err->{blocking} && $err->{not_reviewed} && $err->{warning} =~ /commit blocked/, 'reviewer error -> blocked even if caller says blocking 0');
 my $empty = $rv->gate_view({ ok => 0, skipped => 1, empty_diff => 1, reason => 'empty diff' });

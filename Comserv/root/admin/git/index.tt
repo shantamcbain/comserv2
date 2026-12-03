@@ -10,7 +10,7 @@
     Styles: /static/css/git-dashboard.css (loaded via Header.tt on this route).
     JS: /static/js/git-dashboard.js (js_load.tt). No inline <script>/<style>.
 %]
-[% PageVersion = 'admin/git/index.tt,v 0.03 2026/10/21 shanta Exp shanta ' %]
+[% PageVersion = 'admin/git/index.tt,v 0.04 2026/12/03 shanta Exp shanta ' %]
 
 [%# Absolute-URL building for branch links (RELATIVE-URL TRAP: a relative path
     resolves against the current page origin, so the Open button would reopen
@@ -238,7 +238,7 @@
                 <div class="git-collapse-body">
                     [% IF git_status.has_changes %]
                     [% INCLUDE admin/git/junk_warning.tt %]
-                    <form method="post" action="[% c.uri_for('/admin/git/action') %]"
+                    <form method="post" action="/admin/git/action"
                           id="git-file-form" data-git-file-form="1">
                         <input type="hidden" name="confirm" value="1">
                         <input type="hidden" name="op" value="" data-git-op-field="1">
@@ -304,9 +304,12 @@
                             </select>
                         </p>
                         <p>
+                            [%# Root-relative on purpose. c.uri_for() on csc.workstation
+                                emits https:// even when the page was loaded over http,
+                                and Firefox then drops the session cookie on that POST. %]
                             <button type="button" class="admin-btn admin-btn-sm"
                                     data-git-suggest="1"
-                                    data-git-suggest-url="[% c.uri_for('/admin/git/suggest_message') %]">
+                                    data-git-suggest-url="/admin/git/suggest_message">
                                 <i class="fas fa-robot"></i> Suggest message with AI
                             </button>
                             <span data-git-suggest-status="1" class="section-info-warn"></span>

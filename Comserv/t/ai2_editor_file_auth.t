@@ -1,8 +1,7 @@
 #!/usr/bin/env perl
 # /ai2/load_file, /ai2/save_file, /ai2/file_checksum and other editor
 # actions: admin or developer only; content-editor and anonymous are 403.
-# auto() default-denies unknown actions but leaves chat/providers on the
-# non-editor allow-list.
+# auto() guards an explicit editor-action list. Member actions are not denied.
 use strict;
 use warnings;
 use Test::More;

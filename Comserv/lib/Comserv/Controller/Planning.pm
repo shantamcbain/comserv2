@@ -2770,6 +2770,19 @@ Accepts JSON: { target => "production1|production2|local-5000|local-4000|local-t
 sub deploy :Path('deploy') :Args(0) {
     my ($self, $c) = @_;
 
+    # Deploys fork a Docker build as the app user: admin or developer only, same
+    # gate as /admin/docker/deploy. Refuse before reading the target or forking.
+    unless (Comserv::Util::AdminAuth->new->session_has_any_role($c, qw(admin developer))) {
+        my $who = $c->session->{username} ? 'forbidden' : 'login required';
+        $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__, 'deploy',
+            "Deploy refused ($who): " . ($c->session->{username} || 'anon'));
+        $c->response->status($c->session->{username} ? 403 : 401);
+        $c->response->content_type('application/json; charset=utf-8');
+        $c->response->body(encode_json({ success => JSON::false,
+            error => 'Deploy requires an admin or developer login' }));
+        return;
+    }
+
     my $data   = $c->req->body_data || {};
     my $target = $data->{target} || 'unknown';
 

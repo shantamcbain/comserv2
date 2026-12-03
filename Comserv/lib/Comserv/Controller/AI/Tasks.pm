@@ -93,7 +93,7 @@ DIFF
     my $res = $self->_reviewer($c)->review($c, diff => $diff, author_models => [], task => 'Reviewer self-test (known bugs: SQL injection, raw SQL, Try::Tiny return).', source => 'self_test');
     $self->_save_last($c, { %$res, source => 'self_test' });
     $c->flash->{ $res->{ok} ? 'ai_eval_msg' : 'ai_eval_err' } = $res->{ok}
-        ? sprintf('Reviewer test OK: %s, $%.4f (today $%.4f of $%.2f).', $res->{model}, $res->{usd}, $res->{spent_today}, $res->{cap})
+        ? sprintf('Reviewer test OK: %s, $%.4f (today $%.4f).', $res->{model}, $res->{usd}, $res->{spent_today})
         : 'Reviewer test did not run: ' . ($res->{reason} // '?');
     $c->response->redirect($back);
 }
