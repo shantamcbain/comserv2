@@ -211,6 +211,8 @@ sub editing_widget_popup :Local :Args(0) {
     my ($self, $c) = @_;
     # Admin or developer only — same guard as load_file/save_file. The
     # content-editor and helpdesk roles are not enough (Shanta's rule).
+    # auto() already 403s anonymous callers before this action runs, so a
+    # login redirect here would never fire.
     return unless $self->_ai2_require_editor_role($c);
 
     # Verify development environment - same as AI.pm

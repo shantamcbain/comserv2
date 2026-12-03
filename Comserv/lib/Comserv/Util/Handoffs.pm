@@ -219,4 +219,25 @@ sub _cmp_items {
     return ($a->{name} || '') cmp ($b->{name} || '');
 }
 
+
+# Returns the canonical real path if $path resolves inside one of @bases
+# after abs_path (symlink escapes are refused). Otherwise undef.
+# Used by AI::get_page_doc (todo #2896) and available to other callers
+# that need the same confinement resolve() already applies to handoffs.
+sub stays_under {
+    my ($path, @bases) = @_;
+    return unless defined $path && length $path && @bases;
+    my $real = eval { abs_path($path) };
+    return unless $real;
+    $real =~ s{/+$}{};
+    for my $base (@bases) {
+        next unless defined $base && length $base;
+        my $root = eval { abs_path($base) };
+        next unless $root;
+        $root =~ s{/+$}{};
+        return $real if $real eq $root || $real =~ m{^\Q$root\E/};
+    }
+    return;
+}
+
 1;

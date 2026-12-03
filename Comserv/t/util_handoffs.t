@@ -115,4 +115,26 @@ my $latest = $h->latest_for_worktree('aisystem', 'aisystem');
 ok($latest, 'latest_for_worktree finds one');
 is($latest->{name}, '2026-11-27-todo-2840-later.md', 'latest matching is the later aisystem file, not the older one');
 
+
+# stays_under: realpath confinement reused by AI::get_page_doc (todo #2896)
+my $confine = tempdir(CLEANUP => 1);
+my $inside_dir = File::Spec->catdir($confine, 'Documentation');
+make_path($inside_dir);
+my $inside = File::Spec->catfile($inside_dir, 'ok.tt');
+open my $infh, '>', $inside or die $!;
+print $infh "ok";
+close $infh;
+my $outside2 = File::Spec->catfile(tempdir(CLEANUP => 1), 'secret.txt');
+open my $ofh, '>', $outside2 or die $!;
+print $ofh "secret";
+close $ofh;
+is(Comserv::Util::Handoffs::stays_under($inside, $inside_dir), abs_path($inside),
+    'stays_under: file under the root is allowed');
+ok(!Comserv::Util::Handoffs::stays_under($outside2, $inside_dir),
+    'stays_under: file outside the root is refused');
+my $escape_link = File::Spec->catfile($inside_dir, 'escape.tt');
+symlink $outside2, $escape_link or die "symlink: $!";
+ok(!Comserv::Util::Handoffs::stays_under($escape_link, $inside_dir),
+    'stays_under: symlink that escapes the root is refused');
+
 done_testing;
