@@ -10,6 +10,7 @@ my $CM = 'Comserv::Util::CommitMessage';
 
 sub V { $CM->can('validate')->(@_) }
 sub N { $CM->can('normalize')->(@_) }
+sub E { $CM->can('echoes_example')->(@_) }
 
 # --- hardcoded excerpts of the two garbage commits (work without git history)
 my $excerpt_c51797 = join("\n",
@@ -381,6 +382,23 @@ like($from_meta, qr/^- Why:.*Bare file lists hid the behaviour change/m, 'why co
 like($from_meta, qr/^- Notice:.*The user sees why a change was made/m, 'notice comes from the changelog What');
 like($from_meta, qr/^- Risk:.*tighter validator/m, 'risk comes from the changelog when stated');
 like($from_meta, qr/Refs: todo #2842/, 'footer keeps the todo ref');
+
+# The strict prompt once carried a literal example. A cheap coder echoed it and
+# the commit reviewer then graded the real diff against that fictional task and
+# blocked. A draft may mention the example's identifiers only when the diff does.
+my $real_context = "name_status: M Comserv/root/admin/git/index.tt\n"
+                 . "data-git-suggest-url=\"/admin/git/suggest_message\"\n";
+ok(E("fix(admin): show health alerts on the dashboard\n\n"
+   . "- Add _health_alert_notifications and call it from _get_system_notifications.",
+   $real_context),
+    'a draft repeating the old prompt example is refused');
+ok(E("- Notice: danger banners appear on the admin dashboard", $real_context),
+    'the example warning sentence alone is refused');
+ok(!E("fix(git): keep Suggest on the page origin\n\n"
+    . "- Why: the HTTP page posted to the https vhost and lost the cookie.", $real_context),
+    'a draft about the actual diff is accepted');
+ok(!E("- Add _health_alert_notifications", "sub _health_alert_notifications {"),
+    'the identifier is fine when the diff really contains it');
 
 done_testing();
 

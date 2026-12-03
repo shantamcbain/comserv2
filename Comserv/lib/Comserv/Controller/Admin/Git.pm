@@ -1052,7 +1052,13 @@ sub suggest_commit_message :Path('/admin/git/suggest_message') :Args(0) {
     my $reason = '';
     if ($resp && $resp->{success} && length($resp->{response} // '')) {
         my $acc = Comserv::Util::CommitMessage::accept_draft($resp->{response});
-        if ($acc->{ok}) {
+        if ($acc->{ok} && Comserv::Util::CommitMessage::echoes_example($acc->{message}, $context)) {
+            $reason = 'draft repeated the prompt example instead of describing this diff';
+            $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__,
+                'suggest_commit_message', "AI draft rejected: $reason");
+            $message = undef;
+        }
+        elsif ($acc->{ok}) {
             $message = $acc->{message};
             $used_model = $resp->{model} // $requested_model // 'unknown';
             if ($acc->{repaired}) {
@@ -1083,7 +1089,13 @@ sub suggest_commit_message :Path('/admin/git/suggest_message') :Args(0) {
         my $resp2 = $dispatch->('', $strict);
         if ($resp2 && $resp2->{success} && length($resp2->{response} // '')) {
             my $acc2 = Comserv::Util::CommitMessage::accept_draft($resp2->{response});
-            if ($acc2->{ok}) {
+            if ($acc2->{ok} && Comserv::Util::CommitMessage::echoes_example($acc2->{message}, $context)) {
+                $reason = 'second draft repeated the prompt example instead of describing this diff';
+                $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__,
+                    'suggest_commit_message', "AI retry rejected: $reason");
+                $message = undef;
+            }
+            elsif ($acc2->{ok}) {
                 $message = $acc2->{message};
                 $used_model = $resp2->{model} // 'unknown';
                 $notice = "First AI draft was rejected ($reason); second attempt used.";

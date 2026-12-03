@@ -1,0 +1,6 @@
+<div id="2026-12-03-commit-suggest-no-example-echo" class="cl-entry">
+<h3>2026-12-03 - Commit suggest cannot bill the diff for its own example</h3>
+<p class="doc-body"><strong>What.</strong> Suggest message with AI filled the message box with the prompt's worked example ("show health alerts on the dashboard", <code>_health_alert_notifications</code>) instead of describing the change. The commit reviewer then graded the real diff against that fictional task and blocked with a high finding about missing health-alert code that was never part of the work.</p>
+<p class="doc-body"><strong>Why.</strong> The strict retry prompt carried a literal, copyable commit message. A cheap coder echoed it verbatim, the draft passed validation because it was well formed, and the example's wording then read as the stated task. The strict prompt now shows only the shape of a message with every word marked as a placeholder, and <code>echoes_example</code> refuses any draft that repeats the example's identifiers when the diff does not contain them, so the generator falls back to the deterministic template instead.</p>
+<p class="doc-body"><strong>Files.</strong> <code>Comserv/lib/Comserv/Util/CommitMessage.pm</code>, <code>Comserv/lib/Comserv/Controller/Admin/Git.pm</code>, <code>Comserv/t/git_commit_message.t</code></p>
+</div>

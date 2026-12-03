@@ -35,6 +35,26 @@ has 'logging' => (
     default => sub { Comserv::Util::Logging->instance },
 );
 
+# Default-deny editor access for this controller. Chat, model catalogs, voice,
+# token login, and other non-editor AI2 surfaces keep their own existing auth
+# and are listed here. Every other action — including load_file / save_file /
+# file_checksum and any action added later — requires a logged-in admin or
+# developer. The AI code editor is not available to the content-editor role
+# or to unauthenticated callers.
+sub auto :Private {
+    my ($self, $c) = @_;
+    my $name = '';
+    $name = $c->action->name if $c->can('action') && $c->action && $c->action->can('name');
+    my %non_editor = map { $_ => 1 } qw(
+        index models providers chat token_login
+        transcribe transcribe_status
+        apiary_voice_hives apiary_voice_save
+        action usage_live diagnostics test_model
+    );
+    return 1 if $non_editor{$name};
+    return $self->_ai2_require_editor_role($c);
+}
+
 # Thin index action example
 sub index :Path :Args(0) {
     my ($self, $c) = @_;
@@ -189,19 +209,9 @@ sub providers :Local :Args(0) {
 # PyCharm-like AI Code Editor popup (new clean system)
 sub editing_widget_popup :Local :Args(0) {
     my ($self, $c) = @_;
-
-    unless ($c->session->{username}) {
-        $c->response->redirect($c->uri_for('/user/login', { destination => $c->req->uri }));
-        return;
-    }
-
-    # Require CSC admin access - same security as AI.pm
-    unless ($self->_is_shanta_editor($c)) {
-        $c->res->status(403);
-        $c->res->content_type('application/json');
-        $c->res->body(encode_json({ success => 0, error => 'Editor access required - CSC administrator only' }));
-        return;
-    }
+    # Admin or developer only — same guard as load_file/save_file. The
+    # content-editor and helpdesk roles are not enough (Shanta's rule).
+    return unless $self->_ai2_require_editor_role($c);
 
     # Verify development environment - same as AI.pm
     unless ($self->_is_dev_mode($c)) {
@@ -343,11 +353,31 @@ sub editing_widget_popup :Local :Args(0) {
 }
 
 # Right-side docked editor panels (PyCharm-style tool windows)
-sub right_dock_panel   :Local :Args(0) { my ($self,$c)=@_; $c->stash(template=>'ai2/editor/right_dock_panel.tt',   no_wrapper=>1); }
-sub right_dock_project :Local :Args(0) { my ($self,$c)=@_; $c->stash(template=>'ai2/editor/right_dock_project.tt', no_wrapper=>1); }
-sub right_dock_commit  :Local :Args(0) { my ($self,$c)=@_; $c->stash(template=>'ai2/editor/right_dock_commit.tt',  no_wrapper=>1); }
-sub right_dock_terminal:Local :Args(0) { my ($self,$c)=@_; $c->stash(template=>'ai2/editor/right_dock_terminal.tt',no_wrapper=>1); }
-sub right_dock_settings:Local :Args(0) { my ($self,$c)=@_; $c->stash(template=>'ai2/editor/right_dock_settings.tt',no_wrapper=>1); }
+sub right_dock_panel :Local :Args(0) {
+    my ($self, $c) = @_;
+    return unless $self->_ai2_require_editor_role($c);
+    $c->stash(template => 'ai2/editor/right_dock_panel.tt', no_wrapper => 1);
+}
+sub right_dock_project :Local :Args(0) {
+    my ($self, $c) = @_;
+    return unless $self->_ai2_require_editor_role($c);
+    $c->stash(template => 'ai2/editor/right_dock_project.tt', no_wrapper => 1);
+}
+sub right_dock_commit :Local :Args(0) {
+    my ($self, $c) = @_;
+    return unless $self->_ai2_require_editor_role($c);
+    $c->stash(template => 'ai2/editor/right_dock_commit.tt', no_wrapper => 1);
+}
+sub right_dock_terminal :Local :Args(0) {
+    my ($self, $c) = @_;
+    return unless $self->_ai2_require_editor_role($c);
+    $c->stash(template => 'ai2/editor/right_dock_terminal.tt', no_wrapper => 1);
+}
+sub right_dock_settings :Local :Args(0) {
+    my ($self, $c) = @_;
+    return unless $self->_ai2_require_editor_role($c);
+    $c->stash(template => 'ai2/editor/right_dock_settings.tt', no_wrapper => 1);
+}
 
 # -------------------------------------------------------------------
 # Secure file loading for the AI2 editor
@@ -356,6 +386,7 @@ sub right_dock_settings:Local :Args(0) { my ($self,$c)=@_; $c->stash(template=>'
 # GET /ai2/load_file?path=...
 sub load_file :Local :Args(0) {
     my ($self, $c) = @_;
+    return unless $self->_ai2_require_editor_role($c);
 
     my $rel_path = $c->req->param('path') || '';
     my $ef       = Comserv::Util::EditorFile->new($c);
@@ -375,6 +406,7 @@ sub load_file :Local :Args(0) {
 # GET /ai2/file_checksum?path=...
 sub file_checksum :Local :Args(0) {
     my ($self, $c) = @_;
+    return unless $self->_ai2_require_editor_role($c);
 
     my $rel_path = $c->req->param('path') || '';
     my $root     = $c->path_to('');
@@ -407,6 +439,7 @@ sub file_checksum :Local :Args(0) {
 # POST /ai2/save_file
 sub save_file :Local :Args(0) {
     my ($self, $c) = @_;
+    return unless $self->_ai2_require_editor_role($c);
 
     $c->res->content_type('application/json');
 
@@ -445,14 +478,15 @@ sub save_file :Local :Args(0) {
 # Lets the code editor show the working-tree diff (vs HEAD) of the file
 # currently open/modified, and a parsed change-set so the file tree can be
 # badged (M / U). Reuses Comserv::Util::Git so it inherits the same repo
-# resolution and argv whitelisting. Auth mirrors the rest of AI2: a logged-in
-# user with an editor/admin/developer role.
+# resolution and argv whitelisting. Auth: a logged-in admin or developer.
 # -------------------------------------------------------------------
 
 sub _ai2_require_editor_role {
     my ($self, $c) = @_;
+    # Content "editor" is a site/content role, not code-editor access.
+    # Shanta's rule: the AI editor is available only to developer and admin.
     return 1 if $c->session->{username}
-        && grep { $_ =~ /^(admin|developer|editor)$/i }
+        && grep { $_ =~ /^(admin|developer)$/i }
                (ref($c->session->{roles}) ? @{$c->session->{roles}}
                 : split(/\s*,\s*/, $c->session->{roles} || ''));
     $c->res->status(403);
@@ -634,7 +668,7 @@ sub file_diff :Local :Args(0) {
 # Returns the full project file tree (rooted at the app dir, $c->path_to(''))
 # as a nested structure so the editor Project panel can render every file,
 # with changed files surfaced at the top by the frontend (via /ai2/git_status).
-# Editor/admin/developer role, same guard as the rest of AI2. No shell, no
+# Admin or developer role, same guard as the rest of AI2. No shell, no
 # chdir — pure readdir recursion, path-confined to the project root.
 sub file_tree :Local :Args(0) {
     my ($self, $c) = @_;
@@ -1631,7 +1665,7 @@ sub action :Local :Args(0) {
 
 
 # -------------------------------------------------------------------
-# AI2 editor Review panel — list/create worktrees (developer/editor/admin).
+# AI2 editor Review panel — list/create worktrees (admin or developer).
 # Create-only; merge/push remain on /admin/git (admin-gated).
 # Reuses Comserv::Util::Git->create_worktree / list_worktrees (same validation
 # as POST /admin/git/create_worktree).
@@ -1727,7 +1761,7 @@ sub git_create_worktree :Local :Args(0) {
 # Response:  { success, mode, message, output?, dashboard_url?,
 #              launch_hint?, error? }
 #
-# Auth: editor/admin/developer only (same as the rest of AI2).
+# Auth: admin or developer only (same as the rest of AI2 editor endpoints).
 # Timeout: ~180s. Non-fatal errors return JSON, never a 500 HTML page.
 # -------------------------------------------------------------------
 sub hermes_run :Local :Args(0) {
@@ -2030,8 +2064,10 @@ sub usage_live :Local :Args(0) {
     $c->response->body(encode_json({ success => JSON::true, org => $org }));
 }
 
-# Same gates as Controller::AI. editing_widget_popup calls these; they were
-# referenced without definitions, which 500s the popup after the file compiles.
+# Dev-workstation gate used by editing_widget_popup. _is_shanta_editor is
+# no longer the popup's access check (admin or developer via
+# _ai2_require_editor_role is); the helper is kept so any leftover caller
+# still compiles.
 sub _is_shanta_editor {
     my ($self, $c) = @_;
     my $auth = Comserv::Util::AdminAuth->new();
