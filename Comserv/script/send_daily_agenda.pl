@@ -6,13 +6,20 @@
 #   perl script/send_daily_agenda.pl --test            # one [TEST] email (approved)
 #   perl script/send_daily_agenda.pl --username shanta --date 2026-12-01
 #
-# The live daily send is triggered from the :3001 health-primary tick
-# (HardwareMonitor /admin/hardware_monitor/run, every 5 minutes) via
-# Comserv::Util::DailyAgenda->maybe_run. This script is the CLI / test path
-# and does not start or restart a server (Catalyst::Test loads the app).
+#   perl script/send_daily_agenda.pl --if-due          # cron mode: send only if due
 #
-# Cron is not required. If you ever add one, keep it on main / :3001 only:
-#   15 5 * * * cd /home/shanta/PycharmProjects/comserv2/Comserv && perl script/send_daily_agenda.pl >> /home/shanta/.comserv/logs/daily_agenda.log 2>&1
+# Normal live path: the 5-minute health tick (/admin/hardware_monitor/run) on
+# the health-primary server calls Comserv::Util::DailyAgenda->maybe_run. In
+# production that is the comserv2-web-prod container on :5000, which the
+# workstation cron (hardware_monitor.pl) already pings every 5 minutes.
+#
+# --if-due is the host-side fallback that does not need ANY dev server running
+# (Catalyst::Test loads the app in-process and starts/restarts nothing). It
+# applies the same rules as the tick: only inside the 90-minute window after the
+# send time (default 05:15 America/Vancouver), only once per day. The sent-today
+# marker is in the user_preferences table, so running this AND the container
+# tick can never send twice. Example crontab line (America/Vancouver host):
+#   */5 5-6 * * * cd /home/shanta/PycharmProjects/comserv2/Comserv && PERL5LIB=/home/shanta/perl5/lib/perl5 /home/shanta/perl5/perlbrew/perls/perl-5.40.0/bin/perl script/send_daily_agenda.pl --if-due >> /home/shanta/.comserv/logs/daily_agenda.log 2>&1
 #
 # Exit: 0 on success or dry-run, 1 on send/build failure.
 
@@ -28,11 +35,12 @@ use Comserv::Util::UserPreferences;
 
 $| = 1;
 
-my ($dry_run, $test, $force, $preview, $to, $date, $username);
+my ($dry_run, $test, $force, $preview, $to, $date, $username, $if_due);
 GetOptions(
     'dry-run'    => \$dry_run,
     'test'       => \$test,
     'force'      => \$force,
+    'if-due'     => \$if_due,
     'preview=s'  => \$preview,
     'to=s'       => \$to,
     'date=s'     => \$date,
@@ -56,6 +64,17 @@ eval {
 };
 
 my $schema = $c->model('DBEncy');
+
+if ($if_due) {
+    # Cron mode: identical rules to the health tick. Quiet when nothing is due.
+    my $r = Comserv::Util::DailyAgenda->maybe_run($c, force_primary => 1, force => ($force ? 1 : 0));
+    my @sent = @{ $r->{sent} || [] };
+    my @fail = grep { ($_->{reason} || '') !~ /^(no send time|outside window|already sent today)/ }
+               @{ $r->{not_sent} || [] };
+    print '[' . scalar(localtime) . "] send_daily_agenda.pl --if-due: SENT to $_->{to}\n" for @sent;
+    print '[' . scalar(localtime) . "] send_daily_agenda.pl --if-due: NOT SENT $_->{username}: $_->{reason}\n" for @fail;
+    exit(@fail ? 1 : 0);
+}
 my $row = $schema->resultset('User')->search(
     \[ 'LOWER(username) = ?', lc $username ],
     { rows => 1 },

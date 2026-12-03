@@ -1,14 +1,14 @@
 #!/usr/bin/env perl
-# /ai2/load_file, /ai2/save_file, /ai2/file_checksum and the right-dock
-# panels require a logged-in editor, admin, or developer. There is no
-# controller-wide auto() deny. editing_widget_popup redirects anonymous
-# users to /user/login.
+# /ai2/load_file, /ai2/save_file, /ai2/file_checksum and other editor
+# actions: admin or developer only; content-editor and anonymous are 403.
+# auto() default-denies unknown actions but leaves chat/providers on the
+# non-editor allow-list.
 use strict;
 use warnings;
 use Test::More;
 use FindBin;
 use lib "$FindBin::Bin/../lib";
-use JSON::MaybeXS qw(decode_json);
+use JSON::MaybeXS qw(decode_json encode_json);
 
 use Comserv::Util::Logging;
 {
@@ -24,31 +24,17 @@ eval { require Comserv::Controller::AI2; 1 }
     sub new { my ($c, $name) = @_; bless { name => $name }, $c }
     sub name { $_[0]{name} }
     package FakeReq;
-    sub new {
-        my ($c, %a) = @_;
-        bless {
-            method => $a{method} || 'GET',
-            params => $a{params} || {},
-            uri    => $a{uri} || '/ai2/editing_widget_popup',
-            body   => $a{body},
-        }, $c;
-    }
+    sub new { my ($c, %a) = @_; bless { method => $a{method} || 'GET', params => $a{params} || {}, body => $a{body} }, $c }
     sub method { $_[0]{method} }
-    sub param  { $_[0]{params}{$_[1]} }
-    sub body   { $_[0]{body} }
+    sub param { $_[0]{params}{$_[1]} }
+    sub body { $_[0]{body} }
     sub header { }
-    sub uri    { $_[0]{uri} }
     package FakeRes;
     sub new { bless { status => 200, headers => {}, body => '' }, shift }
     sub status { $_[0]{status} = $_[1] if @_ > 1; $_[0]{status} }
     sub body { $_[0]{body} = $_[1] if @_ > 1; $_[0]{body} }
     sub content_type { 1 }
     sub header { $_[0]{headers}{$_[1]} = $_[2] if @_ > 2; $_[0]{headers}{$_[1]} }
-    sub redirect {
-        my ($self, $url) = @_;
-        $self->{status} = 302;
-        $self->{headers}{Location} = "$url";
-    }
     package FakeC;
     sub new {
         my ($c, %a) = @_;
@@ -59,16 +45,10 @@ eval { require Comserv::Controller::AI2; 1 }
             action  => FakeAction->new($a{action} || 'load_file'),
         }, $c;
     }
-    sub req      { $_[0]{req} }
-    sub res      { $_[0]{res} }
-    sub response { $_[0]{res} }
-    sub session  { $_[0]{session} }
-    sub action   { $_[0]{action} }
-    sub uri_for {
-        my ($self, $path, $args) = @_;
-        my $dest = ($args && ref $args eq 'HASH') ? ($args->{destination} // '') : '';
-        return (defined $dest && length $dest) ? "$path?destination=$dest" : "$path";
-    }
+    sub req { $_[0]{req} }
+    sub res { $_[0]{res} }
+    sub session { $_[0]{session} }
+    sub action { $_[0]{action} }
 }
 
 my $ctrl = bless { logging => Comserv::Util::Logging->instance }, 'Comserv::Controller::AI2';
@@ -83,38 +63,40 @@ sub call {
     return ($c->res->status, $j, $c);
 }
 
-my $user     = { username => 'bob',    roles => ['user'] };
-my $editor   = { username => 'ed',     roles => ['editor'] };
-my $helpdesk = { username => 'hd',     roles => ['helpdesk'] };
-my $admin    = { username => 'shanta', roles => ['admin'] };
-my $dev      = { username => 'dev',    roles => 'developer' };
+my $user     = { username => 'bob',      roles => ['user'] };
+my $editor   = { username => 'ed',       roles => ['editor'] };
+my $helpdesk = { username => 'hd',       roles => ['helpdesk'] };
+my $admin    = { username => 'shanta',   roles => ['admin'] };
+my $dev      = { username => 'dev',      roles => 'developer' };
 
-# --- role helper: editor stays allowed (git_status and friends) ---
+# --- role helper ---
 {
     my ($st, $j) = call('_ai2_require_editor_role', session => {});
     is($st, 403, 'helper: no session is 403');
     ok(!$j->{success}, 'helper: success false with no session');
     like($j->{error} || '', qr/Editor access required/, 'helper: error text');
 }
+
 {
-    my ($st) = call('_ai2_require_editor_role', session => $user);
+    my ($st, $j) = call('_ai2_require_editor_role', session => $user);
     is($st, 403, 'helper: plain user is 403');
+    ok(!$j->{success}, 'helper: success false for user');
 }
+
 {
-    my ($st) = call('_ai2_require_editor_role', session => $editor);
-    is($st, 200, 'helper: content-editor role is allowed');
+    my ($st, $j) = call('_ai2_require_editor_role', session => $editor);
+    is($st, 403, 'helper: content-editor role is 403');
 }
+
 {
-    my ($st) = call('_ai2_require_editor_role', session => $admin);
-    is($st, 200, 'helper: admin allowed');
+    my ($st, $j, $c) = call('_ai2_require_editor_role', session => $admin);
+    ok($ctrl->_ai2_require_editor_role($c) || $st == 200, 'helper: admin allowed');
+    is($st, 200, 'helper: admin does not set 403');
 }
+
 {
     my ($st) = call('_ai2_require_editor_role', session => $dev);
     is($st, 200, 'helper: developer allowed');
-}
-{
-    my ($st) = call('_ai2_require_editor_role', session => $helpdesk);
-    is($st, 403, 'helper: helpdesk role is 403');
 }
 
 # --- file endpoints refuse before any read/write ---
@@ -126,42 +108,86 @@ for my $meth (qw(load_file file_checksum save_file right_dock_panel)) {
     ($st, $j) = call($meth, session => $user, req => { params => { path => 'lib/Comserv.pm' }, body => '{}' });
     is($st, 403, "$meth: plain user is 403");
 
-    ($st, $j) = call($meth, session => $helpdesk, req => { params => { path => 'lib/Comserv.pm' }, body => '{}' });
-    is($st, 403, "$meth: helpdesk is 403");
+    ($st, $j) = call($meth, session => $editor, req => { params => { path => 'lib/Comserv.pm' }, body => '{}' });
+    is($st, 403, "$meth: content-editor is 403");
 }
 
-ok(!Comserv::Controller::AI2->can('auto'), 'no default-deny auto()');
-
-# --- popup: anonymous redirects; logged-in non-editors get JSON 403 ---
+# --- auto default-deny vs allow-list ---
 {
-    my ($st, $j, $c) = call('editing_widget_popup', session => {});
-    is($st, 302, 'popup: anonymous is redirected to login');
-    like($c->res->header('Location') || '', qr{/user/login}, 'popup: login location');
-    is($j->{error} || '', '', 'popup: anonymous is not a JSON 403');
+    my ($st, $j) = call('auto', session => {}, action => 'load_file');
+    is($st, 403, 'auto: load_file anonymous is 403');
+    ok(!$ctrl->auto(FakeC->new(session => {}, action => 'load_file')), 'auto: returns false for load_file anon');
 }
 
+{
+    my $c = FakeC->new(session => {}, action => 'chat');
+    ok($ctrl->auto($c), 'auto: chat is on the non-editor allow-list');
+    is($c->res->status, 200, 'auto: chat does not set 403');
+}
+
+{
+    my $c = FakeC->new(session => {}, action => 'providers');
+    ok($ctrl->auto($c), 'auto: providers allowed through');
+}
+
+{
+    my $c = FakeC->new(session => {}, action => 'token_login');
+    ok($ctrl->auto($c), 'auto: token_login allowed through');
+}
+
+{
+    my $c = FakeC->new(session => $dev, action => 'save_file');
+    ok($ctrl->auto($c), 'auto: developer may reach save_file');
+}
+
+{
+    my $c = FakeC->new(session => {}, action => 'some_future_editor_action');
+    ok(!$ctrl->auto($c), 'auto: unknown future action is denied');
+    is($c->res->status, 403, 'auto: unknown action is 403');
+}
+
+# --- editing_widget_popup uses the same admin/developer role gate ---
+# Stop after the role (or mocked dev-mode) check so we do not pull in Router
+# / Git / templates. A developer must not see the old "CSC administrator only"
+# refusal.
 for my $who (
-    [ $user,     'plain user' ],
-    [ $helpdesk, 'helpdesk' ],
+    [ {},          'anonymous' ],
+    [ $user,       'plain user' ],
+    [ $editor,     'content-editor' ],
+    [ $helpdesk,   'helpdesk' ],
 ) {
     my ($session, $label) = @$who;
     my ($st, $j) = call('editing_widget_popup', session => $session);
     is($st, 403, "popup: $label is 403");
+    ok(!$j->{success}, "popup: success false for $label");
     like($j->{error} || '', qr/Editor access required/, "popup: $label gets role-guard error");
+    unlike($j->{error} || '', qr/CSC administrator only/, "popup: $label is not the old admin-only error");
 }
 
 {
     no warnings 'redefine';
     my $orig = \&Comserv::Controller::AI2::_is_dev_mode;
     *Comserv::Controller::AI2::_is_dev_mode = sub { 0 };
-    for my $who ([ $dev, 'developer' ], [ $admin, 'admin' ], [ $editor, 'content-editor' ]) {
+    for my $who ([ $dev, 'developer' ], [ $admin, 'admin' ]) {
         my ($session, $label) = @$who;
         my ($st, $j) = call('editing_widget_popup', session => $session);
         is($st, 403, "popup: $label passes role gate (blocked only by dev-mode)");
         like($j->{error} || '', qr/only available on development workstations/,
-            "popup: $label is not refused for lacking a role");
+            "popup: $label is not refused as CSC administrator only");
+        unlike($j->{error} || '', qr/CSC administrator only/,
+            "popup: $label does not get the old admin-only error");
     }
     *Comserv::Controller::AI2::_is_dev_mode = $orig;
+}
+
+{
+    my $c = FakeC->new(session => $dev, action => 'editing_widget_popup');
+    ok($ctrl->auto($c), 'auto: developer may reach editing_widget_popup');
+}
+
+{
+    my ($st, $j) = call('_ai2_require_editor_role', session => $helpdesk);
+    is($st, 403, 'helper: helpdesk role is 403');
 }
 
 done_testing;

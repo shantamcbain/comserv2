@@ -125,6 +125,32 @@ sub accept_draft {
     };
 }
 
+# The strict retry prompt used to carry a literal worked example. Cheap coders
+# echoed it verbatim, so the message box filled with a fictional task ("health
+# alerts on the dashboard", _health_alert_notifications) that had nothing to do
+# with the diff, and the commit reviewer then graded the real files against that
+# example and blocked. Two guards: the prompt shows only the SHAPE of a message,
+# and any draft that repeats the old example's identifiers when the diff has
+# none is refused here.
+my @EXAMPLE_TOKENS = (
+    '_health_alert_notifications',
+    '_get_system_notifications',
+    'show health alerts on the dashboard',
+    'show open health alerts on the dashboard',
+    'danger banners appear on the admin dashboard',
+);
+
+sub echoes_example {
+    my ($msg, $context) = @_;
+    return 0 unless defined $msg && length $msg;
+    $context = '' unless defined $context;
+    for my $tok (@EXAMPLE_TOKENS) {
+        next unless index($msg, $tok) >= 0;
+        return 1 if index($context, $tok) < 0;
+    }
+    return 0;
+}
+
 sub extract_subject {
     my ($msg) = @_;
     $msg = normalize($msg // '');
@@ -275,12 +301,12 @@ RULES
 The previous output was rejected because: $why
 $rules
 $footer
-Example:
-fix(admin): show open health alerts on the dashboard
+Shape only. Every word below is a placeholder; do not reuse any of it:
+type(scope): what changed in behaviour
 
-- Why: open CRITICAL/HIGH health alerts never reached the dashboard, so a problem could sit unseen (todo #2197).
-- Notice: danger banners appear on the admin dashboard and link to the audit log.
-- Add _health_alert_notifications and call it from _get_system_notifications.
+- Why: the defect or the missing behaviour, and the todo reference.
+- Notice: what the user will see differently.
+- Risk: only if the context states one.
 $footer
 
 Context:
