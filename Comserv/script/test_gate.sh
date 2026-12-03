@@ -125,6 +125,17 @@ case "$MODE" in
         ;;
 esac
 
+# Auth/role guard check: WARN-ONLY. Prints controller actions that are missing the
+# guard their siblings use (HIGH and above). Never changes $rc. Uses the canonical
+# script next to THIS test_gate.sh and scans the checkout under test.
+AUTH_GUARD="$(cd "$(dirname "$0")" && pwd)/git/auth_guard_check.pl"
+if [ -f "$AUTH_GUARD" ] && command -v perl >/dev/null 2>&1; then
+    echo ""
+    echo "=== AUTH GUARD CHECK (warn-only) ==="
+    perl "$AUTH_GUARD" --all --root "$COMSERV_DIR" --min=high 2>&1 | head -60 || true
+    echo "    (warn-only: does not affect the gate result)"
+fi
+
 if [ "$rc" -eq 0 ]; then
     echo "✅ TEST GATE PASSED — safe to merge."
 else
