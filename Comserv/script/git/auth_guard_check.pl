@@ -103,7 +103,7 @@ sub resolve_app_root {
 
 # ----------------------------------------------------------------- patterns
 # Sub names that look like an authorisation guard ...
-my $GUARD_NAME = qr/require|authenticat|workstation_allowed|post_guard|admin_session|local_ok|is_\w*operator|validate_from_request|validate_token|verify_(?:token|signature|hmac)|check|ensure|assert|_auth|role|is_\w*admin|is_csc_admin|check_user_roles|user_exists|logged_in|forbidden|is_\w*(?:editor|staff|developer|devops|owner)|authoriz/i;
+my $GUARD_NAME = qr/require|owned_by|ownership|authenticat|workstation_allowed|post_guard|admin_session|local_ok|is_\w*operator|validate_from_request|validate_token|verify_(?:token|signature|hmac)|check|ensure|assert|_auth|role|is_\w*admin|is_csc_admin|check_user_roles|user_exists|logged_in|forbidden|is_\w*(?:editor|staff|developer|devops|owner)|authoriz/i;
 # ... minus names that merely look similar (module checks, DB column ensures, ...).
 my $NOT_GUARD = qr/module|connection|column|table|duplicate|infrastructure|checkout|scanned|schema|health|syntax|site_?name|part_theme|classify|available|^load_|_load_|^get_|_get_|^build_|_build_|^parse_|_parse_|resolve|rank|tier|role_name|current_server|(?:^|_)log_|error|prompt|exists_in|publicly|break|nav_|submenu_column|^_?ensure_(?!.*(?:admin|login|auth|user|access|role|session|editor))|_ensure_(?!.*(?:admin|login|auth|user|access|role|session|editor))|status_|worktree|permission_denied_msg|roles_list/i;
 my %AMBIGUOUS = map { $_ => 1 } qw(role roles check required check_ check_session_id);
@@ -120,7 +120,7 @@ my @INLINE_ALWAYS = (
     # session gate: unless ($c->session->{username}) / if (!$c->session->{roles})
     [ 'session_gate',   qr/(?:\bunless\s*\(\s*|\bif\s*\(\s*!\s*)\$c\s*->\s*session\s*->\s*\{\s*(?:username|user_id|roles|is_admin|is_csc_admin)\s*\}/ ],
     # role flag gate: unless ($is_admin) / if (!$is_editor) / unless ($can_edit)
-    [ 'role_var_gate',  qr/(?:\bunless\s*\(\s*|\bif\s*\(\s*!\s*)\$(?:is_|can_|has_)?(?:admin|editor|developer|csc_admin|staff|owner|logged_in|authorized|authenticated|allowed|access|permitted)\w*\s*\)/ ],
+    [ 'role_var_gate',  qr/(?:\bunless\s*\(\s*|\bif\s*\(\s*!\s*)\$(?:can\b|(?:is_|can_|has_)?(?:admin|editor|developer|csc_admin|staff|owner|logged_in|authorized|authenticated|allowed|access|permitted)\w*)\s*\)/ ],
     # loopback-only gate: req->address compared with 127.x / ::1
     [ 'loopback_gate',  qr/(?:\baddress\b|\$addr\w*)[^;]{0,120}(?:127\.|::1)|loopback only/i ],
     # login gate on a user id: unless ($user_id) / unless ($is_local || $user_id)
