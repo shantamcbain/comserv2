@@ -1,0 +1,360 @@
+[% META
+   title = "Self-hosted Nextcloud Setup"
+   description = "Architecture and runbook for CSC's self-hosted Nextcloud: the host VM, Docker Compose layout, Cloudflare Tunnel, trusted_domains, NFS data directory, backups, and updates. No secrets."
+   roles = "admin,developer,devops"
+   TemplateType = "Documentation"
+   category = "infrastructure,nextcloud,docker"
+   page_version = "1.00"
+   last_updated = "2026-12-03"
+   site_specific = "false"
+   project_id = "315"
+   project_code = "NEXTCLOUD"
+%]
+[% PageVersion = 'Documentation/NextcloudSetup.tt,v 1.00 2026/12/03 Cloud-server Exp shanta - Initial setup runbook after cloud.computersystemconsulting.ca went live' %]
+[% IF c.session.debug_mode == 1 %]
+    [% PageVersion %]
+[% END %]
+
+<div class="container">
+    [% INCLUDE 'admin/documentation/_doc_header.tt'
+        page_title   = 'Self-hosted Nextcloud Setup'
+        site_name    = site_name
+        user_role    = user_role
+        last_updated = last_updated
+        page_name    = page_name
+        doc_project_id   = project_id
+        doc_project_code = project_code %]
+
+    <div id="toc" class="row doc-toc">
+        <div class="col-100">
+            <h2 class="doc-h2">Quick Navigation</h2>
+            <p class="doc-muted">Jump to section:</p>
+            <div class="doc-navrow">
+                <a href="#overview" class="doc-navlink">Overview</a>
+                <a href="#architecture" class="doc-navlink">Architecture</a>
+                <a href="#compose" class="doc-navlink">Compose layout</a>
+                <a href="#nfs" class="doc-navlink">NFS data directory</a>
+                <a href="#tunnel" class="doc-navlink">Tunnel and DNS</a>
+                <a href="#trusted" class="doc-navlink">trusted_domains</a>
+                <a href="#apps" class="doc-navlink">Apps and occ</a>
+                <a href="#backups" class="doc-navlink">Backups</a>
+                <a href="#updates" class="doc-navlink">Updates</a>
+                <a href="#project-tracking" class="doc-navlink">Project tracking</a>
+                <a href="#see-also" class="doc-navlink">See also</a>
+            </div>
+            <p class="doc-backtop"><a href="#toc">&#8593; Back to Top</a></p>
+        </div>
+    </div>
+
+    <div class="row">
+        <div class="col-100">
+            <h2 id="overview" class="doc-h2">1. Overview</h2>
+            <p class="doc-body">CSC's self-hosted Nextcloud provides in-house files, calendars and contacts at
+            <a href="https://cloud.computersystemconsulting.ca" class="doc-link">https://cloud.computersystemconsulting.ca</a>.
+            It runs in Docker on its own Proxmox VM. Application data lives on an NFS export from Sunfire, not on the VM disk and not on the workstation disk.
+            This page is the operations runbook. It names environment variable <em>names</em> only and never includes passwords, tokens or app passwords.</p>
+            <div class="doc-info">
+                <p class="doc-body"><strong>Verified live.</strong> On 3 Dec 2026 at 7:09 AM PT, Shanta confirmed
+                <code>https://cloud.computersystemconsulting.ca/status.php</code> returns HTTP 200 from her workstation.
+                Installed Nextcloud version is 34.0.6 (<code>nextcloud:stable-apache</code>). 35.0.3 is available; do not update until backups in
+                <a href="#backups" class="doc-link">section 8</a> exist.</p>
+            </div>
+            <p class="doc-backtop"><a href="#toc">&#8593; Back to Top</a></p>
+        </div>
+    </div>
+
+    <div class="row">
+        <div class="col-100">
+            <h2 id="architecture" class="doc-h2">2. Architecture</h2>
+            <table class="doc-table">
+                <tr><th class="doc-th">Piece</th><th class="doc-th">Value</th></tr>
+                <tr>
+                    <td class="doc-td">Public hostname</td>
+                    <td class="doc-td"><code>cloud.computersystemconsulting.ca</code> (HTTPS via Cloudflare Tunnel)</td>
+                </tr>
+                <tr class="doc-tr-alt">
+                    <td class="doc-td">Host VM</td>
+                    <td class="doc-td">Proxmox VM 100, name <code>cloud</code>, on the 710 hypervisor at 192.168.1.2. Guest IP 192.168.1.16. Ubuntu 24.04.3, 2 vCPU (CPU type <code>host</code>), 4 GB RAM, 20 GB disk. The <code>ubuntu</code> user is in the <code>docker</code> group. qemu-guest-agent is installed. Project P317.</td>
+                </tr>
+                <tr>
+                    <td class="doc-td">Docker</td>
+                    <td class="doc-td">Docker 29.1.3 and Compose v2.40.3 from the Ubuntu packages (<code>docker.io</code>, <code>docker-compose-v2</code>).</td>
+                </tr>
+                <tr class="doc-tr-alt">
+                    <td class="doc-td">Data (NFS)</td>
+                    <td class="doc-td">Sunfire 192.168.1.175 exports <code>/mnt/data/nextcloud</code> to 192.168.1.16 only. The VM mounts it at <code>/mnt/ncdata</code>. Project P136, todo #2875.</td>
+                </tr>
+                <tr>
+                    <td class="doc-td">Admin user</td>
+                    <td class="doc-td"><code>cscadmin</code>. The password and any app password live in the usual secret store (VM <code>.env</code> / Comserv <code>app_secrets</code>), never in git or chat.</td>
+                </tr>
+                <tr class="doc-tr-alt">
+                    <td class="doc-td">Internal URL</td>
+                    <td class="doc-td">Host port 8080 on 192.168.1.16 forwards to the app container's port 80. Prefer the public hostname for day-to-day use.</td>
+                </tr>
+            </table>
+            <p class="doc-backtop"><a href="#toc">&#8593; Back to Top</a></p>
+        </div>
+    </div>
+
+    <div class="row">
+        <div class="col-100">
+            <h2 id="compose" class="doc-h2">3. Compose layout</h2>
+            <p class="doc-body">Five services run from the compose project directory on VM 100. Do not merge Nextcloud into the Catalyst/Comserv compose stack.</p>
+            <table class="doc-table">
+                <tr><th class="doc-th">Service</th><th class="doc-th">Image / role</th><th class="doc-th">Notes</th></tr>
+                <tr>
+                    <td class="doc-td"><code>db</code></td>
+                    <td class="doc-td"><code>mariadb:11.4</code></td>
+                    <td class="doc-td">Nextcloud's database. Credentials come from the VM <code>.env</code>.</td>
+                </tr>
+                <tr class="doc-tr-alt">
+                    <td class="doc-td"><code>redis</code></td>
+                    <td class="doc-td">Redis</td>
+                    <td class="doc-td">Cache and locking for the app.</td>
+                </tr>
+                <tr>
+                    <td class="doc-td"><code>app</code></td>
+                    <td class="doc-td"><code>nextcloud:stable-apache</code></td>
+                    <td class="doc-td">Currently 34.0.6. Published on host port 8080. Application data is mounted from <code>/mnt/ncdata</code>. The HTML/config volume is a Docker volume, separate from NFS data.</td>
+                </tr>
+                <tr class="doc-tr-alt">
+                    <td class="doc-td"><code>cloudflared</code></td>
+                    <td class="doc-td">Cloudflare Tunnel daemon</td>
+                    <td class="doc-td">Authenticates with the environment variable <code>TUNNEL_TOKEN</code> sourced from the VM <code>.env</code>. Never commit or paste that value.</td>
+                </tr>
+                <tr>
+                    <td class="doc-td"><code>cron</code></td>
+                    <td class="doc-td">Nextcloud cron sidecar</td>
+                    <td class="doc-td">Background jobs run on cron, not AJAX.</td>
+                </tr>
+            </table>
+            <p class="doc-body">Run compose commands on the VM, as <code>ubuntu</code>, from the compose project directory. Secrets stay in <code>.env</code> on that host.</p>
+            <p class="doc-backtop"><a href="#toc">&#8593; Back to Top</a></p>
+        </div>
+    </div>
+
+    <div class="row">
+        <div class="col-100">
+            <h2 id="nfs" class="doc-h2">4. NFS data directory</h2>
+            <table class="doc-table">
+                <tr><th class="doc-th">Item</th><th class="doc-th">Value</th></tr>
+                <tr>
+                    <td class="doc-td">Server</td>
+                    <td class="doc-td">Sunfire, 192.168.1.175</td>
+                </tr>
+                <tr class="doc-tr-alt">
+                    <td class="doc-td">Export</td>
+                    <td class="doc-td"><code>/mnt/data/nextcloud</code> to 192.168.1.16 only: <code>rw,sync,no_subtree_check,root_squash,sec=sys</code></td>
+                </tr>
+                <tr>
+                    <td class="doc-td">VM mount</td>
+                    <td class="doc-td"><code>/mnt/ncdata</code>, passed into the <code>app</code> (and cron) containers as the Nextcloud data directory</td>
+                </tr>
+                <tr class="doc-tr-alt">
+                    <td class="doc-td">Ownership</td>
+                    <td class="doc-td"><code>www-data</code> uid/gid 33:33, mode 0770</td>
+                </tr>
+            </table>
+            <div class="doc-warning">
+                <p class="doc-body"><strong>root_squash gotcha.</strong> The export uses <code>root_squash</code>, so root on the VM is squashed to nobody on the share and cannot freely create, delete or chown files there. Do file operations on the share as <code>www-data</code>:</p>
+                <div class="doc-codebox"><pre>sudo -u www-data ls -la /mnt/ncdata
+sudo -u www-data mkdir /mnt/ncdata/some-dir</pre></div>
+                <p class="doc-body">Inside the app container, the same user is <code>www-data</code> (uid 33). If a container reports that <code>/mnt/ncdata</code> is missing, the NFS mount on the VM is down -  fix the host mount before restarting compose.</p>
+            </div>
+            <p class="doc-body">The existing Sunfire export of <code>/mnt/data</code> to 192.168.1.0/24 was left unchanged. See todo #2875 (P136).</p>
+            <p class="doc-backtop"><a href="#toc">&#8593; Back to Top</a></p>
+        </div>
+    </div>
+
+    <div class="row">
+        <div class="col-100">
+            <h2 id="tunnel" class="doc-h2">5. Cloudflare Tunnel and DNS</h2>
+            <p class="doc-body">Public HTTPS is a Cloudflare Tunnel named <code>cloud</code>, not HAProxy or an OPNsense path (that was the original wording of todo #2828). TLS terminates at Cloudflare. The tunnel's public hostname route is:</p>
+            <div class="doc-codebox"><pre>https://cloud.computersystemconsulting.ca  ->  http://app:80</pre></div>
+            <p class="doc-body"><code>app</code> is the Docker Compose service name on the compose network. Do not use <code>https://localhost:80</code> or a <code>localhost</code> service URL -  those fail from inside the <code>cloudflared</code> container. The service URL must be <code>http://app:80</code> (plain HTTP to port 80 on the app container).</p>
+            <p class="doc-body">The tunnel was created in the Cloudflare dashboard. Comserv's stored Cloudflare API token can read DNS and list tunnels, but it cannot create or write tunnels (POST <code>cfd_tunnel</code> returns 403) until it is granted <strong>Cloudflare Tunnel Write</strong>. The Comserv Cloudflare page is DNS-only today (see #2891).</p>
+            <div class="doc-info">
+                <p class="doc-body"><strong>Undo / previous DNS.</strong> The tunnel hostname record replaced the previous DNS A record for <code>cloud.computersystemconsulting.ca</code>, which pointed at <code>69.165.224.192</code>. To roll back public routing: restore that A record (and/or remove the tunnel's public hostname route), then review the <code>trusted_domains</code> and overwrite settings in the next section if the hostname changes.</p>
+            </div>
+            <p class="doc-backtop"><a href="#toc">&#8593; Back to Top</a></p>
+        </div>
+    </div>
+
+    <div class="row">
+        <div class="col-100">
+            <h2 id="trusted" class="doc-h2">6. trusted_domains and overwrite settings</h2>
+            <p class="doc-body">Without these, the public hostname shows "Access through untrusted domain." They were set with <code>occ</code> on the app container (run as <code>www-data</code>). Setting names only:</p>
+            <table class="doc-table">
+                <tr><th class="doc-th">Setting</th><th class="doc-th">Purpose / value</th></tr>
+                <tr>
+                    <td class="doc-td"><code>trusted_domains</code> (index 1)</td>
+                    <td class="doc-td"><code>cloud.computersystemconsulting.ca</code></td>
+                </tr>
+                <tr class="doc-tr-alt">
+                    <td class="doc-td"><code>overwriteprotocol</code></td>
+                    <td class="doc-td"><code>https</code> -  generated links must be HTTPS even though the tunnel talks HTTP to the app</td>
+                </tr>
+                <tr>
+                    <td class="doc-td"><code>overwrite.cli.url</code></td>
+                    <td class="doc-td">The public HTTPS origin, <code>https://cloud.computersystemconsulting.ca</code></td>
+                </tr>
+                <tr class="doc-tr-alt">
+                    <td class="doc-td"><code>trusted_proxies</code></td>
+                    <td class="doc-td"><code>172.16.0.0/12</code> (the Docker bridge/compose networks, so the app trusts <code>cloudflared</code>'s forwarded headers)</td>
+                </tr>
+            </table>
+            <p class="doc-body">Example, from the compose project directory on the VM (no secrets):</p>
+            <div class="doc-codebox"><pre>docker compose exec -u www-data app php occ config:system:get trusted_domains
+docker compose exec -u www-data app php occ config:system:get overwriteprotocol
+docker compose exec -u www-data app php occ config:system:get trusted_proxies</pre></div>
+            <p class="doc-backtop"><a href="#toc">&#8593; Back to Top</a></p>
+        </div>
+    </div>
+
+    <div class="row">
+        <div class="col-100">
+            <h2 id="apps" class="doc-h2">7. Apps and occ</h2>
+            <p class="doc-body">Install and configure apps with <code>occ</code> as <code>www-data</code> in the app container, not as root and not by writing into the NFS tree by hand:</p>
+            <div class="doc-codebox"><pre>docker compose exec -u www-data app php occ app:list
+docker compose exec -u www-data app php occ app:install calendar
+docker compose exec -u www-data app php occ app:enable calendar
+docker compose exec -u www-data app php occ status</pre></div>
+            <table class="doc-table">
+                <tr><th class="doc-th">App</th><th class="doc-th">Status as of 2026-12-03</th></tr>
+                <tr>
+                    <td class="doc-td">Files</td>
+                    <td class="doc-td">Built in; data on <code>/mnt/ncdata</code></td>
+                </tr>
+                <tr class="doc-tr-alt">
+                    <td class="doc-td">Calendar</td>
+                    <td class="doc-td">6.7.1, installed</td>
+                </tr>
+                <tr>
+                    <td class="doc-td">Contacts</td>
+                    <td class="doc-td">8.10.0, installed</td>
+                </tr>
+                <tr class="doc-tr-alt">
+                    <td class="doc-td">Talk (<code>spreed</code>)</td>
+                    <td class="doc-td">Not installed. Deferred: the VM has 4 GB RAM, and todo #2833 requires a separate server if Talk is wanted later.</td>
+                </tr>
+                <tr>
+                    <td class="doc-td">Mail</td>
+                    <td class="doc-td">Not configured. Planned against harper.whc.ca (IMAP 993 / SMTP 465 SSL) in todo #2830. Mail must stay on that host.</td>
+                </tr>
+            </table>
+            <p class="doc-body">Only admins can install apps. Apps can be limited to groups. Shared logins with Comserv (LDAP/OIDC) are still todo #2829; the current admin is <code>cscadmin</code>. Background jobs use the cron service, not AJAX.</p>
+            <p class="doc-backtop"><a href="#toc">&#8593; Back to Top</a></p>
+        </div>
+    </div>
+
+    <div class="row">
+        <div class="col-100">
+            <h2 id="backups" class="doc-h2">8. Backup plan (not yet implemented)</h2>
+            <div class="doc-warning">
+                <p class="doc-body"><strong>This is a plan only.</strong> Todo #2832 (Phase 6 -  Backups, monitoring and update procedure) is still open. Do not treat Nextcloud as fully recoverable until these backups exist and a restore path has been written (and, if practical, tested).</p>
+            </div>
+            <p class="doc-body">A complete backup needs all three of the following, together. Restoring only one of them is not enough:</p>
+            <ol class="doc-body">
+                <li><strong>Database dump</strong> of the MariaDB <code>db</code> service (the Nextcloud schema).</li>
+                <li><strong>HTML / config volume</strong> of the <code>app</code> service (Nextcloud code, <code>config.php</code>, apps).</li>
+                <li><strong>NFS data</strong> at <code>/mnt/ncdata</code> (user files on Sunfire). Include this in the existing NFS / vzdump backup routine when #2832 is carried out.</li>
+            </ol>
+            <p class="doc-body">#2832 also still needs written restore steps, monitoring, and a first successful update or dry-run of the procedure in the next section.</p>
+            <p class="doc-backtop"><a href="#toc">&#8593; Back to Top</a></p>
+        </div>
+    </div>
+
+    <div class="row">
+        <div class="col-100">
+            <h2 id="updates" class="doc-h2">9. Update policy</h2>
+            <p class="doc-body">Current release is Nextcloud 34.0.6. 35.0.3 is already available on the <code>stable</code> channel. <strong>Do not move to 35.x until #2832 backups exist.</strong> Before any major or minor update:</p>
+            <ol class="doc-body">
+                <li>Take a database dump, a copy of the HTML/config volume, and a consistent copy of <code>/mnt/ncdata</code>.</li>
+                <li>Read the upstream Nextcloud 35 release notes and app compatibility (Calendar, Contacts, and any later apps).</li>
+                <li>Update the compose image pin / <code>nextcloud:stable-apache</code> in a planned window, then run <code>occ upgrade</code> as <code>www-data</code> if the image does not do it automatically.</li>
+                <li>Confirm login at the public hostname and <code>/status.php</code> after the update.</li>
+            </ol>
+            <p class="doc-backtop"><a href="#toc">&#8593; Back to Top</a></p>
+        </div>
+    </div>
+
+    <div class="row">
+        <div class="col-100">
+            <h2 id="project-tracking" class="doc-h2">10. Project tracking</h2>
+            <p class="doc-body">Parent project:
+            <a href="[% c.uri_for('/project/details', { project_id => 315 }) %]" class="doc-link">P315 Self-hosted Nextcloud</a>.
+            Host VM:
+            <a href="[% c.uri_for('/project/details', { project_id => 317 }) %]" class="doc-link">P317 Nextcloud host VM</a>
+            (child of P79). NFS:
+            <a href="[% c.uri_for('/project/details', { project_id => 136 }) %]" class="doc-link">P136 NFSServer</a>.</p>
+            <table class="doc-table">
+                <tr><th class="doc-th">Todo</th><th class="doc-th">Subject</th><th class="doc-th">As of 2026-12-03</th></tr>
+                <tr>
+                    <td class="doc-td">#2875</td>
+                    <td class="doc-td">Define NFS export for Nextcloud data</td>
+                    <td class="doc-td">Done. Export and mount in use.</td>
+                </tr>
+                <tr class="doc-tr-alt">
+                    <td class="doc-td">#2826</td>
+                    <td class="doc-td">Phase 0 -  Host, hostname, storage and backups</td>
+                    <td class="doc-td">Done. Decisions recorded and now in production use.</td>
+                </tr>
+                <tr>
+                    <td class="doc-td">#2827</td>
+                    <td class="doc-td">Phase 1 -  Install Nextcloud in Docker</td>
+                    <td class="doc-td">Done. Stack running; login via the public hostname.</td>
+                </tr>
+                <tr class="doc-tr-alt">
+                    <td class="doc-td">#2828</td>
+                    <td class="doc-td">Phase 2 -  Hostname and TLS</td>
+                    <td class="doc-td">Done via Cloudflare Tunnel <code>cloud</code> (not HAProxy/OPNsense). Undo: restore A record 69.165.224.192.</td>
+                </tr>
+                <tr>
+                    <td class="doc-td">#2829</td>
+                    <td class="doc-td">Phase 3 -  Shared logins with Comserv</td>
+                    <td class="doc-td">Open. Interim admin is <code>cscadmin</code> only.</td>
+                </tr>
+                <tr class="doc-tr-alt">
+                    <td class="doc-td">#2830</td>
+                    <td class="doc-td">Phase 4 -  Files, Calendar, Contacts; mail</td>
+                    <td class="doc-td">Open. Calendar 6.7.1 and Contacts 8.10.0 are installed; Mail to harper.whc.ca and the three tests are not done.</td>
+                </tr>
+                <tr>
+                    <td class="doc-td">#2831</td>
+                    <td class="doc-td">Phase 5 -  Link Nextcloud from Comserv; calendar sync</td>
+                    <td class="doc-td">Open. Related work is also on #2891 (dashboard + CalDAV).</td>
+                </tr>
+                <tr class="doc-tr-alt">
+                    <td class="doc-td">#2832</td>
+                    <td class="doc-td">Phase 6 -  Backups, monitoring, updates</td>
+                    <td class="doc-td">Open. Plan is in section 8; not yet implemented.</td>
+                </tr>
+                <tr>
+                    <td class="doc-td">#2833</td>
+                    <td class="doc-td">Phase 7 -  Office and Talk</td>
+                    <td class="doc-td">Open and optional. Talk deferred because of RAM; each needs its own server if pursued.</td>
+                </tr>
+                <tr class="doc-tr-alt">
+                    <td class="doc-td">#2891</td>
+                    <td class="doc-td">Nextcloud admin dashboard in Comserv</td>
+                    <td class="doc-td">Open, not started. Build only in the nextcloud worktree, uncommitted, credentials in <code>app_secrets</code>.</td>
+                </tr>
+            </table>
+            <p class="doc-backtop"><a href="#toc">&#8593; Back to Top</a></p>
+        </div>
+    </div>
+
+    <div class="row">
+        <div class="col-100">
+            <h2 id="see-also" class="doc-h2">11. See also</h2>
+            <ul class="doc-body">
+                <li><a href="[% c.uri_for('/Documentation/Cloudflare') %]" class="doc-link">Cloudflare DNS Management</a> -  Comserv's DNS-only Cloudflare page</li>
+                <li><a href="[% c.uri_for('/Documentation/CloudflareApiAuthentication') %]" class="doc-link">Cloudflare API Authentication</a></li>
+                <li><a href="[% c.uri_for('/Documentation/Proxmox') %]" class="doc-link">Proxmox Documentation</a></li>
+                <li><a href="[% c.uri_for('/Documentation/STANDARD') %]" class="doc-link">Documentation System Standard</a></li>
+            </ul>
+            <p class="doc-backtop"><a href="#toc">&#8593; Back to Top</a></p>
+        </div>
+    </div>
+</div>
