@@ -190,18 +190,14 @@ sub providers :Local :Args(0) {
 sub editing_widget_popup :Local :Args(0) {
     my ($self, $c) = @_;
 
+    # Page endpoint: an anonymous visitor goes to the login form, not a JSON 403.
     unless ($c->session->{username}) {
         $c->response->redirect($c->uri_for('/user/login', { destination => $c->req->uri }));
         return;
     }
 
-    # Require CSC admin access - same security as AI.pm
-    unless ($self->_is_shanta_editor($c)) {
-        $c->res->status(403);
-        $c->res->content_type('application/json');
-        $c->res->body(encode_json({ success => 0, error => 'Editor access required - CSC administrator only' }));
-        return;
-    }
+    # Logged-in callers need an editor, admin, or developer role.
+    return unless $self->_ai2_require_editor_role($c);
 
     # Verify development environment - same as AI.pm
     unless ($self->_is_dev_mode($c)) {
@@ -343,11 +339,31 @@ sub editing_widget_popup :Local :Args(0) {
 }
 
 # Right-side docked editor panels (PyCharm-style tool windows)
-sub right_dock_panel   :Local :Args(0) { my ($self,$c)=@_; $c->stash(template=>'ai2/editor/right_dock_panel.tt',   no_wrapper=>1); }
-sub right_dock_project :Local :Args(0) { my ($self,$c)=@_; $c->stash(template=>'ai2/editor/right_dock_project.tt', no_wrapper=>1); }
-sub right_dock_commit  :Local :Args(0) { my ($self,$c)=@_; $c->stash(template=>'ai2/editor/right_dock_commit.tt',  no_wrapper=>1); }
-sub right_dock_terminal:Local :Args(0) { my ($self,$c)=@_; $c->stash(template=>'ai2/editor/right_dock_terminal.tt',no_wrapper=>1); }
-sub right_dock_settings:Local :Args(0) { my ($self,$c)=@_; $c->stash(template=>'ai2/editor/right_dock_settings.tt',no_wrapper=>1); }
+sub right_dock_panel :Local :Args(0) {
+    my ($self, $c) = @_;
+    return unless $self->_ai2_require_editor_role($c);
+    $c->stash(template => 'ai2/editor/right_dock_panel.tt', no_wrapper => 1);
+}
+sub right_dock_project :Local :Args(0) {
+    my ($self, $c) = @_;
+    return unless $self->_ai2_require_editor_role($c);
+    $c->stash(template => 'ai2/editor/right_dock_project.tt', no_wrapper => 1);
+}
+sub right_dock_commit :Local :Args(0) {
+    my ($self, $c) = @_;
+    return unless $self->_ai2_require_editor_role($c);
+    $c->stash(template => 'ai2/editor/right_dock_commit.tt', no_wrapper => 1);
+}
+sub right_dock_terminal :Local :Args(0) {
+    my ($self, $c) = @_;
+    return unless $self->_ai2_require_editor_role($c);
+    $c->stash(template => 'ai2/editor/right_dock_terminal.tt', no_wrapper => 1);
+}
+sub right_dock_settings :Local :Args(0) {
+    my ($self, $c) = @_;
+    return unless $self->_ai2_require_editor_role($c);
+    $c->stash(template => 'ai2/editor/right_dock_settings.tt', no_wrapper => 1);
+}
 
 # -------------------------------------------------------------------
 # Secure file loading for the AI2 editor
@@ -356,6 +372,7 @@ sub right_dock_settings:Local :Args(0) { my ($self,$c)=@_; $c->stash(template=>'
 # GET /ai2/load_file?path=...
 sub load_file :Local :Args(0) {
     my ($self, $c) = @_;
+    return unless $self->_ai2_require_editor_role($c);
 
     my $rel_path = $c->req->param('path') || '';
     my $ef       = Comserv::Util::EditorFile->new($c);
@@ -375,6 +392,7 @@ sub load_file :Local :Args(0) {
 # GET /ai2/file_checksum?path=...
 sub file_checksum :Local :Args(0) {
     my ($self, $c) = @_;
+    return unless $self->_ai2_require_editor_role($c);
 
     my $rel_path = $c->req->param('path') || '';
     my $root     = $c->path_to('');
@@ -407,6 +425,7 @@ sub file_checksum :Local :Args(0) {
 # POST /ai2/save_file
 sub save_file :Local :Args(0) {
     my ($self, $c) = @_;
+    return unless $self->_ai2_require_editor_role($c);
 
     $c->res->content_type('application/json');
 
@@ -451,6 +470,8 @@ sub save_file :Local :Args(0) {
 
 sub _ai2_require_editor_role {
     my ($self, $c) = @_;
+    # Keep "editor". Dropping it 403s git_status, file_diff, file_tree,
+    # and hermes_run for people who already had those endpoints.
     return 1 if $c->session->{username}
         && grep { $_ =~ /^(admin|developer|editor)$/i }
                (ref($c->session->{roles}) ? @{$c->session->{roles}}
@@ -2030,8 +2051,9 @@ sub usage_live :Local :Args(0) {
     $c->response->body(encode_json({ success => JSON::true, org => $org }));
 }
 
-# Same gates as Controller::AI. editing_widget_popup calls these; they were
-# referenced without definitions, which 500s the popup after the file compiles.
+# Dev-workstation gate used by editing_widget_popup. The popup redirects
+# anonymous users to login, then uses _ai2_require_editor_role. This helper
+# remains so any leftover caller still compiles.
 sub _is_shanta_editor {
     my ($self, $c) = @_;
     my $auth = Comserv::Util::AdminAuth->new();
