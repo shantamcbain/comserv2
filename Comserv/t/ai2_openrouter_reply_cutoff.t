@@ -52,6 +52,14 @@ is $R->is_coding_call(undef),
 is $R->is_coding_call(undef, phase => 'analyze'),
     0, 'is_coding_call: analyze phase -> 0';
 
+# todo #2883: Git commit-message suggest sends purpose => 'coding' and no phase.
+is $R->is_coding_call(undef, purpose => 'coding'),
+    1, 'is_coding_call: purpose coding with no phase -> 1';
+is $R->is_coding_call(undef, purpose => 'coding', phase => 'clarify'),
+    0, 'is_coding_call: purpose coding in clarify phase -> 0';
+is $R->reply_max_tokens(undef, purpose => 'coding'),
+    16384, 'reply_max_tokens: purpose coding, no phase -> 16384';
+
 # --------------------------------------------------------------------------
 # extract_reply_text
 # --------------------------------------------------------------------------

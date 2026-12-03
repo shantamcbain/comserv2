@@ -63,7 +63,66 @@ sub validate {
         return $fail->('line looks like code') if _code_like($line);
     }
 
+    # A body that is only file names has no why line. A subject-only
+    # message (no body) is still allowed.
+    if (@lines > 2) {
+        my @body;
+        for my $i (2 .. $#lines) {
+            my $line = $lines[$i];
+            next if $line =~ /^[ \t]*$/;
+            next if $line =~ /^Refs:\s*todo\s*#?\d+\s*$/i;
+            push @body, $line;
+        }
+        if (@body && _body_is_file_list(\@body)) {
+            return $fail->('body is only a file list');
+        }
+    }
+
     return { ok => 1, reason => '' };
+}
+
+# Repair mild format mistakes so a useful draft is not thrown away:
+# insert a missing blank line after the subject, and trim a subject that
+# is only slightly over 72 characters (73-110). Longer first lines are
+# left for validate to reject.
+sub repair_message {
+    my ($msg) = @_;
+    $msg = normalize($msg);
+    return $msg unless $msg =~ /\S/;
+    my @lines = split /\n/, $msg, -1;
+    return $msg unless @lines;
+    my $subject = $lines[0];
+    $subject =~ s/[ \t]+$//;
+    if (length($subject) > $SUBJECT_MAX && length($subject) <= 110
+        && $subject =~ /[A-Za-z]/
+        && !_preamble($subject)
+        && !_diff_line($subject)
+        && !_code_like($subject)) {
+        $lines[0] = _fit72($subject);
+    }
+    if (@lines > 1 && $lines[1] !~ /^[ \t]*$/) {
+        splice @lines, 1, 0, '';
+    }
+    my $out = join("\n", @lines);
+    $out =~ s/\n+\z//;
+    return $out;
+}
+
+# Returns { ok, message, reason, repaired }. Never returns an unvalidated draft.
+sub accept_draft {
+    my ($raw) = @_;
+    unless (defined $raw && $raw =~ /\S/) {
+        return { ok => 0, reason => 'empty message', message => '', repaired => 0 };
+    }
+    my $orig = normalize($raw);
+    my $msg  = repair_message($orig);
+    my $v    = validate($msg);
+    return {
+        ok       => $v->{ok} ? 1 : 0,
+        reason   => $v->{reason} // '',
+        message  => $msg,
+        repaired => ($msg ne $orig) ? 1 : 0,
+    };
 }
 
 sub extract_subject {
@@ -196,21 +255,32 @@ sub build_prompt {
         ? "End with this exact footer line: Refs: todo #$1"
         : 'Do not add a Refs footer.';
 
+    my $rules = <<'RULES';
+The subject (72 characters or fewer, imperative mood, e.g. "fix(admin): show health alerts on the dashboard") must say what changed in behaviour, not which files were touched.
+After the subject, a blank line is required.
+Then 2-4 bullets, each starting with "- " (dash, space):
+- Why: the bug, the missing behaviour, or the linked todo. Use the todo title, the changelog text, and comments or todo references in the diff.
+- What the user will notice.
+- Any risk, only if the context states one. Do not invent a risk.
+A short per-file summary is fine after those lines. A bare list of file names is not a valid message.
+Use the context: linked todo title and description, changelog entry text, hunk headers, and added or changed sub/function names.
+Do NOT quote the diff. No code. No backticks. No code fences. No preamble such as "Here is". Output ONLY the commit message.
+RULES
+
     if ($a{strict}) {
         my $why = $a{reject_reason};
         $why = 'it did not follow the rules' unless defined $why && length $why;
         $why =~ s/[\r\n]+/ /g;
         return <<"PROMPT";
 The previous output was rejected because: $why
-Output ONLY the commit message. No preamble such as "Here is". No code. No backticks. No code fences. Do not quote the diff.
-Subject <= 72 characters, imperative mood, for example "fix(git): describe the change".
-Blank line, then 1-4 bullets each starting with "- " (dash, space) saying WHAT and WHY.
+$rules
 $footer
 Example:
-fix(git): reject invalid commit drafts
+fix(admin): show open health alerts on the dashboard
 
-- Check the subject length and require a blank line before the body.
-- Keep bullets as dash-space text, not diff lines.
+- Why: open CRITICAL/HIGH health alerts never reached the dashboard, so a problem could sit unseen (todo #2197).
+- Notice: danger banners appear on the admin dashboard and link to the audit log.
+- Add _health_alert_notifications and call it from _get_system_notifications.
 $footer
 
 Context:
@@ -219,12 +289,8 @@ PROMPT
     }
 
     return <<"PROMPT";
-Write a Conventional Commits message for this change.
-Subject: <= 72 characters, imperative mood, for example "fix(git): describe the change".
-Then a blank line.
-Then 1-4 bullets, each starting with "- " (dash, space), saying WHAT changed and WHY.
-Do NOT quote the diff. No code. No backticks. No code fences.
-No preamble such as "Here is". Output ONLY the commit message.
+Write a Conventional Commits message for this Perl/Catalyst change.
+$rules
 $footer
 
 Context:
@@ -245,13 +311,6 @@ sub template_message {
         }
     }
 
-    my $title = _pick_title(\%a, scalar @rows);
-    my $type  = _guess_type($title, \@rows);
-    my $scope = _scope_of(map { $_->{path} } @rows);
-    my $subject = _fit72("$type($scope): $title");
-    $subject = _fit72("$type($scope): update files") if _code_like($subject) || _diff_line($subject);
-    $subject = 'chore(repo): update files' unless $subject =~ /[A-Za-z]/ && length($subject) <= $SUBJECT_MAX;
-
     my $todo_id;
     if (ref $a{todo} eq 'HASH' && defined $a{todo}{id} && $a{todo}{id} =~ /^(\d+)$/) {
         $todo_id = $1;
@@ -259,8 +318,36 @@ sub template_message {
     elsif (defined $a{todo_id} && $a{todo_id} =~ /^(\d+)$/) {
         $todo_id = $1;
     }
+    if (!$todo_id) {
+        my $blob = '';
+        if (ref $a{changelog} eq 'ARRAY') {
+            $blob .= join "\n", map { ref $_ eq 'HASH' ? ($_->{text} // '') : '' } @{ $a{changelog} };
+        }
+        if (ref $a{files} eq 'ARRAY') {
+            $blob .= join "\n", map {
+                ref $_ eq 'HASH' ? (($_->{path} // '') . "\n" . ($_->{diff} // '')) : ''
+            } @{ $a{files} };
+        }
+        $blob .= "\n" . ($a{name_status} // '');
+        $todo_id = todo_id_from_text($blob);
+    }
+    if ($todo_id) {
+        $a{todo} = {} unless ref $a{todo} eq 'HASH';
+        $a{todo}{id} = $todo_id unless defined $a{todo}{id};
+    }
 
-    my $msg = _assemble($subject, \@rows, $todo_id);
+    my $title = _pick_title({ %a, _rows => \@rows }, scalar @rows);
+    my $type  = _guess_type(
+        join(' ', $title, _why_line(\%a, \@rows), _all_comments(\%a, \@rows)),
+        \@rows,
+    );
+
+    my $scope = _scope_of(map { $_->{path} } @rows);
+    my $subject = _fit72("$type($scope): $title");
+    $subject = _fit72("$type($scope): update files") if _code_like($subject) || _diff_line($subject);
+    $subject = 'chore(repo): update files' unless $subject =~ /[A-Za-z]/ && length($subject) <= $SUBJECT_MAX;
+
+    my $msg = _assemble($subject, \@rows, $todo_id, \%a);
     return $msg if validate($msg)->{ok};
 
     # Weird paths can still poison a bullet. Drop to a subject-only message.
@@ -271,15 +358,37 @@ sub template_message {
 }
 
 sub _assemble {
-    my ($subject, $rows, $todo_id) = @_;
+    my ($subject, $rows, $todo_id, $a) = @_;
+    $a ||= {};
+    my @bullets;
+    my $why    = _why_line($a, $rows);
+    my $notice = _notice_line($a, $rows);
+    my $risk   = _risk_line($a);
+    push @bullets, "- Why: $why" if $why;
+    push @bullets, "- Notice: $notice" if $notice;
+    push @bullets, "- Risk: $risk" if $risk;
+    if (!@bullets) {
+        # validate rejects a bare file list, so always keep one why line.
+        my $fallback = $why || _one_line($a->{todo}{title} // '') || _title_from_diffs($a, $rows);
+        $fallback = 'update the listed files' unless $fallback && $fallback =~ /[A-Za-z]/;
+        push @bullets, "- Why: $fallback.";
+    }
+
     my $n = @$rows;
     my $show = $n > $BULLET_MAX ? $BULLET_MAX : $n;
-    my @bullets;
+    my %file_of;
+    if (ref $a->{files} eq 'ARRAY') {
+        for my $f (@{ $a->{files} }) {
+            next unless ref $f eq 'HASH' && length($f->{path} // '');
+            $file_of{ $f->{path} } = $f;
+        }
+    }
     for my $i (0 .. $show - 1) {
-        my $p = _safe_path($rows->[$i]{path});
-        my $L = $rows->[$i]{letter};
-        $L = 'M' unless defined $L && $L =~ /^[AMDR]$/;
-        push @bullets, "- $p ($L)";
+        my $row = $rows->[$i];
+        my $f = $file_of{ $row->{path} } || {};
+        my $sum = _file_summary($row->{path}, $f->{diff}, $row->{letter});
+        $sum = _safe_path($row->{path}) unless $sum && $sum =~ /[A-Za-z]/;
+        push @bullets, "- $sum";
     }
     if ($n > $BULLET_MAX) {
         push @bullets, '- and ' . ($n - $BULLET_MAX) . ' more files';
@@ -317,6 +426,19 @@ sub _diff_line {
     return 0;
 }
 
+# A wrapped English sentence (6+ words, mostly plain words) is prose, even when it
+# ends in ';' or starts with a word such as "use". Real code has sigils and
+# operators, so it fails this test. Found by replaying the Nov 2026 history:
+# human messages like "use the agent that matches the page." were being rejected.
+sub _prose {
+    my ($text) = @_;
+    return 0 unless defined $text;
+    my @tok = grep { length } split /\s+/, $text;
+    return 0 if @tok < 6;
+    my $plain = grep { /\A[A-Za-z][A-Za-z'-]*[,;.:]?\z/ } @tok;
+    return ($plain / @tok >= 0.65) ? 1 : 0;
+}
+
 sub _code_like {
     my ($line) = @_;
     return 0 unless defined $line;
@@ -324,6 +446,7 @@ sub _code_like {
     $t =~ s/^\s+//;
     $t =~ s/\s+$//;
     return 0 unless length $t;
+    return 0 if _prose($t);
     return 1 if $t =~ /[;{]\z/;
     return 1 if $t =~ /^(?:package|use|sub|my|our|def|import|class|function|return)(?:\s|;)/;
     return 1 if $t =~ /^\}(?:\s|;)/;
@@ -334,6 +457,7 @@ sub _ends_code {
     my ($text) = @_;
     $text //= '';
     $text =~ s/\s+$//;
+    return 0 if _prose($text);
     return $text =~ /[;{]\z/ ? 1 : 0;
 }
 
@@ -349,6 +473,8 @@ sub _one_line {
 sub _plain_changelog {
     my ($text) = @_;
     $text //= '';
+    $text =~ s{</(?:p|div|h[1-6]|li|tr|section)\s*>}{\n}gi;
+    $text =~ s{<(?:br|p|div|h[1-6]|li|tr|section)\b[^>]*>}{\n}gi;
     $text =~ s/<[^>]+>//g;
     $text =~ s/&nbsp;/ /g;
     $text =~ s/&amp;/&/g;
@@ -514,6 +640,11 @@ sub _pick_title {
     if (ref $a->{todo} eq 'HASH' && ($a->{todo}{title} // '') =~ /[A-Za-z]/) {
         return _one_line($a->{todo}{title});
     }
+    my $from_diff = _title_from_diffs($a, $a->{_rows});
+    return $from_diff if $from_diff;
+    # When called from template_message we can also look at files directly.
+    $from_diff = _title_from_diffs($a, undef);
+    return $from_diff if $from_diff;
     $nfiles ||= 0;
     return "update $nfiles file(s)";
 }
@@ -542,7 +673,8 @@ sub _guess_type {
     if (@paths && !grep { $_ !~ m{(?:^|/)t/|\.t$} } @paths) {
         return 'test';
     }
-    if (($title // '') =~ /\b(fix|bug|reject|broken)\b/i) {
+    if (($title // '') =~ /\b(fix|bug|reject|broken|unseen|missing)\b/i
+        || ($title // '') =~ /never reached|did not reach|doesn't reach/i) {
         return 'fix';
     }
     if (grep { m{(?:^|/)[^/]*fix[^/]*$}i } @paths) {
@@ -565,7 +697,9 @@ sub _scope_of {
             push @order, $a;
         }
     }
-    my ($best) = sort { $n{$b} <=> $n{$a} } @order;
+    my $i = 0;
+    my %ord = map { $_ => $i++ } @order;
+    my ($best) = sort { $n{$b} <=> $n{$a} || $ord{$a} <=> $ord{$b} } @order;
     $best = lc($best // 'repo');
     $best =~ s/[^a-z0-9_-]//g;
     return length $best ? $best : 'repo';
@@ -577,7 +711,9 @@ sub _area {
     return 'docs' if $path =~ m{Documentation|changelog|(?:^|/)docs/}i;
     return 'ai2'  if $path =~ /AI2/i;
     return 'git'  if $path =~ m{git-dashboard|(?:^|/)Git\.pm$|(?:^|/)Admin/Git}i;
+    return 'admin' if $path =~ /AdminDashboard/i;
     return 'util' if $path =~ m{/Util/}i;
+
     return 'test' if $path =~ m{(?:^|/)t/} || $path =~ /\.t$/;
     return 'root' if $path =~ m{(?:^|/)root/}i;
     for my $seg (split m{/}, $path) {
@@ -601,6 +737,11 @@ sub _fit72 {
         $cut =~ s/[\s,;:.\-]+$//;
     }
     $cut =~ s/\s+$//;
+    # Do not leave a dangling preposition or article.
+    while ($cut =~ /\s(?:the|a|an|of|for|from|to|and|or|with|on|at|in|by|as|into|than|then)$/i) {
+        $cut =~ s/\s+\S+$//;
+        $cut =~ s/[\s,;:.\-]+$//;
+    }
     if (!length $cut || $cut !~ /[A-Za-z]/) {
         $cut = substr($s, 0, $SUBJECT_MAX);
         $cut =~ s/\s+$//;
@@ -620,5 +761,385 @@ sub _safe_path {
     $p = substr($p, 0, 80) if length($p) > 80;
     return $p;
 }
+
+
+sub _body_is_file_list {
+    my ($lines) = @_;
+    return 0 unless $lines && @$lines;
+    for my $line (@$lines) {
+        return 0 unless _path_only_bullet($line);
+    }
+    return 1;
+}
+
+sub _path_only_bullet {
+    my ($line) = @_;
+    $line = '' unless defined $line;
+    $line =~ s/^\s+|\s+$//g;
+    return 0 unless $line =~ s/^-\s+//;
+    return 1 if $line =~ /^and \d+ more files?\.?$/i;
+    $line =~ s/\s*\(([AMDR])\)\s*$//;
+    return 0 if $line =~ /\s/;
+    return 1 if $line =~ m{/} || $line =~ /\.[A-Za-z0-9]{1,8}$/;
+    return 0;
+}
+
+sub _todo_blob {
+    my ($a) = @_;
+    my @bits;
+    if (ref $a->{todo} eq 'HASH') {
+        push @bits, $a->{todo}{title} // '', $a->{todo}{description} // '';
+    }
+    if (ref $a->{changelog} eq 'ARRAY') {
+        for my $e (@{ $a->{changelog} }) {
+            next unless ref $e eq 'HASH';
+            push @bits, _plain_changelog($e->{text} // '');
+        }
+    }
+    return join("\n", grep { defined && /\S/ } @bits);
+}
+
+sub _changelog_field {
+    my ($text, $name) = @_;
+    return '' unless defined $text && length $name;
+    if ($text =~ /(?:^|\n)\s*\Q$name\E\s*[.:]\s*(.+?)(?=(?:\n\s*(?:What|Why|Files|Risk|Notice)\s*[.:])|\z)/is) {
+        my $v = _one_line($1);
+        $v =~ s/^<[^>]+>//;
+        return $v if $v =~ /[A-Za-z]/;
+    }
+    return '';
+}
+
+sub _comment_text {
+    my ($t) = @_;
+    $t //= '';
+    $t =~ s/^\s+//;
+    my $c;
+    if ($t =~ m{^(?:#|//)\s*(.*)$}) {
+        $c = $1;
+    }
+    elsif ($t =~ m{^/\*\s*(.*?)\s*\*/\s*$}) {
+        $c = $1;
+    }
+    else {
+        return;
+    }
+    $c =~ s/^#\s*//;
+    $c = _one_line($c);
+    return unless $c =~ /[A-Za-z]/;
+    return if $c =~ /^(?:Owner|Last Modified|vim:|Copyright|use strict|use warnings)/i;
+    return $c;
+}
+
+# Join consecutive added comment lines so wrapped comments stay one thought.
+sub _comments_from_diff {
+    my ($diff) = @_;
+    my @out;
+    my $buf = '';
+    my $flush = sub {
+        return unless $buf =~ /[A-Za-z]/;
+        push @out, $buf;
+        $buf = '';
+    };
+    for my $line (split /\n/, $diff // '') {
+        unless ($line =~ /^\+/ && $line !~ /^\+\+\+/) {
+            $flush->();
+            next;
+        }
+        (my $t = $line) =~ s/^\+//;
+        my $c = _comment_text($t);
+        if (!defined $c) {
+            $flush->();
+            next;
+        }
+        if (!length $buf) {
+            $buf = $c;
+            next;
+        }
+        # Continuation of a wrapped comment: previous line did not end a
+        # sentence, or this line starts mid-phrase (lowercase / closing paren).
+        if ($buf !~ /[.!?]["')\]]?\s*$/ || $c =~ /^(?:[a-z]|[)\],])/ ) {
+            $buf .= " $c";
+        }
+        else {
+            $flush->();
+            $buf = $c;
+        }
+    }
+    $flush->();
+    return @out;
+}
+
+sub _subs_from_diff {
+    my ($diff) = @_;
+    my (%added, %removed, @hunk, %hunk_seen);
+    for my $line (split /\n/, $diff // '') {
+        if ($line =~ /^@@/) {
+            if ($line =~ /\bsub\s+(\w+)/ || $line =~ /\bfunction\s+(\w+)/) {
+                push @hunk, $1 unless $hunk_seen{$1}++;
+            }
+            next;
+        }
+        if ($line =~ /^\+\s*(?:async\s+)?(?:sub|function|def)\s+(\w+)/) {
+            $added{$1} = 1;
+        }
+        elsif ($line =~ /^\-\s*(?:async\s+)?(?:sub|function|def)\s+(\w+)/) {
+            $removed{$1} = 1;
+        }
+    }
+    my @new     = grep { !$removed{$_} } sort keys %added;
+    my @changed = grep { $removed{$_} } sort keys %added;
+    my @del     = grep { !$added{$_} } sort keys %removed;
+    return { added => \@new, changed => \@changed, removed => \@del, hunk => \@hunk };
+}
+
+sub _name_list {
+    my ($names) = @_;
+    return '' unless $names && @$names;
+    my $max = 4;
+    my @show = @$names;
+    my $extra = 0;
+    if (@show > $max) {
+        $extra = @show - $max;
+        @show = @show[0 .. $max - 1];
+    }
+    my $s = join(', ', @show);
+    $s .= " and $extra more" if $extra;
+    return $s;
+}
+
+sub _fit_bullet {
+    my ($text) = @_;
+    $text = _one_line($text // '');
+    $text =~ s/[;{]+$//;
+    return $text if length($text) <= 160;
+    my $cut = substr($text, 0, 160);
+    $cut =~ s/\s+\S*$//;
+    $cut =~ s/[\s,;:.]+$//;
+    return $cut if $cut =~ /[A-Za-z]/;
+    return substr($text, 0, 160);
+}
+
+sub _file_summary {
+    my ($path, $diff, $letter) = @_;
+    $letter = 'M' unless defined $letter && $letter =~ /^[AMDR]$/;
+    my $base = $path // '';
+    $base =~ s{.*/}{};
+    $base = _safe_path($base);
+    # A new test file is described by its name; listing Fake* helpers
+    # (sub new, sub all, ...) is noise.
+    if ($letter eq 'A' && $path =~ /(?:^|\/)t\/|\.t$/) {
+        my $text = _fit_bullet("Add $base");
+        $text .= '.' if $text =~ /[A-Za-z0-9)]$/;
+        return $text;
+    }
+    if ($path =~ /\.(?:css|scss)$/) {
+        my ($c) = _comments_from_diff($diff);
+        if ($c && length($c) <= 120) {
+            (my $t = $c) =~ s/^#?\s*(?:todo\s*)?#?\d+\s*:\s*//i;
+            my $text = _fit_bullet("$base: $t");
+            $text .= '.' if $text =~ /[A-Za-z0-9)]$/;
+            return $text;
+        }
+    }
+    my $subs = _subs_from_diff($diff);
+    my @added   = _distinctive_subs($subs->{added});
+    my @changed = _distinctive_subs($subs->{changed});
+    my @removed = _distinctive_subs($subs->{removed});
+    my @hunk    = _distinctive_subs($subs->{hunk});
+    my @bits;
+    if (@added) {
+        push @bits, 'add ' . _name_list(\@added);
+    }
+    if (@changed) {
+        push @bits, 'change ' . _name_list(\@changed);
+    }
+    if (@removed) {
+        push @bits, 'remove ' . _name_list(\@removed);
+    }
+    if (!@bits && @hunk) {
+        push @bits, 'update ' . _name_list(\@hunk);
+    }
+    my $text;
+    if (@bits) {
+        $text = "$base: " . join('; ', @bits);
+    }
+    elsif ($letter eq 'A') {
+        $text = "Add $base";
+    }
+    elsif ($letter eq 'D') {
+        $text = "Remove $base";
+    }
+    else {
+        $text = "Update $base";
+    }
+    $text = _fit_bullet($text);
+    $text =~ s/[.]+$//;
+    $text .= '.' if $text =~ /[A-Za-z0-9)]$/;
+    return $text;
+}
+
+sub _all_comments {
+    my ($a, $rows) = @_;
+    my @c;
+    if (ref $a->{files} eq 'ARRAY') {
+        for my $f (@{ $a->{files} }) {
+            next unless ref $f eq 'HASH';
+            push @c, _comments_from_diff($f->{diff});
+        }
+    }
+    return @c;
+}
+
+sub _best_reason_comment {
+    my (@comments) = @_;
+    my @scored;
+    for my $c (@comments) {
+        my $score = length($c);
+        $score += 80 if $c =~ /never |so that|so a |missing|unseen|bug|should |must |did not|didn't/i;
+        $score += 40 if $c =~ /todo\s*#?\s*\d+/i;
+        push @scored, [ $score, $c ];
+    }
+    return '' unless @scored;
+    @scored = sort { $b->[0] <=> $a->[0] } @scored;
+    return $scored[0][1];
+}
+
+sub _why_line {
+    my ($a, $rows) = @_;
+    my $blob = _todo_blob($a);
+    my $from_cl = _changelog_field($blob, 'Why');
+    return _fit_bullet($from_cl) if $from_cl;
+    if (ref $a->{todo} eq 'HASH') {
+        my $desc = _one_line($a->{todo}{description} // '');
+        if ($desc =~ /[A-Za-z]/) {
+            $desc =~ s/^(?:todo\s*#?\d+\s*[:.-]\s*)//i;
+            return _fit_bullet($desc);
+        }
+        my $title = _one_line($a->{todo}{title} // '');
+        # Prefer a diff comment over repeating the title alone when both exist.
+    }
+    my $comment = _best_reason_comment(_all_comments($a, $rows));
+    if ($comment) {
+        my @sent = map { _strip_todo_prefix($_) } _sentences($comment);
+        @sent = grep { /[A-Za-z]/ } @sent;
+        my $why = $comment;
+        my ($reason) = grep { /never |so that|so a |missing|unseen|bug|did not|didn't/i } @sent;
+        if ($reason) {
+            $why = $reason;
+        }
+        elsif (@sent && length($sent[0]) >= 40) {
+            $why = $sent[0];
+        }
+        $why = _strip_todo_prefix($why);
+        my $id;
+        if (ref $a->{todo} eq 'HASH' && defined $a->{todo}{id} && $a->{todo}{id} =~ /^(\d+)$/) {
+            $id = $1;
+        }
+        $id ||= todo_id_from_text($comment);
+        $why .= " (todo #$id)" if $id && $why !~ /todo\s*#?\s*$id/i;
+        return _fit_bullet($why);
+    }
+    if (ref $a->{todo} eq 'HASH' && ($a->{todo}{title} // '') =~ /[A-Za-z]/) {
+        return _fit_bullet($a->{todo}{title});
+    }
+    return '';
+}
+
+sub _notice_line {
+    my ($a, $rows) = @_;
+    my $blob = _todo_blob($a);
+    for my $key ('Notice', 'What') {
+        my $v = _changelog_field($blob, $key);
+        return _fit_bullet($v) if $v;
+    }
+    my @comments = _all_comments($a, $rows);
+    my $why = _best_reason_comment(@comments);
+    my $why_line = _why_line($a, $rows);
+    if ($why) {
+        my @sent = map { _strip_todo_prefix($_) } _sentences($why);
+        for my $st (@sent) {
+            next if $why_line && index(lc($why_line), lc($st)) >= 0;
+            return _fit_bullet($st) if $st =~ /banner|notice|user|dashboard|appear|surface|style|visible|see |shows? |ack|resolve/i;
+        }
+    }
+    for my $c (@comments) {
+        next if $why && $c eq $why;
+        my $st = _strip_todo_prefix($c);
+        next if $why_line && index(lc($why_line), lc($st)) >= 0;
+        next unless $st =~ /banner|notice|user|dashboard|appear|surface|style|visible|see |shows? /i;
+        return _fit_bullet($st);
+    }
+    return '';
+}
+
+sub _sentences {
+    my ($text) = @_;
+    $text = _one_line($text // '');
+    my @s = split /(?<=[.!?])\s+/, $text;
+    return grep { /[A-Za-z]/ } @s;
+}
+
+sub _risk_line {
+    my ($a) = @_;
+    my $blob = _todo_blob($a);
+    my $v = _changelog_field($blob, 'Risk');
+    return _fit_bullet($v) if $v;
+    return '';
+}
+
+sub _strip_todo_prefix {
+    my ($t) = @_;
+    $t = _one_line($t // '');
+    $t =~ s/^(?:#\s*)?(?:todo\s*)?#?\d{3,6}\s*:\s*//i;
+    $t =~ s/^#\s*//;
+    return $t;
+}
+
+sub _distinctive_subs {
+    my ($names) = @_;
+    my %generic = map { $_ => 1 } qw(
+        new all search get set can isa DESTROY BUILD TIEHASH TIEARRAY
+        model resultset count param create update delete insert
+        level category description message type link
+    );
+    return grep { !$generic{$_} && length($_) > 3 } @{ $names || [] };
+}
+
+sub _title_from_diffs {
+    my ($a, $rows) = @_;
+    my (@added, %seen);
+    if (ref $a->{files} eq 'ARRAY') {
+        for my $f (@{ $a->{files} }) {
+            next unless ref $f eq 'HASH';
+            my $path = $f->{path} // '';
+            next if $path =~ m{(?:^|/)t/} || $path =~ /\.t$/;
+            my $subs = _subs_from_diff($f->{diff});
+            for my $n (_distinctive_subs($subs->{added})) {
+                push @added, $n unless $seen{$n}++;
+            }
+        }
+    }
+    # A short, distinctive new sub name makes a better subject than a
+    # wrapped comment that will be cut at 72 characters.
+    if (@added && @added <= 3) {
+        return 'add ' . _name_list(\@added);
+    }
+    my @comments = _all_comments($a, $rows);
+    for my $c (@comments) {
+        (my $t = $c) =~ s/^#?\s*(?:todo\s*)?#?\d+\s*:\s*//i;
+        $t = _one_line($t);
+        next unless $t =~ /\b(must|should|never|add|show|fix)\b/i;
+        # Only use a comment that already fits, or that _fit72 can end cleanly.
+        if (length($t) <= $SUBJECT_MAX - 12) {
+            return $t;
+        }
+    }
+    if (@added) {
+        return 'add ' . _name_list(\@added);
+    }
+    return '';
+}
+
 
 1;
