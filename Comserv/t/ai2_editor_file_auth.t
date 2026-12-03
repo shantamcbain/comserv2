@@ -1,8 +1,7 @@
 #!/usr/bin/env perl
 # /ai2/load_file, /ai2/save_file, /ai2/file_checksum and other editor
 # actions: admin or developer only; content-editor and anonymous are 403.
-# auto() default-denies unknown actions but leaves chat/providers on the
-# non-editor allow-list.
+# auto() guards an explicit editor-action list. Member actions are not denied.
 use strict;
 use warnings;
 use Test::More;
@@ -29,12 +28,19 @@ eval { require Comserv::Controller::AI2; 1 }
     sub param { $_[0]{params}{$_[1]} }
     sub body { $_[0]{body} }
     sub header { }
+    sub uri { 'http://test/ai2/editing_widget_popup' }
     package FakeRes;
     sub new { bless { status => 200, headers => {}, body => '' }, shift }
     sub status { $_[0]{status} = $_[1] if @_ > 1; $_[0]{status} }
     sub body { $_[0]{body} = $_[1] if @_ > 1; $_[0]{body} }
     sub content_type { 1 }
     sub header { $_[0]{headers}{$_[1]} = $_[2] if @_ > 2; $_[0]{headers}{$_[1]} }
+    sub redirect {
+        my ($self, $url) = @_;
+        $self->{status} = 302;
+        $self->{headers}{Location} = $url;
+        return $url;
+    }
     package FakeC;
     sub new {
         my ($c, %a) = @_;
@@ -49,6 +55,8 @@ eval { require Comserv::Controller::AI2; 1 }
     sub res { $_[0]{res} }
     sub session { $_[0]{session} }
     sub action { $_[0]{action} }
+    sub response { $_[0]{res} }
+    sub uri_for { my ($self, $path) = @_; return "http://test$path" }
 }
 
 my $ctrl = bless { logging => Comserv::Util::Logging->instance }, 'Comserv::Controller::AI2';
@@ -141,17 +149,28 @@ for my $meth (qw(load_file file_checksum save_file right_dock_panel)) {
 }
 
 {
-    my $c = FakeC->new(session => {}, action => 'some_future_editor_action');
-    ok(!$ctrl->auto($c), 'auto: unknown future action is denied');
-    is($c->res->status, 403, 'auto: unknown action is 403');
+    my $c = FakeC->new(session => {}, action => 'some_future_member_action');
+    ok($ctrl->auto($c), 'auto: a member action not on the editor list is not denied');
+    is($c->res->status, 200, 'auto: unknown member action is not 403');
+}
+
+{
+    my $c = FakeC->new(session => {}, action => 'editing_widget_popup');
+    ok($ctrl->auto($c), 'auto: editing_widget_popup reaches its login redirect');
+    is($c->res->status, 200, 'auto: popup does not 403 before the action');
 }
 
 # --- editing_widget_popup uses the same admin/developer role gate ---
 # Stop after the role (or mocked dev-mode) check so we do not pull in Router
 # / Git / templates. A developer must not see the old "CSC administrator only"
 # refusal.
+# Anonymous visitors go to login. A logged-in non-editor stays 403.
+{
+    my ($st, $j, $c) = call('editing_widget_popup', session => {});
+    is($st, 302, 'popup: anonymous is redirected to login');
+    like($c->res->header('Location') || '', qr{/user/login}, 'popup: login location');
+}
 for my $who (
-    [ {},          'anonymous' ],
     [ $user,       'plain user' ],
     [ $editor,     'content-editor' ],
     [ $helpdesk,   'helpdesk' ],

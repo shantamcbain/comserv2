@@ -973,6 +973,24 @@ secret=anotherLongRandomString...</pre>
             [% ELSE %]
                 <p style="color:#888;">No firewall rules returned.</p>
             [% END %]
+            <form method="POST" action="[% c.uri_for('/admin/infrastructure/opnsense/action') %]" class="config-form" style="margin-top:16px;border-top:1px solid var(--border-color, #ddd);padding-top:12px;">
+                <input type="hidden" name="action" value="policy_route_host">
+                <input type="hidden" name="csrf_token" value="[% policy_csrf | html %]">
+                <h4 style="margin:0 0 10px;">Policy route one host (does not change the system default gateway)</h4>
+                <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(180px,1fr));gap:10px;">
+                    <div><label>Host IP</label><input name="ip" value="192.168.1.16"></div>
+                    <div><label>Gateway</label><input name="gateway" value="GW_CABLE"></div>
+                    <div><label>Alias</label><input name="alias" value="NEXTCLOUD_VM"></div>
+                    <div><label>Description</label><input name="description" value="nextcloud VM 100 via cable modem"></div>
+                </div>
+                <button type="submit" class="btn btn-primary" style="margin-top:10px;">Add LAN rule above default allow</button>
+            </form>
+            <form method="POST" action="[% c.uri_for('/admin/infrastructure/opnsense/action') %]" style="margin-top:8px;">
+                <input type="hidden" name="action" value="disable_policy_route">
+                <input type="hidden" name="csrf_token" value="[% policy_csrf | html %]">
+                <input type="hidden" name="description" value="nextcloud VM 100 via cable modem">
+                <button type="submit" class="btn btn-secondary">Disable that policy route</button>
+            </form>
             <form method="POST" action="[% c.uri_for('/admin/infrastructure/opnsense/action') %]" style="margin-top:10px;">
                 <input type="hidden" name="action" value="apply_filter">
                 <button type="submit" class="btn btn-secondary">Re-apply firewall filter</button>

@@ -35,23 +35,32 @@ has 'logging' => (
     default => sub { Comserv::Util::Logging->instance },
 );
 
-# Default-deny editor access for this controller. Chat, model catalogs, voice,
-# token login, and other non-editor AI2 surfaces keep their own existing auth
-# and are listed here. Every other action — including load_file / save_file /
-# file_checksum and any action added later — requires a logged-in admin or
-# developer. The AI code editor is not available to the content-editor role
-# or to unauthenticated callers.
+# Editor actions only. Checked against every public action in this file.
+# There is no history, conversations, or widgets action. The right_dock_*
+# panels are the editor widgets and are on this list. Member chat, catalogs,
+# voice, and /ai2/action are not. A new member action is not locked out.
+# A new editor action must be added here and must call _ai2_require_editor_role.
+#
+# Not on this list, own checks stay in force:
+#   editing_widget_popup  redirects anonymous browsers to login, then the role check
+#   action                AI2::Actions::perform refuses guests
+#   usage_live            session user_id, or a LAN address
+#   diagnostics           session username, or a LAN address
+#   test_model            session username required
 sub auto :Private {
     my ($self, $c) = @_;
     my $name = '';
     $name = $c->action->name if $c->can('action') && $c->action && $c->action->can('name');
-    my %non_editor = map { $_ => 1 } qw(
-        index models providers chat token_login
-        transcribe transcribe_status
-        apiary_voice_hives apiary_voice_save
-        action usage_live diagnostics test_model
+    my %editor_action = map { $_ => 1 } qw(
+        right_dock_panel right_dock_project right_dock_commit
+        right_dock_terminal right_dock_settings
+        load_file file_checksum save_file
+        git_status file_diff file_tree
+        handoffs handoffs_open
+        git_worktrees git_create_worktree
+        hermes_run hermes_start_desktop
     );
-    return 1 if $non_editor{$name};
+    return 1 unless $editor_action{$name};
     return $self->_ai2_require_editor_role($c);
 }
 
@@ -209,10 +218,13 @@ sub providers :Local :Args(0) {
 # PyCharm-like AI Code Editor popup (new clean system)
 sub editing_widget_popup :Local :Args(0) {
     my ($self, $c) = @_;
-    # Admin or developer only — same guard as load_file/save_file. The
+    # Anonymous browsers go to login. A logged-in wrong role stays 403.
+    # Admin or developer only, same guard as load_file/save_file. The
     # content-editor and helpdesk roles are not enough (Shanta's rule).
-    # auto() already 403s anonymous callers before this action runs, so a
-    # login redirect here would never fire.
+    unless ($c->session->{username}) {
+        $c->response->redirect($c->uri_for('/user/login', { destination => $c->req->uri }));
+        return;
+    }
     return unless $self->_ai2_require_editor_role($c);
 
     # Verify development environment - same as AI.pm

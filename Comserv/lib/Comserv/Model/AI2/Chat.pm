@@ -200,7 +200,11 @@ END_RULES
 
 # Assemble the full system prompt from all context parts.
 sub build_system_prompt {
-    my ($self, $c, %args) = @_;
+    my ($self, $c, @rest) = @_;
+    # Model::AI used to pass a positional agent type before the hash, which
+    # made %args drop prompt. An odd leading string is that agent type.
+    shift @rest if @rest && !ref $rest[0] && (@rest % 2);
+    my %args = @rest;
 
     my @parts;
     # Nov 8 2026: verified identity from the server session, so the model never
@@ -305,6 +309,49 @@ sub build_system_prompt {
                 'build_system_prompt', "Scheduler chat_contract failed: $@");
         }
         push @parts, $sched_contract if $sched_contract;
+    }
+
+    # Admin or developer only. Gateway names, VM names, and todo subjects
+    # must not enter a member or content-editor prompt. LiveFacts checks
+    # the session again; this skip is not the only gate.
+    my $fact_roles = $args{roles};
+    if (!defined $fact_roles
+        || (ref $fact_roles eq 'ARRAY' && !@$fact_roles)
+        || (!ref $fact_roles && !length $fact_roles)) {
+        my $session_roles;
+        eval { $session_roles = $c->session->{roles} if $c && $c->can('session'); };
+        if ($@) {
+            $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__,
+                'build_system_prompt', "LiveFacts role lookup failed: $@");
+            $session_roles = [];
+        }
+        $fact_roles = $session_roles;
+    }
+    $fact_roles = [] unless defined $fact_roles;
+    $fact_roles = [split(/\s*,\s*/, $fact_roles)] unless ref $fact_roles eq 'ARRAY';
+    my $fact_ok = grep { $_ =~ /^(admin|developer)$/i } @$fact_roles;
+    if ($fact_ok) {
+        my $live_facts = eval {
+            require Comserv::Model::AI2::LiveFacts;
+            my $brain = eval { $c->model('AI2::LiveFacts') };
+            $brain = Comserv::Model::AI2::LiveFacts->new if !$brain || !ref $brain;
+            my $q = '';
+            for my $k (qw(prompt message query text)) {
+                next unless defined $args{$k} && !ref $args{$k} && length $args{$k};
+                $q = $args{$k};
+                last;
+            }
+            if ($q eq '') {
+                $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__,
+                    'build_system_prompt', 'LiveFacts skipped: no prompt text was passed');
+            }
+            $brain->context_block($c, $q);
+        };
+        if ($@) {
+            $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__,
+                'build_system_prompt', "LiveFacts failed: $@");
+        }
+        push @parts, $live_facts if $live_facts && length $live_facts;
     }
 
     # Positive-learning retrieval (proj #288): reuse what the app already knows
@@ -761,6 +808,9 @@ sub process {
         skip_app_writes => $args{skip_app_writes},
         agent_system   => $args{system},
         model          => $args{model},
+        prompt         => (defined $args{prompt} && !ref $args{prompt} && length $args{prompt}
+                            ? $args{prompt}
+                            : ($args{message} // $args{query} // $args{text} // '')),
         module_data    => $args{module_data},
         shared_history => $args{shared_history},
         page_context   => $args{page_context},
