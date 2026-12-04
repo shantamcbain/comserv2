@@ -20,9 +20,8 @@ package Comserv::Util::AI::ReviewRun;
 #       data/ai_model_chains.json chain_coding via ReviewGate. Vendor
 #       independence is enforced at every step (never review your own vendor).
 #
-# CAP: a paid step whose worst-case estimate would pass the daily cap is
-#       skipped; the free reviewer still runs. The result records which model
-#       actually produced the review.
+# NO CAP: a paid reviewer is never skipped for spend. Today's cost is recorded
+#       only. The result records which model actually produced the review.
 #
 # 2026-11-18  todo #2761
 # ============================================================================
@@ -46,7 +45,7 @@ sub review {
 
     my $cfg = $s->config;
     my ($spent) = $s->spent_today;
-    my $base = { cap => $cfg->{cap_usd_per_day}, spent_today => $spent, mode => ($cfg->{mode} // 'warn') };
+    my $base = { spent_today => $spent, mode => ($cfg->{mode} // 'warn') };
 
     return { %$base, ok => 0, skipped => 1, disabled => 1,
              reason => 'reviewer disabled (data/ai_reviewer.json enabled=0)' }
@@ -69,17 +68,13 @@ sub review {
         unless @steps;
 
     my ($msgs, $cut) = $s->build_messages(diff => $a{diff}, task => $a{task}, repo_note => $a{repo_note});
-    my $chars = 0;
-    $chars += length($_->{content} // '') for @$msgs;
 
     my $prov = $a{provider} || eval { $c->model('AI2::Provider::OpenRouter') };
     return { %$base, ok => 0, skipped => 1, reason => 'OpenRouter provider unavailable' }
         unless $prov;
 
-    my $cap = $cfg->{cap_usd_per_day};
     my @attempts;
     my $total_usd = 0;
-    my $cap_hit;
     my $calls = 0;
     my $last_raw;
 
@@ -88,19 +83,6 @@ sub review {
         my $max   = $step->{max_tokens};
         my $why   = $step->{why};
         my $free  = Comserv::Util::AI::ReviewGate->is_free($model);
-
-        my ($spent_now) = $s->spent_today;
-
-        if (!$free) {
-            my $est = $s->estimate_usd($model, $chars, $max);
-            if ($spent_now + $est > $cap) {
-                $cap_hit = sprintf('daily cap: spent $%.4f + up to $%.4f would pass the $%.2f cap; resets 00:00 PT',
-                                   $spent_now, $est, $cap)
-                    unless defined $cap_hit;
-                push @attempts, { model => $model, why => $why, max_tokens => $max, result => 'skipped: daily cap' };
-                next;
-            }
-        }
 
         my $t0 = time;
         my $r  = $prov->chat($c, model => $model, messages => $msgs, max_tokens => $max, purpose => 'code_review');
@@ -139,7 +121,6 @@ sub review {
                     reviewer_pick    => $why,
                     diff_chars       => length($a{diff}),
                     diff_cut         => ($cut ? 1 : 0),
-                    cap_usd_per_day  => $cap,
                     reviewer_step    => $why,
                     max_tokens       => $max,
                     attempt          => $calls,
@@ -179,18 +160,16 @@ sub review {
         return { %$base, ok => 1, model => $model, pick => $why,
                  usd => sprintf('%.5f', $total_usd) + 0, spent_today => $now,
                  diff_cut => ($cut ? 1 : 0), review => $rev, raw => undef,
-                 attempts => \@attempts, cap_hit => ($cap_hit ? 1 : 0) };
+                 attempts => \@attempts };
     }
 
     my ($now) = $s->spent_today;
-    my $reason = ($cap_hit && !$calls)
-        ? "daily cap reached and no free reviewer model: $cap_hit"
-        : 'all reviewer models failed: ' . join('; ', map { "$_->{model} ($_->{why}): $_->{result}" } @attempts);
+    my $reason = 'all reviewer models failed: ' . join('; ', map { "$_->{model} ($_->{why}): $_->{result}" } @attempts);
     my $last_model = @attempts ? $attempts[-1]{model} : undef;
 
     return { %$base, ok => 0, skipped => ($calls ? 0 : 1), failed => 1,
              model => $last_model, usd => sprintf('%.5f', $total_usd) + 0, spent_today => $now,
-             attempts => \@attempts, cap_hit => ($cap_hit ? 1 : 0), raw => $last_raw, reason => $reason };
+             attempts => \@attempts, raw => $last_raw, reason => $reason };
 }
 
 # Fail closed in ANY mode: only an empty diff (or an actual parsed review that
@@ -283,7 +262,6 @@ Walks the ordered reviewer attempts from L<Comserv::Util::AI::ReviewGate>
 (primary, primary retry with a larger budget, alternate, then free coding
 models) and returns the first parsed review. Every commit is either reviewed
 or blocked; only an empty diff passes without review, and a disabled reviewer
-also blocks. Paid steps whose worst-case estimate would pass the daily cap are
-skipped while free reviewers still run.
+also blocks. Spend is recorded and never skips a paid reviewer.
 
 =cut

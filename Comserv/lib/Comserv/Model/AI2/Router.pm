@@ -1121,6 +1121,16 @@ sub _chat_one {
             # widget but dropped here, so Grok's search_parameters never fired.
             ($opts{use_search} ? (use_search => 1) : ()),
             ($opts{max_tokens} ? (max_tokens => 0 + $opts{max_tokens}) : ()),
+            # purpose + phase decide the reply budget (ReplyBudget::is_coding_call)
+            # and the OpenRouter reasoning cap. They were dropped here, so a Git
+            # suggest call (purpose coding) stayed at 4096 tokens (todo #2883).
+            # via_router tells the OpenRouter ledger this purpose is a routing
+            # class, not an audit tag.
+            (defined $opts{purpose} && !ref $opts{purpose} && length $opts{purpose}
+                ? (purpose => $opts{purpose}, via_router => 1) : ()),
+            (defined $opts{phase} && !ref $opts{phase} && length $opts{phase}
+                ? (phase => $opts{phase}) : ()),
+            ($opts{reasoning_max_tokens} ? (reasoning_max_tokens => 0 + $opts{reasoning_max_tokens}) : ()),
         );
     } catch {
         $self->logging->log_with_details($c, 'error', __FILE__, __LINE__, '_chat_one',
@@ -1637,6 +1647,11 @@ sub chat_with_fallback {
     my %pass    = (
         ($opts{use_search} ? (use_search => 1) : ()),
         ($opts{max_tokens} ? (max_tokens => $opts{max_tokens}) : ()),
+        # Forwarded to the provider call (todo #2883): purpose/phase pick the
+        # reply budget, reasoning_max_tokens caps a thinking model's thinking.
+        ($opts{purpose} ? (purpose => $opts{purpose}) : ()),
+        ($opts{phase}   ? (phase   => $opts{phase})   : ()),
+        ($opts{reasoning_max_tokens} ? (reasoning_max_tokens => $opts{reasoning_max_tokens}) : ()),
     );
 
     my $guard   = $opts{guard} || $self->supergrok_guard($c);
@@ -1850,6 +1865,9 @@ sub dispatch_chat {
     my $sel_agent  = delete $opts{agent_id};
     my $sel_phase  = delete $opts{phase};
     my $sel_nollm  = delete $opts{no_llm_classify};
+    # The phase is ALSO a reply-budget input (implement => coding budget), so it
+    # goes back into %opts for chat_with_fallback after selection (todo #2883).
+    $opts{phase} = $sel_phase if defined $sel_phase && !ref $sel_phase && length $sel_phase;
     # log_usage => 'purpose': write the success row to the one ledger
     # (Model::AI::Usage::log -> /ai/usage, tagged branch/sitename/username) for
     # callers that do not log themselves (git commit message, GitFix, TodoRank,
@@ -2302,8 +2320,23 @@ sub page_class_for {
     return 'general';
 }
 
-sub classify_model {
+# Slug ("provider|model") of a catalog row in either shape (raw Router or flat).
+sub _model_slug {
     my ($self, $m) = @_;
+    return '' unless $m && ref($m) eq 'HASH';
+    my $v = $m->{value} // '';
+    return $v if $v =~ /\|/;
+    my $prov = $m->{provider} // '';
+    my $name = $m->{name} // $m->{id} // $v;
+    $name =~ s/^[^|]+\|// if $name =~ /\|/;
+    return length $prov && length $name ? "$prov|$name" : $name;
+}
+
+# classify_model($m, \%coding_slugs): the second argument (optional) is the set
+# of "provider|model" slugs in the coding chain of data/ai_model_chains.json
+# (todo #2924 E9). Chain members are coding models whatever their name is.
+sub classify_model {
+    my ($self, $m, $coding_set) = @_;
     return 'unknown' unless $m && ref($m) eq 'HASH';
     my $svc  = lc($m->{provider} // '');
     my $name = $m->{name} // $m->{id} // $m->{value} // '';
@@ -2311,8 +2344,28 @@ sub classify_model {
     # SuperGrok is the prepaid coding stack (AISYSTEM W1.0). Never treat it as
     # "general" or the editor shortlist hides every grok-* option.
     return 'coding' if $svc eq 'supergrok' || $m->{prepaid};
-    return 'coding' if $name =~ /coder|code|hy3|north-mini|starcoder|deepseek-v|qwen3-coder|qwen2\.5-coder|grok-build|grok-code/i;
+    if ($coding_set && ref $coding_set eq 'HASH') {
+        my $slug = $self->_model_slug($m);
+        return 'coding' if length $slug && $coding_set->{$slug};
+    }
+    # nemotron: the pinned coding default (nemotron-3.5-lightning) matched no
+    # other name, so the editor list used to hide it (E9). Regex is the fallback
+    # when the chain file cannot be read.
+    return 'coding' if $name =~ /coder|code|hy3|north-mini|starcoder|deepseek-v|qwen3-coder|qwen2\.5-coder|grok-build|grok-code|nemotron/i;
     return 'general';
+}
+
+# coding_chain_slugs($c) -> { "provider|model" => 1 } for chain_coding.
+sub coding_chain_slugs {
+    my ($self, $c) = @_;
+    my %set;
+    eval {
+        require Comserv::Util::AI::ModelChains;
+        my $ld = Comserv::Util::AI::ModelChains->load($c);
+        $set{$_} = 1 for Comserv::Util::AI::ModelChains->chain($ld, 'coding');
+        1;
+    };
+    return \%set;
 }
 
 # Filter an already-built catalog (raw Router or flattened ModelCatalog shape).
@@ -2326,12 +2379,17 @@ sub shortlist_models {
     my $class = $opts{class} || $self->page_class_for($page);
     my $max   = $opts{max};
     $max = ($class eq 'coding' ? 40 : 24) unless defined $max;
+    # Coding-chain membership (data/ai_model_chains.json chain_coding).
+    my %cset;
+    if ($opts{coding_slugs}) {
+        %cset = ref $opts{coding_slugs} eq 'HASH' ? %{ $opts{coding_slugs} } : map { $_ => 1 } @{ $opts{coding_slugs} };
+    }
 
     my @kept;
     for my $m (@$models) {
         next unless $m && ref($m) eq 'HASH';
         next if $m->{disabled} || $m->{needs_key} || $m->{unreachable};
-        my $mc = $self->classify_model($m);
+        my $mc = $self->classify_model($m, \%cset);
         if ($class eq 'coding') {
             push @kept, $m if $mc eq 'coding';
         }
@@ -2366,6 +2424,10 @@ sub shortlist_models {
         return 1 if !$m->{local} && $cost_of->($m) == 0 && !($m->{price_tier} // '');
         return 0;
     };
+    # Chain members are flagged for the client and are never cut by the cap:
+    # the pinned default must always stay in the list.
+    my $in_chain = sub { my ($m) = @_; my $sl = $self->_model_slug($m); return (length $sl && $cset{$sl}) ? 1 : 0 };
+    @kept = map { $in_chain->($_) ? { %$_, in_coding_chain => 1 } : $_ } @kept;
     my @sg   = grep { $is_sg->($_) } @kept;
     my @rest = grep { !$is_sg->($_) } @kept;
     my @sorted_rest = sort {
@@ -2385,7 +2447,11 @@ sub shortlist_models {
     my $rest_max = $max - scalar(@sg);
     $rest_max = 0 if $rest_max < 0;
     if (@sorted_rest > $rest_max) {
-        @sorted_rest = @sorted_rest[ 0 .. $rest_max - 1 ];
+        my @must = grep { $_->{in_coding_chain} } @sorted_rest;
+        my @cut  = @sorted_rest[ 0 .. $rest_max - 1 ];
+        my %have = map { $self->_model_slug($_) => 1 } @cut;
+        push @cut, grep { !$have{ $self->_model_slug($_) } } @must;
+        @sorted_rest = @cut;
     }
     return [ @sg, @sorted_rest ];
 }

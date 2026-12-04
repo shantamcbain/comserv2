@@ -147,7 +147,14 @@ sub select_model {
 
 sub build_system_prompt {
     my ($self, $c, $agent_type, %args) = @_;
-    return $self->chat->build_system_prompt($c, $agent_type, %args);
+    # A positional agent type must not be passed through as a hash key.
+    # That dropped prompt, so LiveFacts saw an empty string.
+    $args{agent_type} = $agent_type
+        if defined $agent_type && !ref $agent_type && length $agent_type;
+    unless (defined $args{prompt} && !ref $args{prompt} && length $args{prompt}) {
+        $args{prompt} = $args{message} // $args{query} // $args{text} // '';
+    }
+    return $self->chat->build_system_prompt($c, %args);
 }
 
 # Provider management

@@ -133,6 +133,31 @@ sub require_admin_access {
     return 0;
 }
 
+=head2 session_has_any_role
+
+    $admin_auth->session_has_any_role($c, qw(admin developer))
+
+True only for a logged-in session (a username must be present) that holds at least one
+of the named roles. Case-insensitive; the session roles may be an array ref or a
+delimited string. No username bypass and no site-role lookup, so it is safe to gate
+host-level actions (deploys, mailbox creation, file-system walks, command history).
+
+=cut
+
+sub session_has_any_role {
+    my ($self, $c, @want) = @_;
+    my $username = $c->session->{username};
+    unless ($username) {
+        my $u = eval { $c->user };
+        $username = eval { $u->username } if $u;
+    }
+    return 0 unless $username;
+    my $roles = $c->session->{roles} || [];
+    my @have  = ref $roles eq 'ARRAY' ? @$roles : split /[\s,;|]+/, ($roles // '');
+    my %want  = map { lc($_) => 1 } @want;
+    return (grep { defined $_ && !ref $_ && $want{lc $_} } @have) ? 1 : 0;
+}
+
 =head2 is_csc_admin
 
 Helper method to check if user is a CSC admin specifically.

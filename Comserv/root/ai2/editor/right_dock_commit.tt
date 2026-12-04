@@ -1,7 +1,7 @@
 [%# ai2/right_dock_commit.tt — AI Editor commit form with the reviewer gate (2026-10-15).
-    Commit = review the STAGED diff first (in-app reviewer: Sonnet 5.5, retry, alternate, then a free coder; $0.50/day cap),
+    Commit = review the STAGED diff first (in-app reviewer: Sonnet 5.5, retry, alternate, then a free coder; no spend cap),
     show findings, then confirm. A high-severity finding blocks unless you use
-    "Commit anyway" with a reason. Not reviewed (cut-off, error, all reviewer models failed, cap hit with no free reviewer, disabled) = blocked with Retry review; no confirm, no commit anyway. Only an empty diff passes unreviewed (2026-11-18, todo #2761). %]
+    "Commit anyway" with a reason. Not reviewed (cut-off, error, all reviewer models failed, disabled) = blocked with Retry review; no confirm, no commit anyway. Only an empty diff passes unreviewed (2026-11-18, todo #2761). %]
 <div id="aec-root" style="padding:12px;font-size:13px;color:#ddd;">
     <div style="font-weight:500;margin-bottom:6px;">Commit staged changes</div>
     <div style="font-size:11px;opacity:0.8;margin-bottom:8px;">Stage files in the Git panel first. Only the staged diff is reviewed and committed.</div>

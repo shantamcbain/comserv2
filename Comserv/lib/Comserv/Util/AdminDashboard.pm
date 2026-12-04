@@ -343,6 +343,32 @@ sub _get_recent_activity {
     return \@activity;
 }
 
+# Open CRITICAL/HIGH health_alert rows as danger notifications (max 5, newest
+# first). Never dies: a missing table or DB error just yields no banners.
+sub _health_alert_notifications {
+    my ($self, $c) = @_;
+    my @out;
+    eval {
+        my @rows = $c->model('DBEncy')->resultset('HealthAlert')->search(
+            { status => 'OPEN', level => { -in => [qw(CRITICAL HIGH)] } },
+            { order_by => { -desc => 'last_seen' }, rows => 5 }
+        )->all;
+        for my $a (@rows) {
+            my $n    = $a->occurrence_count || 1;
+            my $desc = $a->description // '';
+            $desc =~ s/\s+/ /g;
+            $desc = substr($desc, 0, 200) . '...' if length($desc) > 200;
+            push @out, {
+                type    => 'danger',
+                message => sprintf('%s health alert (%s): %s [seen %dx, last %s]',
+                    $a->level, $a->category, $desc, $n, $a->last_seen // 'unknown'),
+                link    => $c->uri_for('/admin/logging/audit'),
+            };
+        }
+    };
+    return \@out;
+}
+
 sub _get_system_notifications {
     my ($self, $c) = @_;
     my @notifications;
@@ -374,6 +400,12 @@ sub _get_system_notifications {
             };
         }
     };
+
+    # #2197: open health_alert rows (CRITICAL/HIGH) are the app's "what is not
+    # working" signal. They never reached the dashboard banners, so a real
+    # problem could sit unseen. Surface them as danger banners; Ack/Resolve on
+    # /admin/logging/audit removes them.
+    push @notifications, @{ $self->_health_alert_notifications($c) };
 
     eval {
         my $pending_count = $c->model('DBEncy::Comment')->search({ status => 'pending' })->count();

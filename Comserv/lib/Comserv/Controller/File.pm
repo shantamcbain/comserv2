@@ -625,8 +625,55 @@ sub list :Path('/file/list') :Args(0) {
     );
     $c->forward($c->view('TT'));
 }
+# Admin-only, and file-system access is confined to the NFS data root.
+sub _file_admin_gate {
+    my ($self, $c, $action) = @_;
+    return 1 if Comserv::Util::AdminAuth->new->session_has_any_role($c, 'admin');
+    $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__, $action,
+        "Refused " . ($c->session->{username} ? 'non-admin' : 'anonymous') . " access");
+    if ($c->session->{username}) {
+        $c->response->status(403);
+        $c->response->content_type('text/plain; charset=utf-8');
+        $c->response->body('Access denied. Admin privileges required.');
+    } else {
+        $c->response->redirect($c->uri_for('/user/login', { return_to => $c->uri_for('/') }));
+    }
+    return 0;
+}
+
+# Resolve $requested (relative to the NFS root, or absolute) to a real directory that
+# lives under the NFS root. Returns undef for '..' parts, NUL bytes, symlink escapes,
+# non-directories, or anything outside the root.
+sub _confine_to_nfs_root {
+    my ($self, $requested) = @_;
+    require Cwd;
+    my $root = Cwd::realpath($self->nfs_path->get_nfs_root // '');
+    return undef unless defined $root && length $root && -d $root;
+    $requested = '' unless defined $requested;
+    return undef if $requested =~ /\0/;
+    return undef if grep { $_ eq '..' } split m{[/\\]+}, $requested;
+    my $want = length $requested
+        ? ($requested =~ m{^/} ? $requested : "$root/$requested")
+        : $root;
+    my $real = Cwd::realpath($want);
+    return undef unless defined $real && -d $real;
+    return undef unless $real eq $root || CORE::index($real, "$root/") == 0;
+    return $real;
+}
+
 sub list_files :Local {
     my ($self, $c, $dir_path) = @_;
+
+    return unless $self->_file_admin_gate($c, 'list_files');
+
+    my $safe_dir = $self->_confine_to_nfs_root($dir_path);
+    unless (defined $safe_dir) {
+        $c->response->status(400);
+        $c->response->content_type('text/plain; charset=utf-8');
+        $c->response->body('Directory is outside the allowed file root.');
+        return;
+    }
+    $dir_path = $safe_dir;
 
     # Get a DBIx::Class::Schema object
     my $schema = $c->model('DBEncy');
@@ -635,7 +682,12 @@ sub list_files :Local {
     my $rs = $schema->resultset('File');
 
     # Read the directory structure from the file system
-    opendir my $dir, $dir_path or die "Cannot open directory: $!";
+    opendir my $dir, $dir_path or do {
+        $c->response->status(404);
+        $c->response->content_type('text/plain; charset=utf-8');
+        $c->response->body('Cannot open directory.');
+        return;
+    };
     my @files = readdir $dir;
     closedir $dir;
 
@@ -675,14 +727,29 @@ sub files :Local {
 sub search_and_insert :Local {
     my ( $self, $c ) = @_;
 
+    return unless $self->_file_admin_gate($c, 'search_and_insert');
+
     # Declare @file at the beginning of the subroutine
     my @file;
 
-    # Get the file_type from the query parameters
+    # Get the file_type from the query parameters: a plain extension only
+    # (it is used inside a regex).
     my $file_type = $c->request->param('file_type');
+    unless (defined $file_type && $file_type =~ /\A[A-Za-z0-9]{1,10}\z/) {
+        $c->response->status(400);
+        $c->response->content_type('text/plain; charset=utf-8');
+        $c->response->body('file_type must be a plain file extension (letters and digits).');
+        return;
+    }
 
-    # Get the user's home directory
-    my $home_dir = $ENV{'HOME'};
+    # Walk only the NFS data root, never the account's home directory.
+    my $home_dir = $self->_confine_to_nfs_root('');
+    unless (defined $home_dir) {
+        $c->response->status(500);
+        $c->response->content_type('text/plain; charset=utf-8');
+        $c->response->body('File root is not available.');
+        return;
+    }
 
     # Get a DBIx::Class::Schema object
     my $schema = $c->model('DBEncy');

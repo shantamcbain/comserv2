@@ -12,8 +12,11 @@ use DateTime;
 use LWP::UserAgent;
 use HTTP::Request;
 use MIME::Base64 qw(encode_base64);
+use Digest::SHA qw(sha256_hex);
 use Comserv::Util::Logging;
 use Comserv::Util::Opnsense;
+use Comserv::Util::OpnsenseLegacyFile;
+use Digest::SHA qw(sha256_hex);
 use Comserv::Util::GatewayPlan;
 use Comserv::Util::GatewayOrchestrator;
 
@@ -30,10 +33,12 @@ sub begin :Private {
     $self->logging->log_with_details($c, 'debug', __FILE__, __LINE__, 'begin', 
         "User accessing path: " . $c->req->uri);
     
-    # Skip role check for API endpoints - just need valid session
-    my $path = $c->req->path;
-    if ($path =~ m{/infrastructure/(cluster/status|monitoring/status|kubectl|deploy)}) {
-        # Just check if user is logged in
+    # No path is exempted by client address. A reverse proxy, tunnel, or
+    # local HAProxy presents remote clients as 127.0.0.1. Read-only status
+    # polls may be reached by any logged-in user. kubectl and deploy are
+    # not exempt; they fall through to the role check below.
+    my $path = $c->req->path // '';
+    if ($path =~ m{\Aadmin/infrastructure/(?:cluster/status|monitoring/status)(?:/|\z)}) {
         return if $c->session->{username};
     }
     
@@ -511,8 +516,18 @@ sub opnsense_index :Path('/admin/infrastructure/opnsense') :Args(0) {
     my $gateway_plan = Comserv::Util::GatewayOrchestrator->merged_plan($c, $status);
     my $gateway_audit = Comserv::Util::GatewayOrchestrator->audit($c, $status, $gateway_plan);
 
+    # Never hand the key or secret to the template (todo #2856): the form
+    # shows whether they are stored and encrypted, and blank keeps them.
+    my %public_cfg = map { ($_ => $config->{$_}) } grep { exists $config->{$_} } qw(host port verify_ssl);
+    my $secret_status = try { Comserv::Util::Opnsense::secret_status($c) } catch { {} };
+    my $legacy_status = try { Comserv::Util::OpnsenseLegacyFile::status($c) } catch { {} };
+
     $c->stash(
-        opnsense_config => $config,
+        opnsense_config => \%public_cfg,
+        opnsense_secret_status => $secret_status,
+        opnsense_legacy_file   => $legacy_status,
+        opnsense_csrf   => $self->_opn_csrf_token($c),
+        opnsense_is_admin => $self->_opn_is_admin($c),
         opnsense_status => $status,
         opnsense_error  => $error,
         dev_access      => $self->_dev_zerotier_access_hints($c),
@@ -520,17 +535,15 @@ sub opnsense_index :Path('/admin/infrastructure/opnsense') :Args(0) {
         gateway_audit   => $gateway_audit,
         gateway_doc_links => Comserv::Util::GatewayPlan->doc_links($c),
         dev_hosts_snippet => Comserv::Util::GatewayOrchestrator->hosts_file_snippet($gateway_plan),
+        policy_csrf     => $self->_policy_csrf_token($c),
         template        => 'admin/infrastructure/opnsense.tt',
     );
 }
 
 sub opnsense_save_config :Path('/admin/infrastructure/opnsense/save') :Args(0) {
     my ($self, $c) = @_;
-
-    unless ($c->req->method eq 'POST') {
-        $c->response->redirect($c->uri_for('/admin/infrastructure/opnsense'));
-        return;
-    }
+    # Same CSRF + POST + admin-only check as import / rotate / delete (todo #2934).
+    return unless $self->_opn_key_post_ok($c);
 
     my $params  = $c->req->body_parameters;
     my $config  = {
@@ -541,9 +554,20 @@ sub opnsense_save_config :Path('/admin/infrastructure/opnsense/save') :Args(0) {
         verify_ssl => ($params->{verify_ssl} ? 1 : 0),
     };
 
-    $self->_save_opnsense_config($c, $config);
+    # Blank key/secret keep the stored values. That must not follow a host
+    # change, or the stored key would be sent to the new host on the next use.
+    my $current = $self->_load_opnsense_config($c);
+    if (Comserv::Util::Opnsense::host_change_needs_reentry($current, $config)) {
+        $c->flash->{error_msg} = 'The host was changed. Paste the API key and secret again so the stored key is not sent to the new host. Nothing was saved.';
+        $c->response->redirect($c->uri_for('/admin/infrastructure/opnsense'));
+        return;
+    }
 
-    $c->flash->{success_msg} = 'OPNsense configuration saved.';
+    if ($self->_save_opnsense_config($c, $config)) {
+        $c->flash->{success_msg} = 'OPNsense configuration saved. The API key and secret are stored encrypted.';
+    } else {
+        $c->flash->{error_msg} = 'OPNsense configuration was NOT saved (database or encryption error). See the application log.';
+    }
     $c->response->redirect($c->uri_for('/admin/infrastructure/opnsense'));
 }
 
@@ -579,6 +603,24 @@ sub opnsense_action :Path('/admin/infrastructure/opnsense/action') :Args(0) {
 
     my $action = $c->req->parameters->{action} || '';
     my $p = $c->req->parameters;
+    if ($action eq 'policy_route_host' || $action eq 'disable_policy_route') {
+        unless ($self->_policy_route_admin($c)) {
+            $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__, 'opnsense_action',
+                'policy route refused: admin session required');
+            $c->flash->{error_msg} = 'admin session required';
+            $c->response->redirect($c->uri_for('/admin/infrastructure/opnsense'));
+            return;
+        }
+        my $tok = $p->{csrf_token};
+        $tok = $c->req->header('X-CSRF-Token') if !defined $tok || $tok eq '';
+        unless ($self->_policy_csrf_ok($c, $tok)) {
+            $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__, 'opnsense_action',
+                'policy route refused: missing or bad CSRF token');
+            $c->flash->{error_msg} = 'Policy route refused. Reload the page and submit again.';
+            $c->response->redirect($c->uri_for('/admin/infrastructure/opnsense'));
+            return;
+        }
+    }
     my $result;
 
     if ($action eq 'apply_nat') {
@@ -649,6 +691,25 @@ sub opnsense_action :Path('/admin/infrastructure/opnsense/action') :Args(0) {
         if ($result->{success}) {
             $c->flash->{success_msg} = 'Gateway plan rule order saved (dev rules first, wildcard last).';
         }
+    } elsif ($action eq 'policy_route_host' || $action eq 'disable_policy_route') {
+        my $opts = {
+            ip          => $self->_text_param($p->{ip}) || '192.168.1.16',
+            gateway     => $self->_text_param($p->{gateway}) || 'GW_CABLE',
+            alias       => $self->_text_param($p->{alias}) || 'NEXTCLOUD_VM',
+            description => $self->_text_param($p->{description}) || 'nextcloud VM 100 via cable modem',
+            interface   => $self->_text_param($p->{interface}) || 'lan',
+        };
+        $result = $action eq 'disable_policy_route'
+            ? $api->disable_policy_route($opts)
+            : $api->ensure_policy_route($opts);
+        if ($result->{success}) {
+            $c->flash->{success_msg} = $action eq 'disable_policy_route'
+                ? 'Disabled the policy route. System default gateway was not changed.'
+                : "Policy route $opts->{ip} via $opts->{gateway} is above the default LAN allow. System default gateway was not changed.";
+        }
+        $self->logging->log_with_details($c, $result->{success} ? 'info' : 'error', __FILE__, __LINE__,
+            'opnsense_action', "$action ip=$opts->{ip} gw=$opts->{gateway} ok=" . ($result->{success} // 0)
+            . ' err=' . ($result->{error} // ''));
     } elsif ($action eq 'fix_dev_unbound') {
         my $domain_part = $p->{domain} || 'computersystemconsulting.ca';
         my $tgt = Comserv::Util::GatewayOrchestrator->targets;
@@ -726,31 +787,264 @@ sub _dev_zerotier_access_hints {
     };
 }
 
+sub _policy_route_admin {
+    my ($self, $c) = @_;
+    return 0 unless $c && $c->session->{username};
+    my $roles = $c->session->{roles} || [];
+    $roles = [split(/\s*,\s*/, $roles)] unless ref $roles eq 'ARRAY';
+    return (grep { defined $_ && $_ =~ /^admin$/i } @$roles) ? 1 : 0;
+}
+
+sub _policy_csrf_token {
+    my ($self, $c) = @_;
+    my $t = $c->session->{opnsense_policy_csrf};
+    unless (defined $t && !ref $t && length $t) {
+        my $rand = '';
+        my $n = 0;
+        if (open my $fh, '<:raw', '/dev/urandom') {
+            $n = read $fh, $rand, 32;
+            close $fh;
+        }
+        unless (defined $n && $n == 32 && length $rand == 32) {
+            $self->logging->log_with_details($c, 'error', __FILE__, __LINE__, '_policy_csrf_token',
+                'CSRF token not issued: /dev/urandom did not return 32 bytes');
+            return '';
+        }
+        $t = sha256_hex($rand);
+        $c->session->{opnsense_policy_csrf} = $t;
+    }
+    return $t;
+}
+
+sub _policy_csrf_ok {
+    my ($self, $c, $got) = @_;
+    my $want = $c->session->{opnsense_policy_csrf} // '';
+    return 0 if !defined $got || ref $got;
+    return 0 unless length $want && length $got && length($got) == length($want);
+    my $diff = 0;
+    $diff |= ord(substr($want, $_, 1)) ^ ord(substr($got, $_, 1)) for 0 .. length($want) - 1;
+    return $diff == 0 ? 1 : 0;
+}
+
+sub _text_param {
+    my ($self, $v) = @_;
+    return '' if !defined $v || ref $v;
+    $v =~ s/^\s+|\s+$//g;
+    return $v;
+}
+
+sub opnsense_policy_route :Path('/admin/infrastructure/opnsense/policy_route') :Args(0) {
+    my ($self, $c) = @_;
+    unless ($self->_policy_route_admin($c)) {
+        $c->res->status(403);
+        $c->stash->{json} = { success => 0, error => 'admin session required' };
+        $c->forward('View::JSON');
+        return;
+    }
+    unless ($c->req->method eq 'POST') {
+        $c->res->status(405);
+        $c->stash->{json} = { success => 0, error => 'POST required' };
+        $c->forward('View::JSON');
+        return;
+    }
+    my $body;
+    eval {
+        my $fh = $c->req->body;
+        my $raw = '';
+        if ($fh) {
+            local $/;
+            $raw = <$fh> // '';
+        }
+        if (length $raw) {
+            $body = decode_json($raw);
+        } else {
+            my $p = $c->req->params;
+            $body = ref $p eq 'HASH' ? { %$p } : {};
+        }
+    };
+    if ($@ || ref $body ne 'HASH') {
+        $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__, 'opnsense_policy_route',
+            'invalid JSON body');
+        $c->res->status(400);
+        $c->stash->{json} = { success => 0, error => 'invalid JSON' };
+        $c->forward('View::JSON');
+        return;
+    }
+    my $tok = $body->{csrf_token};
+    $tok = $c->req->header('X-CSRF-Token') if !defined $tok || ref $tok || $tok eq '';
+    unless ($self->_policy_csrf_ok($c, $tok)) {
+        $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__, 'opnsense_policy_route',
+            'refused: missing or bad CSRF token');
+        $c->res->status(403);
+        $c->stash->{json} = { success => 0, error => 'CSRF token required' };
+        $c->forward('View::JSON');
+        return;
+    }
+    my $config = $self->_load_opnsense_config($c);
+    my $api = Comserv::Util::Opnsense->new($config);
+    unless ($api && $api->configured) {
+        $c->stash->{json} = { success => 0, error => 'OPNsense not configured' };
+        $c->forward('View::JSON');
+        return;
+    }
+    my $opts = {
+        ip          => $self->_text_param($body->{ip}) || '192.168.1.16',
+        gateway     => $self->_text_param($body->{gateway}) || 'GW_CABLE',
+        alias       => $self->_text_param($body->{alias}) || 'NEXTCLOUD_VM',
+        description => $self->_text_param($body->{description}) || 'nextcloud VM 100 via cable modem',
+        interface   => $self->_text_param($body->{interface}) || 'lan',
+    };
+    my $undo = $body->{undo} ? 1 : 0;
+    my $result = $undo ? $api->disable_policy_route($opts) : $api->ensure_policy_route($opts);
+    $self->logging->log_with_details($c, ($result->{success} ? 'info' : 'error'), __FILE__, __LINE__,
+        'opnsense_policy_route', ($undo ? 'disable' : 'ensure')
+        . " ip=$opts->{ip} gw=$opts->{gateway} ok=" . ($result->{success} // 0)
+        . ' err=' . ($result->{error} // ''));
+    $c->stash->{json} = $result;
+    $c->forward('View::JSON');
+}
+
 sub _load_opnsense_config {
     my ($self, $c) = @_;
-    my $config_file = Catalyst::Utils::home('Comserv') . '/config/infrastructure/opnsense.json';
-    return {} unless -f $config_file;
-    try {
-        my $json = read_file($config_file);
-        return decode_json($json);
-    } catch {
+    # Config comes from the app_secrets table (model DBEncy), never from the
+    # repo tree or ~/.comserv/secrets (todo #2856).
+    my $cfg = try { Comserv::Util::Opnsense::load_config($c) } catch {
         $self->logging->log_with_details($c, 'error', __FILE__, __LINE__, '_load_opnsense_config',
             "Failed to load OPNsense config: $_");
-        return {};
+        {};
     };
+    return $cfg || {};
 }
 
 sub _save_opnsense_config {
     my ($self, $c, $config) = @_;
-    my $config_dir  = Catalyst::Utils::home('Comserv') . '/config/infrastructure';
-    my $config_file = "$config_dir/opnsense.json";
-    make_path($config_dir) unless -d $config_dir;
-    try {
-        write_file($config_file, encode_json($config));
+    # Upsert into app_secrets (model DBEncy). Never write config/infrastructure/
+    # in the repo (how the key got committed, todo #2856) or ~/.comserv/secrets.
+    # Blank key/secret fields keep the stored values.
+    my $who = ($c->can('session') && $c->session->{username}) || 'admin';
+    return try {
+        Comserv::Util::Opnsense::save_config($c, $config, $who);
+        1;
     } catch {
+        # Message only: DBI errors can echo bound values.
         $self->logging->log_with_details($c, 'error', __FILE__, __LINE__, '_save_opnsense_config',
-            "Failed to save OPNsense config: $_");
+            'Failed to save OPNsense config to app_secrets');
+        0;
     };
+}
+
+# --- Key management (todo #2856): import leftover file, rotate, delete file.
+# Admin role + CSRF token; each step is its own explicit POST.
+sub _opn_is_admin {
+    my ($self, $c) = @_;
+    my $roles = $c->session->{roles} || [];
+    $roles = [ $roles ] unless ref $roles eq 'ARRAY';
+    return (grep { defined $_ && $_ eq 'admin' } @$roles) ? 1 : 0;
+}
+
+sub _opn_csrf_token {
+    my ($self, $c) = @_;
+    my $t = $c->session->{opnsense_key_csrf};
+    unless ($t) {
+        my $rand = '';
+        if (open(my $fh, '<:raw', '/dev/urandom')) { read($fh, $rand, 32); close $fh }
+        $t = sha256_hex($rand . time . $$ . rand());
+        $c->session->{opnsense_key_csrf} = $t;
+    }
+    return $t;
+}
+
+sub _opn_key_post_ok {
+    my ($self, $c) = @_;
+    my $err;
+    if ($c->req->method ne 'POST') {
+        $err = 'Use the buttons on the OPNsense page.';
+    } elsif (!$self->_opn_is_admin($c)) {
+        $err = 'Only an admin can change the OPNsense API key.';
+    } else {
+        my $want = $c->session->{opnsense_key_csrf};
+        my $got  = $c->req->body_parameters->{csrf};
+        my $same = (defined $want && length $want && defined $got && length($got) == length($want)) ? 1 : 0;
+        if ($same) {
+            my $diff = 0;
+            $diff |= ord(substr($want, $_, 1)) ^ ord(substr($got, $_, 1)) for 0 .. length($want) - 1;
+            $same = $diff == 0 ? 1 : 0;
+        }
+        $err = 'Invalid or missing form token. Reload the page and try again.' unless $same;
+    }
+    return 1 unless $err;
+    $c->flash->{error_msg} = $err;
+    $c->response->redirect($c->uri_for('/admin/infrastructure/opnsense'));
+    return 0;
+}
+
+sub _opn_audit {
+    my ($self, $c, $what) = @_;
+    my $who = $c->session->{username} || 'unknown';
+    $self->logging->log_with_details($c, 'info', __FILE__, __LINE__, 'opnsense_key', "$what (by $who)");
+}
+
+sub opnsense_import_legacy :Path('/admin/infrastructure/opnsense/import_legacy') :Args(0) {
+    my ($self, $c) = @_;
+    return unless $self->_opn_key_post_ok($c);
+    my $who = $c->session->{username} || 'admin';
+    my $r = try { Comserv::Util::OpnsenseLegacyFile::import_to_db($c, $who) }
+            catch { +{ ok => 0, error => 'Import failed.' } };
+    $self->_opn_audit($c, 'Import leftover OPNsense file into app_secrets: ' . ($r->{ok} ? 'ok' : 'failed'));
+    if ($r->{ok}) {
+        $c->flash->{success_msg} = 'Imported the leftover file into the database, encrypted. Next: rotate the key (the old one was public on GitHub). The file was not deleted.';
+    } else {
+        $c->flash->{error_msg} = $r->{error};
+    }
+    $c->response->redirect($c->uri_for('/admin/infrastructure/opnsense'));
+}
+
+sub opnsense_rotate_key :Path('/admin/infrastructure/opnsense/rotate_key') :Args(0) {
+    my ($self, $c) = @_;
+    return unless $self->_opn_key_post_ok($c);
+    my $config = $self->_load_opnsense_config($c);
+    my $api = Comserv::Util::Opnsense->new($config);
+    unless ($api && $api->configured) {
+        $c->flash->{error_msg} = 'No OPNsense key in the database yet. Import or save one first.';
+        $c->response->redirect($c->uri_for('/admin/infrastructure/opnsense'));
+        return;
+    }
+    my $who = $c->session->{username} || 'admin';
+    my $r = try {
+        $api->rotate_api_key(save => sub {
+            my ($new) = @_;
+            Comserv::Util::Opnsense::save_config($c, { key => $new->{key}, secret => $new->{secret} }, $who);
+            my $back = Comserv::Util::Opnsense::load_config($c);
+            die "saved key did not read back\n"
+                unless ($back->{key} // '') eq $new->{key} && ($back->{secret} // '') eq $new->{secret};
+            die "saved key is not encrypted\n"
+                unless Comserv::Util::Opnsense::secret_status($c)->{all_encrypted};
+        });
+    } catch {
+        +{ ok => 0, stage => 'error', error => 'Rotation stopped with an internal error. Check that the old key still works.' };
+    };
+    $self->_opn_audit($c, 'Rotate OPNsense API key: ' . ($r->{ok} ? 'ok' : 'failed at ' . ($r->{stage} || '?'))
+        . ($r->{ok} ? ', old key ' . ($r->{old_deleted} ? 'deleted' : 'NOT deleted') : ''));
+    if ($r->{ok}) {
+        $c->flash->{success_msg} = $r->{message};
+    } else {
+        $c->flash->{error_msg} = $r->{error};
+    }
+    $c->response->redirect($c->uri_for('/admin/infrastructure/opnsense'));
+}
+
+sub opnsense_delete_legacy :Path('/admin/infrastructure/opnsense/delete_legacy') :Args(0) {
+    my ($self, $c) = @_;
+    return unless $self->_opn_key_post_ok($c);
+    my $r = try { Comserv::Util::OpnsenseLegacyFile::delete_file($c) }
+            catch { +{ ok => 0, error => 'Delete failed.' } };
+    $self->_opn_audit($c, 'Delete leftover OPNsense file: ' . ($r->{ok} ? 'deleted' : 'refused'));
+    if ($r->{ok}) {
+        $c->flash->{success_msg} = 'Deleted the leftover opnsense.json file on this server. Nothing else in the secrets folder was touched.';
+    } else {
+        $c->flash->{error_msg} = $r->{error};
+    }
+    $c->response->redirect($c->uri_for('/admin/infrastructure/opnsense'));
 }
 
 __PACKAGE__->meta->make_immutable;
