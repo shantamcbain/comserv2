@@ -1,4 +1,4 @@
-[% PageVersion = 'root/Inventory/consignment/count_review.tt,v 1.03 2026/11/29 shanta Exp shanta ' %]
+[% PageVersion = 'root/Inventory/consignment/count_review.tt,v 1.05 2026/12/01 shanta Exp shanta ' %]
 [% IF debug_mode == 1 %][% PageVersion %][% END %]
 <div class="app-container" data-read-poll="[% count.status == 'reading' ? 1 : 0 %]">
 <div class="content-container">
@@ -7,6 +7,13 @@
 [% SET item = count.item %]
 
 <h2 style="color:var(--text-color);margin-top:0">Verify the count text — [% loc.name | html %]</h2>
+
+[% IF c.flash.error_msg %]
+<p class="app-flash-error">[% c.flash.error_msg | html %]</p>
+[% END %]
+[% IF c.flash.success_msg %]
+<p class="app-flash-success">[% c.flash.success_msg | html %]</p>
+[% END %]
 
 <div style="background:var(--secondary-color);border:1px solid var(--border-color);border-radius:4px;padding:10px 14px;margin-bottom:1em;color:var(--text-color)">
   <div>
@@ -64,6 +71,10 @@
 [% ELSIF count.status == 'draft' %]
 <div class="card" style="border:1px solid var(--border-color);border-radius:4px;padding:12px;background:var(--bg-color,#fff);margin-bottom:1em">
   <h3 style="margin-top:0;color:var(--text-color)">1. Check every colour</h3>
+  <p style="color:var(--text-color);font-size:var(--font-size-small)">
+    These are the colours this container is supposed to have. Other items in the photo are ignored.
+    Type the number you see for each colour below. A blank is not zero.
+  </p>
   <table class="table" style="width:100%;border-collapse:collapse;color:var(--text-color);font-size:var(--font-size-small)">
     <tr style="background-color:var(--table-header-bg)">
       <th style="text-align:left;padding:4px 8px">Colour</th>
@@ -75,8 +86,8 @@
     <tr>
       <td style="padding:4px 8px">[% l.colour | html %]</td>
       <td style="padding:4px 8px;text-align:right">[% l.qty_expected %]</td>
-      <td style="padding:4px 8px;text-align:right">[% l.qty_counted %]</td>
-      <td style="padding:4px 8px;text-align:right">[% IF l.qty_delta < 0 %]<span style="color:var(--danger-color,#b00)">[% l.qty_delta %]</span>[% ELSE %][% l.qty_delta %][% END %]</td>
+      <td style="padding:4px 8px;text-align:right">[% IF raw_text %][% l.qty_counted %][% ELSE %]&mdash;[% END %]</td>
+      <td style="padding:4px 8px;text-align:right">[% IF raw_text %][% IF l.qty_delta < 0 %]<span style="color:var(--danger-color,#b00)">[% l.qty_delta %]</span>[% ELSE %][% l.qty_delta %][% END %][% ELSE %]&mdash;[% END %]</td>
     </tr>
     [% END %]
   </table>
@@ -87,17 +98,29 @@
 </div>
 
 <div class="card" style="border:1px solid var(--border-color);border-radius:4px;padding:12px;background:var(--bg-color,#fff)">
-  <h3 style="margin-top:0;color:var(--text-color)">2. The text — correct it if the read was wrong</h3>
+  <h3 style="margin-top:0;color:var(--text-color)">2. Type the number for each colour</h3>
   <form method="POST" action="[% c.uri_for('/Inventory/consignment/count/review', count.id) %]">
-    <textarea name="raw_text" rows="2" class="form-control"
-              style="width:100%;font-family:var(--mono-font,monospace);margin-bottom:0.7em">[% raw_text | html %]</textarea>
+    <table style="border-collapse:collapse;color:var(--text-color);margin-bottom:0.8em">
+      [% FOREACH l IN lines %]
+      <tr>
+        <td style="padding:4px 8px">[% l.colour | html %]</td>
+        <td style="padding:4px 8px">
+          <input type="number" min="0" max="999" inputmode="numeric" class="form-control"
+                 name="qty_[% l.colour | html %]"
+                 value="[% IF raw_text %][% l.qty_counted %][% END %]"
+                 aria-label="Number of [% l.colour | html %]"
+                 style="width:5em">
+        </td>
+      </tr>
+      [% END %]
+    </table>
     <label style="display:block;margin-bottom:0.8em;color:var(--text-color)">
       <input type="checkbox" name="confirm" value="1">
-      The text is correct — apply it (adjust stock, raise the draft sales invoice, queue the top-up,
+      The numbers are correct — apply them (adjust stock, raise the draft sales invoice, queue the top-up,
       and delete the photo)
     </label>
     <button type="submit" name="do" value="apply" class="btn btn-primary">Apply the count</button>
-    <button type="submit" name="do" value="save" class="btn">Save text only</button>
+    <button type="submit" name="do" value="save" class="btn">Save numbers only</button>
     <button type="submit" name="do" value="discard" class="btn"
             onclick="return confirm('Discard this draft count and delete its photo?')">Discard</button>
   </form>

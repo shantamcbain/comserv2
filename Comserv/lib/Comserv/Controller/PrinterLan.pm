@@ -7,6 +7,8 @@ use Comserv::Util::NfsPath;
 use Comserv::Util::Printing3d::Adapter::Anycubic;
 use JSON qw(encode_json);
 use Time::Local qw(timelocal);
+use POSIX ();
+use Fcntl qw(O_RDONLY O_WRONLY O_CREAT O_EXCL O_NOFOLLOW);
 
 has 'logging' => (
     is      => 'ro',
@@ -549,8 +551,7 @@ sub command :Path('/3d/printer_lan/command') :Args(0) {
     if ($res->{ok}) {
         my $msg = "Sent $cmd to " . ($row->name || 'printer') . '.';
         if ($cmd eq 'camera_start') {
-            $msg .= ' Stream is HTTP-FLV at http://' . $host
-                . ':18088/flv — open in VLC/mpv. A browser tab will not play it.';
+            $msg .= ' Click Show in page. One viewer only — close VLC or another tab first.';
         }
         $c->flash->{success_msg} = $msg;
 
@@ -636,11 +637,22 @@ sub command :Path('/3d/printer_lan/command') :Args(0) {
                 my $job;
                 if ($existing) {
                     my $was = $existing->status || 'unknown';
-                    $existing->update({
+                    my $notes = $existing->notes || '';
+                    my $file_note = "File: $fn path: $p";
+                    $notes .= ($notes ? ' | ' : '') . $file_note
+                        unless $notes =~ /\bFile:\s*\Q$fn\E/;
+                    $notes .= " | restarted $stamp (was $was)" if $was eq 'printing';
+                    my %upd = (
                         status     => 'printing',
-                        started_at => $stamp,
-                        notes      => (($existing->notes || '') . " | restarted $stamp (was $was)"),
-                    });
+                        printer_id => $row->id,
+                        notes      => $notes,
+                    );
+                    # First start of the queue row. A second click must not
+                    # pretend the print just started.
+                    $upd{started_at} = $stamp unless $existing->started_at;
+                    my $mid = $c->req->param('model_id');
+                    $upd{model_id} = $mid if $mid && $mid =~ /^\d+$/ && !$existing->model_id;
+                    $existing->update(\%upd);
                     $job = $existing;
                     $self->logging->log_with_details($c, 'info', __FILE__, __LINE__, 'command',
                         "start_print resumed job #" . $job->id . " instead of creating a new row (file=$fn was=$was)");
@@ -750,8 +762,33 @@ sub _requeue_stopped_job {
 # was stopped by a fault or by hand. Find that row instead of inserting a twin.
 sub _resumable_job {
     my ($self, $c, $schema, $row, $fn) = @_;
-    return unless $fn;
     my $sitename = $c->stash->{SiteName} || $c->session->{SiteName} || '3d';
+
+    # The queue Start button posts the row it was opened on. The gcode name
+    # does not match the item name ("Spice Funnel" vs a slicer filename), so
+    # a name lookup misses and Start used to insert a second row for the
+    # same print. An explicit open job id is that row.
+    my $posted = $c->req->param('job_id');
+    if (defined $posted && $posted =~ /^\d+$/) {
+        my $picked = eval { $schema->resultset('Printing3dJob')->find($posted) };
+        if ($@) {
+            $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__, '_resumable_job',
+                "job_id=$posted lookup failed: $@");
+        }
+        elsif ($picked
+            && ($picked->sitename // '') eq $sitename
+            && ($picked->status // '') =~ /^(queued|assigned|printing)$/) {
+            $self->logging->log_with_details($c, 'info', __FILE__, __LINE__, '_resumable_job',
+                "start_print job_id=$posted attaches to existing row (file=" . ($fn // '') . ")");
+            return $picked;
+        }
+        else {
+            $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__, '_resumable_job',
+                "start_print job_id=$posted is not an open job on $sitename");
+        }
+    }
+
+    return unless $fn;
     my @jobs = $schema->resultset('Printing3dJob')->search(
         { sitename => $sitename, printer_id => $row->id,
           status => { -in => [qw(printing assigned queued)] } },
@@ -772,6 +809,8 @@ sub _resumable_job {
         (my $base = lc(($model->nfs_path =~ m{([^/\\]+)$})[0])) =~ s/(?:\.gcode)?\.3mf\z|\.gcode\z|\.stl\z//;
         return $job if $base && $base eq $want_base;
     }
+    # No name/notes/model match. Do not attach a file-manager start to an
+    # unrelated open job just because it is the only one.
     return;
 }
 
@@ -1174,6 +1213,540 @@ sub files :Path('/3d/printer_lan/files') :Args(0) {
         job_model => $job_model,
         item_sku  => $item_sku,
     }));
+}
+
+# The browser cannot open the printer LAN address (NetworkError). This app can.
+# A forked ffmpeg writes one JPEG. The page polls it. Do not stream the FLV
+# inside this process — the dev server is one process and a live proxy would
+# freeze every other page.
+#
+# Frames live in a 0700 directory under XDG_RUNTIME_DIR (or ~/.comserv/run),
+# never /tmp. The page touches a beat file while it is open. The relay exits
+# when that beat goes stale, so a closed page cannot leave ffmpeg running.
+# Stop never kills a PID read from a pidfile.
+my %_camera_frame_warned;
+my $_camera_beat_seq = 0;
+
+sub camera_preview :Path('/3d/printer_lan/camera_preview') :Args(0) {
+    my ($self, $c) = @_;
+    unless (uc($c->req->method || '') eq 'POST') {
+        $c->res->status(405);
+        $c->res->content_type('application/json');
+        $c->res->body(encode_json({ ok => 0, error => 'POST required' }));
+        $c->detach;
+    }
+    my ($row, $host) = $self->_resolve_printer($c);
+    unless ($row && $host && $host =~ /\A[0-9A-Za-z.:-]+\z/) {
+        $c->res->status(400);
+        $c->res->content_type('application/json');
+        $c->res->body(encode_json({ ok => 0, error => $c->stash->{lan_error} || 'No printer' }));
+        $c->detach;
+    }
+    my ($site, $site_err) = _camera_site_for($c, $row);
+    unless ($site) {
+        $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__, 'camera_preview',
+            'site mismatch printer_id=' . $row->id . ($site_err ? " err=$site_err" : ''));
+        _camera_json_error($c, 403, 'Printer is not on this site');
+    }
+    my $adapter = Comserv::Util::Printing3d::Adapter::Anycubic->new;
+    my $started = $adapter->send_command($c, $host, 18910, 'camera_start', {});
+    unless ($started->{ok}) {
+        $self->logging->log_with_details($c, 'error', __FILE__, __LINE__, 'camera_preview',
+            'printer_id=' . $row->id . ' err=' . ($started->{error} || 'start failed'));
+        $c->res->content_type('application/json');
+        $c->res->body(encode_json({ ok => 0, error => $started->{error} || 'Camera did not start' }));
+        $c->detach;
+    }
+    my $err = _camera_preview_spawn($row->id, $host, $site);
+    $self->logging->log_with_details($c, $err ? 'error' : 'info', __FILE__, __LINE__, 'camera_preview',
+        'printer_id=' . $row->id . ($err ? " err=$err" : ' spawned'));
+    $c->res->content_type('application/json');
+    $c->res->body(encode_json($err ? { ok => 0, error => $err } : { ok => 1 }));
+}
+
+sub camera_frame :Path('/3d/printer_lan/camera_frame') :Args(0) {
+    my ($self, $c) = @_;
+    my $user = $c->session->{username} // '';
+    if ($user eq '') {
+        $self->_camera_frame_warn_once($c, 'nouser', 'camera_frame refused: no session username');
+        $c->res->status(403);
+        $c->detach;
+    }
+    my $id = $c->req->params->{printer_id} // '';
+    my $row;
+    my $lookup_err = '';
+    if ($id =~ /\A\d+\z/) {
+        $row = eval { $c->model('DBEncy')->resultset('Printing3dPrinter')->find($id) };
+        $lookup_err = $@ || '';
+    }
+    if ($lookup_err) {
+        $self->_camera_frame_warn_once($c, 'lookup', "camera_frame lookup failed: $lookup_err");
+        $c->res->status(403);
+        $c->detach;
+    }
+    my ($site, $site_err) = _camera_site_for($c, $row);
+    unless ($site) {
+        my $key = ($id =~ /\A\d+\z/) ? "site:$id" : 'bad-id';
+        $self->_camera_frame_warn_once($c, $key,
+            "camera_frame site mismatch printer_id=$id" . ($site_err ? " err=$site_err" : ''));
+        $c->res->status(403);
+        $c->detach;
+    }
+    my $dir = _camera_preview_dir();
+    unless ($dir) {
+        $self->_camera_frame_warn_once($c, 'dir', 'camera_frame relay directory refused');
+        $c->res->status(204);
+        $c->detach;
+    }
+    my $key = "$site-$id";
+    _camera_touch_beat($dir, $key);
+    my $bytes = _camera_read_jpeg("$dir/$key.jpg");
+    unless (defined $bytes && $bytes =~ /\A\xff\xd8/ && $bytes =~ /\xff\xd9\z/) {
+        $c->res->status(204);
+        $c->detach;
+    }
+    $c->res->content_type('image/jpeg');
+    $c->res->headers->header('Cache-Control' => 'no-store');
+    $c->res->body($bytes);
+}
+
+sub camera_preview_stop :Path('/3d/printer_lan/camera_preview_stop') :Args(0) {
+    my ($self, $c) = @_;
+    my ($row, $host) = $self->_resolve_printer($c);
+    unless ($row) {
+        $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__, 'camera_preview_stop',
+            'stop refused: ' . ($c->stash->{lan_error} || 'no printer'));
+        _camera_json_error($c, 403, $c->stash->{lan_error} || 'No printer');
+    }
+    my ($site, $site_err) = _camera_site_for($c, $row);
+    unless ($site) {
+        $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__, 'camera_preview_stop',
+            'site mismatch printer_id=' . $row->id . ($site_err ? " err=$site_err" : ''));
+        _camera_json_error($c, 403, 'Printer is not on this site');
+    }
+    unless ($host && $host =~ /\A[0-9A-Za-z.:-]+\z/) {
+        $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__, 'camera_preview_stop',
+            'stop refused printer_id=' . $row->id . ' — no LAN host');
+        _camera_json_error($c, 403, 'No printer host');
+    }
+    _camera_preview_kill($site, $row->id, $host);
+    $c->res->content_type('application/json');
+    $c->res->body(encode_json({ ok => 1 }));
+}
+
+# Caller logs. This helper does not, so a 10/s frame poll can warn once.
+sub _camera_site_for {
+    my ($c, $row) = @_;
+    my $site = $c->session->{SiteName};
+    if (!defined $site || $site eq '') {
+        $site = $c->stash->{SiteName};
+    }
+    return ('', 'no session site') unless defined $site && $site =~ /\A[A-Za-z0-9_-]+\z/;
+    return ('', 'no printer') unless $row;
+    my $row_site = eval { $row->sitename };
+    return ('', "sitename failed: $@") if $@;
+    return ('', 'printer has no site') unless defined $row_site && $row_site =~ /\A[A-Za-z0-9_-]+\z/;
+    return ('', 'site mismatch') unless $row_site eq $site;
+    return ($site, '');
+}
+
+sub _camera_json_error {
+    my ($c, $status, $error) = @_;
+    $c->res->status($status);
+    $c->res->content_type('application/json');
+    $c->res->body(encode_json({ ok => 0, error => $error }));
+    $c->detach;
+}
+
+sub _camera_frame_warn_once {
+    my ($self, $c, $key, $msg) = @_;
+    return if $_camera_frame_warned{$key};
+    $_camera_frame_warned{$key} = 1;
+    $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__, 'camera_frame', $msg);
+}
+
+sub _camera_path_rejected {
+    my ($path) = @_;
+    return 1 unless defined $path && $path =~ m{\A/};
+    return 1 if $path eq '/tmp' || $path =~ m{\A/tmp/};
+    return 1 if $path =~ m{(?:^|/)\.\.(?:/|$)};
+    return 1 if $path =~ /[\0\r\n]/;
+    return 0;
+}
+
+sub _camera_parent_ok {
+    my ($path) = @_;
+    my $parent = $path;
+    $parent =~ s{/+\z}{};
+    $parent =~ s{/[^/]+\z}{};
+    $parent = '/' if !defined $parent || $parent eq '';
+    return 0 if _camera_path_rejected($parent) || $parent eq '/';
+    my @st = lstat $parent;
+    return 0 unless @st;
+    return 0 if -l _;
+    return 0 unless -d _;
+    return 0 unless $st[4] == $<;
+    # World-writable parent is the sticky-/tmp plant. Group-writable is handled
+    # by opening the child with O_NOFOLLOW and chmod'ing that inode, not the path.
+    return 0 if ($st[2] & 0002);
+    return 1;
+}
+
+# chmod(2) follows symlinks. Open with O_NOFOLLOW and chmod the fd inode.
+# POSIX::fchmod is not in this Perl's POSIX, so /proc/self/fd/N is the inode.
+sub _camera_chmod_dir_0700 {
+    my ($path) = @_;
+    sysopen(my $fh, $path, O_RDONLY | O_NOFOLLOW) or return 0;
+    my @st = stat $fh;
+    unless (@st && -d _ && $st[4] == $<) {
+        close $fh;
+        return 0;
+    }
+    my $fd = fileno($fh);
+    unless (defined $fd && chmod 0700, "/proc/self/fd/$fd") {
+        close $fh;
+        return 0;
+    }
+    @st = stat $fh;
+    my $ok = @st && -d _ && $st[4] == $< && ($st[2] & 07777) == 0700;
+    close $fh;
+    return $ok ? 1 : 0;
+}
+
+sub _camera_ensure_0700 {
+    my ($path) = @_;
+    return 0 if _camera_path_rejected($path);
+    return 0 unless _camera_parent_ok($path);
+    my @st = lstat $path;
+    if (!@st) {
+        mkdir($path, 0700) or return 0;
+    }
+    else {
+        return 0 if -l _;
+        return 0 unless -d _ && $st[4] == $<;
+    }
+    return _camera_chmod_dir_0700($path);
+}
+
+sub _camera_runtime_base {
+    my $xdg = $ENV{XDG_RUNTIME_DIR};
+    if (defined $xdg) {
+        $xdg =~ s{/+\z}{};
+        if ($xdg =~ m{\A/} && !_camera_path_rejected($xdg)) {
+            # Qualified XDG is the directory. Do not fall back to $HOME if it
+            # is unsafe — that would ignore an explicit runtime dir.
+            my @st = lstat $xdg;
+            return unless @st && !-l _ && -d _ && $st[4] == $<;
+            return if ($st[2] & 0022);
+            return $xdg;
+        }
+    }
+    my $home = (getpwuid $<)[7];
+    return unless defined $home && $home =~ m{\A/};
+    $home =~ s{/+\z}{};
+    return if _camera_path_rejected($home);
+    my @hst = lstat $home;
+    return unless @hst && !-l _ && -d _ && $hst[4] == $<;
+    return if ($hst[2] & 0002);
+    my $comserv = "$home/.comserv";
+    if (!-e $comserv && !-l $comserv) {
+        return unless _camera_ensure_0700($comserv);
+    }
+    else {
+        my @cst = lstat $comserv;
+        return unless @cst && !-l _ && -d _ && $cst[4] == $<;
+        return if ($cst[2] & 0002);
+    }
+    my $run = "$comserv/run";
+    return unless _camera_ensure_0700($run);
+    return $run;
+}
+
+sub _camera_preview_dir {
+    my $base = _camera_runtime_base();
+    return unless defined $base && $base ne '';
+    my $dir = "$base/comserv-printer-cam";
+    return if _camera_path_rejected($dir);
+    return if $dir eq '/tmp/comserv-printer-cam';
+    return unless _camera_ensure_0700($dir);
+    my @st = lstat $dir;
+    return unless @st && !-l _ && -d _ && $st[4] == $< && ($st[2] & 07777) == 0700;
+    return $dir;
+}
+
+sub _camera_force_mode_0600 {
+    my ($fh) = @_;
+    my $fd = fileno($fh);
+    return 0 unless defined $fd;
+    chmod 0600, "/proc/self/fd/$fd" or return 0;
+    my @st = stat $fh;
+    return @st && -f _ && $st[4] == $< && ($st[2] & 07777) == 0600;
+}
+
+sub _camera_touch_beat {
+    my ($dir, $key) = @_;
+    return 0 unless defined $dir && !_camera_path_rejected($dir);
+    return 0 unless defined $key && $key =~ /\A[A-Za-z0-9_-]+\z/;
+    $_camera_beat_seq++;
+    my $final = "$dir/$key.beat";
+    my $tmp = "$dir/$key.beat.$$.$_camera_beat_seq";
+    sysopen(my $fh, $tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600) or return 0;
+    unless (_camera_force_mode_0600($fh)) {
+        close $fh;
+        unlink $tmp;
+        return 0;
+    }
+    syswrite($fh, time() . "\n");
+    close $fh;
+    unless (rename $tmp, $final) {
+        unlink $tmp;
+        return 0;
+    }
+    return 1;
+}
+
+sub _camera_read_jpeg {
+    my ($path) = @_;
+    return if _camera_path_rejected($path);
+    sysopen(my $fh, $path, O_RDONLY | O_NOFOLLOW) or return;
+    my @st = stat $fh;
+    unless (@st && -f _ && $st[4] == $<) {
+        close $fh;
+        return;
+    }
+    my $size = $st[7];
+    if (!defined $size || $size < 4 || $size > 8_000_000) {
+        close $fh;
+        return;
+    }
+    my $bytes = '';
+    while (length($bytes) < $size) {
+        my $n = sysread($fh, $bytes, $size - length($bytes), length($bytes));
+        unless (defined $n && $n > 0) {
+            close $fh;
+            return;
+        }
+    }
+    close $fh;
+    return if $bytes !~ /\A\xff\xd8/ || $bytes !~ /\xff\xd9\z/;
+    return $bytes;
+}
+
+# lstat + unlink only. Never open a pidfile — it is untrusted debug residue.
+sub _camera_unlink_pidfile {
+    my ($path) = @_;
+    return if _camera_path_rejected($path);
+    my @st = lstat $path;
+    return unless @st;
+    return if -l _;
+    return unless -f _;
+    return unless $st[4] == $<;
+    unlink $path;
+}
+
+sub _camera_write_pidfile {
+    my ($path, $pid) = @_;
+    return unless defined $pid && $pid =~ /\A\d+\z/ && $pid > 1 && $pid != $$;
+    return if _camera_path_rejected($path);
+    _camera_unlink_pidfile($path);
+    my @st = lstat $path;
+    return if @st;
+    sysopen(my $fh, $path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600) or return;
+    unless (_camera_force_mode_0600($fh)) {
+        close $fh;
+        unlink $path;
+        return;
+    }
+    syswrite($fh, "$pid\n");
+    close $fh;
+}
+
+sub _camera_proc_args {
+    my ($pid) = @_;
+    return if !defined $pid || $pid !~ /\A\d+\z/ || $pid == 1 || $pid == $$;
+    my @dst = lstat "/proc/$pid";
+    return unless @dst && !-l _ && $dst[4] == $<;
+    my $path = "/proc/$pid/cmdline";
+    my @cst = lstat $path;
+    return if !@cst || -l _;
+    sysopen(my $fh, $path, O_RDONLY | O_NOFOLLOW) or return;
+    my $buf = '';
+    while (length($buf) < 65536) {
+        my $n = sysread($fh, $buf, 4096, length($buf));
+        last unless defined $n && $n > 0;
+    }
+    close $fh;
+    return split /\0/, $buf;
+}
+
+sub _camera_is_our_ffmpeg {
+    my ($pid, $url) = @_;
+    my @args = _camera_proc_args($pid);
+    return 0 unless @args;
+    return 0 unless grep { $_ eq 'ffmpeg' || m{(^|/)ffmpeg\z} } @args;
+    return 0 unless grep { $_ eq $url } @args;
+    return 1;
+}
+
+# TERM only an ffmpeg we own whose argv is exactly http://HOST:18088/flv.
+# Never a PID taken from a pidfile.
+sub _camera_term_ffmpeg_for_host {
+    my ($host) = @_;
+    return unless defined $host && $host =~ /\A[0-9A-Za-z.:-]+\z/;
+    my $url = "http://$host:18088/flv";
+    opendir my $dh, '/proc' or return;
+    my @pids = grep { /\A\d+\z/ } readdir $dh;
+    closedir $dh;
+    for my $pid (@pids) {
+        next if $pid == 1 || $pid == $$;
+        next unless _camera_is_our_ffmpeg($pid, $url);
+        # Re-read immediately before the signal. Do not trust the first scan.
+        next unless _camera_is_our_ffmpeg($pid, $url);
+        kill 'TERM', $pid;
+    }
+}
+
+sub _camera_preview_kill {
+    my ($sitename, $id, $host) = @_;
+    _camera_term_ffmpeg_for_host($host);
+    return unless defined $sitename && $sitename =~ /\A[A-Za-z0-9_-]+\z/;
+    return unless defined $id && $id =~ /\A\d+\z/;
+    my $dir = _camera_preview_dir();
+    return unless $dir;
+    _camera_unlink_pidfile("$dir/$sitename-$id.pid");
+}
+
+sub _camera_publish_jpeg {
+    my ($jpeg, $jpg, $seq) = @_;
+    return unless defined $jpeg && !_camera_path_rejected($jpeg);
+    return unless defined $jpg && length($jpg) >= 4;
+    my $tmp = "$jpeg.$$.$seq";
+    sysopen(my $out, $tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600) or return;
+    unless (_camera_force_mode_0600($out)) {
+        close $out;
+        unlink $tmp;
+        return;
+    }
+    my $off = 0;
+    my $len = length($jpg);
+    while ($off < $len) {
+        my $w = syswrite($out, $jpg, $len - $off, $off);
+        unless (defined $w && $w > 0) {
+            close $out;
+            unlink $tmp;
+            return;
+        }
+        $off += $w;
+    }
+    close $out;
+    unless (rename $tmp, $jpeg) {
+        unlink $tmp;
+    }
+}
+
+sub _camera_beat_fresh {
+    my ($path) = @_;
+    return 0 if _camera_path_rejected($path);
+    my @st = lstat $path;
+    return 0 unless @st;
+    return 0 if -l _;
+    return 0 unless -f _;
+    return 0 unless $st[4] == $<;
+    return (time() - $st[9]) <= 15;
+}
+
+sub _camera_relay_run {
+    my ($dir, $key, $host) = @_;
+    POSIX::setsid();
+    # This copy inherited the web server's port and screen. Drop both
+    # before reading the camera, or the real server cannot restart
+    # and the terminal fills.
+    if (opendir my $dh, '/proc/self/fd') {
+        my @fds = grep { /\A\d+\z/ && $_ > 2 } readdir $dh;
+        closedir $dh;
+        POSIX::close($_) for @fds;
+    }
+    open STDIN,  '<', '/dev/null';
+    open STDOUT, '>', '/dev/null';
+    open STDERR, '>', '/dev/null';
+    umask 0077;
+
+    my $jpeg = "$dir/$key.jpg";
+    my $beat = "$dir/$key.beat";
+    my $url  = "http://$host:18088/flv";
+    my $started = time();
+    my $seq = 0;
+    # A stalled read must not keep the printer camera open. The handler
+    # only _exit's — kill(2) of the group is not safe from here, and the
+    # pipe close on process exit is what stops ffmpeg on this path.
+    $SIG{ALRM} = sub { POSIX::_exit(0) };
+
+    open my $ff, '-|', 'ffmpeg', '-hide_banner', '-loglevel', 'error',
+        '-fflags', 'nobuffer', '-flags', 'low_delay',
+        '-i', $url,
+        '-vf', 'fps=10', '-q:v', '6', '-f', 'mjpeg', 'pipe:1'
+        or POSIX::_exit(1);
+    binmode $ff;
+
+    my $buf = '';
+    while (1) {
+        my $now = time();
+        if (($now - $started) >= (30 * 60) || (($now - $started) >= 20 && !_camera_beat_fresh($beat))) {
+            _camera_term_ffmpeg_for_host($host);
+            POSIX::_exit(0);
+        }
+        alarm(20);
+        my $n = sysread($ff, my $chunk, 65536);
+        alarm(0);
+        if (!defined $n) {
+            next if $!{EINTR};
+            last;
+        }
+        last unless $n;
+        $buf .= $chunk;
+        while (1) {
+            my $start = index($buf, "\xff\xd8");
+            last if $start < 0;
+            my $end = index($buf, "\xff\xd9", $start);
+            last if $end < 0;
+            my $jpg = substr($buf, $start, $end - $start + 2);
+            substr($buf, 0, $end + 2, '');
+            $seq++;
+            _camera_publish_jpeg($jpeg, $jpg, $seq);
+        }
+        substr($buf, 0, length($buf) - 262144, '') if length($buf) > 800000;
+    }
+    _camera_term_ffmpeg_for_host($host);
+    POSIX::_exit(0);
+}
+
+sub _camera_preview_spawn {
+    my ($id, $host, $sitename) = @_;
+    return 'Bad printer id' unless defined $id && $id =~ /\A\d+\z/;
+    return 'Bad printer host' unless defined $host && $host =~ /\A[0-9A-Za-z.:-]+\z/;
+    return 'Bad site' unless defined $sitename && $sitename =~ /\A[A-Za-z0-9_-]+\z/;
+    my $dir = _camera_preview_dir();
+    return 'Camera relay directory refused' unless $dir;
+    my $key = "$sitename-$id";
+    return 'Bad camera key' unless $key =~ /\A[A-Za-z0-9_-]+\z/;
+    _camera_preview_kill($sitename, $id, $host);
+    _camera_unlink_pidfile("$dir/$key.jpg");
+
+    my $child = fork();
+    return "Could not start the camera relay: $!" unless defined $child;
+    if ($child == 0) {
+        my $grand = fork();
+        POSIX::_exit(1) unless defined $grand;
+        if ($grand == 0) {
+            _camera_relay_run($dir, $key, $host);
+            POSIX::_exit(0);
+        }
+        _camera_write_pidfile("$dir/$key.pid", $grand);
+        POSIX::_exit(0);
+    }
+    my $reaped = waitpid($child, 0);
+    return 'Could not start the camera relay' if $reaped == $child && $?;
+    return '';
 }
 
 __PACKAGE__->meta->make_immutable;

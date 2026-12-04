@@ -101,6 +101,14 @@ sub apply {
 
     my @lines = $count->lines->all;
     return { ok => 0, error => 'Count has no lines' } unless @lines;
+    # Blank (or whitespace-only) text is not a count of zero. Applying it
+    # would bill expected-minus-counted as sold. Older drafts stored the
+    # numbers on the lines and left raw_text empty; those may proceed when
+    # a line already has qty_counted > 0. All-zero lines are still a blank.
+    my $has_entered = ($count->raw_text // '') =~ /\S/
+        || grep { ($_->qty_counted // 0) > 0 } @lines;
+    return { ok => 0, error => 'This count has no entered numbers. A blank is not zero.' }
+        unless $has_entered;
 
     my $placement = $count->placement;
     my $item      = $count->item or return { ok => 0, error => 'Item missing on this count' };
@@ -292,9 +300,11 @@ sub apply {
                     for my $l (@short) {
                         my $qty = ($l->qty_expected + 0) - ($l->qty_counted + 0);
                         next unless $qty > 0;
-                        my $job = $schema->resultset('Printing3dJob')->create({
+                        my %job_row = (
                             sitename           => $sitename,
                             model_id           => undef,
+                            source_type        => 'consignment',
+                            source_item_id     => $item_id,
                             consignment_id     => ($repl ? $repl->id : $count->consignment_id),
                             consignment_line_id=> undef,
                             item_name          => $item->name,
@@ -308,7 +318,13 @@ sub apply {
                                                    $count->id, $l->qty_expected, $l->qty_counted),
                             inventory_reserved => 0,
                             created_at         => $self->_now,
-                        });
+                        );
+                        # Drop columns this Result class does not declare.
+                        # A missing live column is schema drift and must not be retried inside txn_do.
+                        my $job_src = $schema->resultset('Printing3dJob')->result_source;
+                        delete $job_row{source_type}    unless $job_src->has_column('source_type');
+                        delete $job_row{source_item_id} unless $job_src->has_column('source_item_id');
+                        my $job = $schema->resultset('Printing3dJob')->create(\%job_row);
                         push @queued, { colour => $l->colour, qty => $qty, job_id => $job->id };
                     }
                 }
@@ -322,6 +338,11 @@ sub apply {
                 updated_at => $self->_now,
             );
             $upd{consignment_id} = $repl->id if $repl;
+            # traveller_id is the consignment the sheet opens as consignment-<id>.
+            # Optional: only send it when this Result class knows the column.
+            # A missing live column is schema drift and must not be retried inside txn_do.
+            $upd{traveller_id} = $repl->id
+                if $repl && $count->result_source->has_column('traveller_id');
             if (my $path = $count->image_path) {
                 unlink $path if (defined $path && length $path && -f $path);
                 $upd{image_deleted_at} = $self->_now;
@@ -364,7 +385,7 @@ sub apply {
         pulled         => \@pulled,
         picks          => $self->other_location_stock($c, $item_id, $loc_id),
         message        => sprintf(
-            'Count #%d applied: %s now %s (was %s).%s%s',
+            'Count #%d applied: %s now %s (was %s).%s%s%s',
             $count_id,
             ($count->location ? $count->location->name : "location $loc_id"),
             $counted_total, $old_qty,
@@ -372,6 +393,7 @@ sub apply {
                             $sold_total, ($invoice_number // '?'), $invoice_customer,
                             ($net_total || 0), $commission_pct) : ''),
             (@queued ? sprintf(' Top-up queued: %s.', join('; ', map { "$_->{qty} x $_->{colour}" } @queued)) : ''),
+            ($repl ? sprintf(' Traveler: /Accounting/manufacturing/traveler_view/consignment-%d.', $repl->id) : ''),
         ),
     };
 }

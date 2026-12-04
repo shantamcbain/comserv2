@@ -100,6 +100,16 @@ sub density_for {
     return $DENSITY{$k} || $DENSITY{pla};
 }
 
+# Kobra reports filament extruded as millimetres of 1.75 mm filament.
+# grams = length_mm * cross_section_cm2 * density.
+sub grams_from_mm {
+    my ($self, $mm, $type) = @_;
+    return unless defined $mm && $mm =~ /^\d+(?:\.\d+)?$/ && $mm > 0;
+    my $area_mm2 = 3.14159265358979 * (1.75 / 2) ** 2;
+    my $cm3 = $mm * $area_mm2 / 1000;
+    return sprintf('%.3f', $cm3 * $self->density_for($type));
+}
+
 # Parse 3MF files to extract slice info, filament usage, and copy files to model system.
 sub parse_3mf {
     my ($self, $c, $filepath) = @_;
@@ -516,6 +526,28 @@ sub list_filaments {
         };
     }
     return @out;
+}
+
+# Job has a colour (and maybe a type) but no spool linked. Pick the matching
+# filament item that still has stock. Complete cannot issue or cost without this.
+sub spool_for_job {
+    my ($self, $schema, $sitename, $job) = @_;
+    return unless $schema && $job;
+    if ($job->filament_item_id) {
+        my $linked = eval { $job->filament_item };
+        return $linked if $linked;
+    }
+    my $want_color = lc($job->filament_color || '');
+    my $want_type  = lc($job->filament_type || '');
+    return unless $want_color || $want_type;
+    my @match = grep {
+        my $c = lc($_->{color} || '');
+        my $t = lc($_->{type} || '');
+        (!$want_color || $c eq $want_color) && (!$want_type || $t eq $want_type);
+    } $self->list_filaments($schema, $sitename || $job->sitename);
+    @match = sort { ($b->{on_hand} || 0) <=> ($a->{on_hand} || 0) } @match;
+    return $match[0]{item} if @match;
+    return;
 }
 
 # Swap spool + optional grams. Releases old reserve, reserves new. Same txn.
@@ -1213,6 +1245,58 @@ sub _meters_to_grams {
     my $radius = 1.75 / 2;
     my $cm3 = $meters * 3.14159265 * $radius * $radius;
     return $cm3 * $self->density_for($type || 'pla');
+}
+
+# True when a printer usage filename belongs to this job: exact item name,
+# a notes "File:" line, or the model nfs basename without slicer extension.
+sub printer_usage_matches_job {
+    my ($self, $c, $job, $file) = @_;
+    return 0 unless $job && defined $file && $file =~ /\S/;
+    my $fn = $file;
+    $fn =~ s{.*[/\\]}{};
+    return 0 if $fn eq '' || $fn eq '.' || $fn eq '..';
+    my $want = lc $fn;
+    (my $want_base = $want) =~ s/(?:\.gcode)?\.3mf\z|\.gcode\z|\.stl\z//;
+    my $name = lc($job->item_name || '');
+    return 1 if $name ne '' && $name eq $want;
+    my $notes = $job->notes || '';
+    return 1 if $notes =~ /\bFile:\s*\Q$fn\E/i;
+    my $model = eval { $job->model };
+    if ($@ && $c) {
+        $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__, 'printer_usage_matches_job',
+            'model lookup failed: ' . $@);
+    }
+    return 0 unless $model && $model->nfs_path;
+    my ($base) = lc($model->nfs_path) =~ m{([^/\\]+)$};
+    return 0 unless defined $base;
+    $base =~ s/(?:\.gcode)?\.3mf\z|\.gcode\z|\.stl\z//;
+    return ($base ne '' && $base eq $want_base) ? 1 : 0;
+}
+
+# Printer readings are the consumption standard. Store grams per copy and the
+# printer's own hours on the model so the next cost is not a 24-hour guess.
+sub record_measured_print {
+    my ($self, $c, $job, %a) = @_;
+    return unless $job;
+    my $copies = ($job->quantity && $job->quantity > 0) ? $job->quantity : 1;
+    my $each_g = ($a{grams} && $a{grams} > 0) ? $a{grams} / $copies : undef;
+    my $hours  = ($a{hours} && $a{hours} > 0) ? $a{hours} : undef;
+    return unless $each_g || $hours;
+    my $model = eval { $job->model };
+    return unless $model;
+    my %upd;
+    $upd{stl_weight_g}    = sprintf('%.2f', $each_g) if $each_g;
+    $upd{print_time_hours}= sprintf('%.4f', $hours)  if $hours;
+    eval { $model->update(\%upd) };
+    if ($@) {
+        $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__, 'record_measured_print',
+            "model " . $model->id . " not updated: $@");
+        return;
+    }
+    $self->logging->log_with_details($c, 'info', __FILE__, __LINE__, 'record_measured_print',
+        "model " . $model->id
+        . " grams=" . ($upd{stl_weight_g} // '-')
+        . " hours=" . ($upd{print_time_hours} // '-'));
 }
 
 __PACKAGE__->meta->make_immutable;

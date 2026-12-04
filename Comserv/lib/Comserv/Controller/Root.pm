@@ -213,6 +213,25 @@ sub auto :Private {
     # cgi-bin/: old Perl CGI URLs hit by crawlers (Oct 19 2026 522 outage);
     # answered by Controller::LegacyCgi with no site/session/DB/theme work.
     my $path = $c->req->path // '';
+    # camera_frame is polled ~10/s. This skip is only the heavy site/DB auto.
+    # PrinterLan::camera_frame calls _camera_site_for before it reads a file
+    # and returns 403 when session SiteName is missing or does not equal the
+    # printer row sitename.
+    if ($path =~ m{^3d/printer_lan/camera_frame(?:/|$)}) {
+        my $username = $c->session->{username} // '';
+        my $roles = $c->session->{roles} // [];
+        my $is_admin = 0;
+        if (ref($roles) eq 'ARRAY') {
+            $is_admin = grep { lc($_) eq 'admin' } @$roles;
+        } elsif (!ref($roles) && $roles) {
+            $is_admin = ($roles =~ /\badmin\b/i) ? 1 : 0;
+        }
+        unless ($username && $is_admin) {
+            $c->response->redirect($c->uri_for('/user/login', { destination => $c->req->uri }));
+            return 0;
+        }
+        return 1;
+    }
     if ($path =~ m{^(?:cgi-bin(?:/|$)|static/|favicon(?:/|$)|robots\.txt$|sitemap\.xml$|ads\.txt$|llms\.txt$|\.well-known/)}) {
         return 1;
     }
@@ -2811,6 +2830,10 @@ sub begin :Private {
         return;
     }
     if (($c->req->path // '') =~ m{^(?:cgi-bin(?:/|$)|static/|favicon(?:/|$)|robots\.txt$|sitemap\.xml$|ads\.txt$|llms\.txt$|\.well-known/)}) {
+        return;
+    }
+    # auto already refused guests; this only skips heavy begin work for camera_frame.
+    if (($c->req->path // '') =~ m{^3d/printer_lan/camera_frame(?:/|$)}) {
         return;
     }
 

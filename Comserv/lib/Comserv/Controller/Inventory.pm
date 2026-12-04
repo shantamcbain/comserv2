@@ -7661,6 +7661,18 @@ sub consignment_count_review :Path('/Inventory/consignment/count/review') :Args(
         $c->res->redirect($c->uri_for('/Inventory/consignment'));
         return $c->detach;
     }
+    # Session or stash only. _sitename() trusts a request sitename parameter.
+    my $site = $c->session->{SiteName} || $c->stash->{SiteName} || '';
+    my $count_site = $count->sitename // '';
+    unless ($site ne '' && $count_site eq $site) {
+        $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__, 'consignment_count_review',
+            'refused count #' . $count_id
+            . ' session=' . ($site ne '' ? $site : '(none)')
+            . ' count=' . ($count_site ne '' ? $count_site : '(none)'));
+        $c->flash->{error_msg} = 'That count is not on this site.';
+        $c->res->redirect($c->uri_for('/Inventory/consignment'));
+        return $c->detach;
+    }
     my $placement = $count->placement;
 
     # A killed worker (reboot, OOM) would leave the row 'reading' forever.
@@ -7721,8 +7733,28 @@ sub consignment_count_review :Path('/Inventory/consignment/count/review') :Args(
             return $c->detach;
         }
 
+        # The container's colours decide the page. A number typed for each
+        # colour wins over the photo text, including a read that saw nothing.
+        my %posted_qty;
+        my $any_qty = 0;
+        for my $name ($c->req->param) {
+            next unless defined $name && $name =~ /^qty_([a-z]+)$/;
+            my $v = $c->req->param($name);
+            $v = '' unless defined $v;
+            $posted_qty{$1} = $v;
+            $any_qty = 1 if $v =~ /\d/;
+        }
+        if ($any_qty) {
+            my $u = $run->update_counts($c, $count_id, \%posted_qty);
+            unless ($u->{ok}) {
+                $c->flash->{error_msg} = $u->{error} || 'Could not save the colour counts.';
+                $c->res->redirect($back);
+                return $c->detach;
+            }
+        }
+
         my $text = $c->req->param('raw_text');
-        if (defined $text && length $text) {
+        if (!$any_qty && defined $text && length $text) {
             my $u = $run->update_text($c, $count_id, $text);
             unless ($u->{ok}) {
                 $c->flash->{error_msg} = $u->{error} || 'Could not read that text.';
@@ -7733,7 +7765,12 @@ sub consignment_count_review :Path('/Inventory/consignment/count/review') :Args(
 
         if ($action eq 'apply') {
             unless ($c->req->param('confirm')) {
-                $c->flash->{error_msg} = 'Tick "the text is correct" before applying the count.';
+                $c->flash->{error_msg} = 'Tick "the numbers are correct" before applying the count.';
+                $c->res->redirect($back);
+                return $c->detach;
+            }
+            unless ($any_qty || (($count->raw_text // '') =~ /\S/)) {
+                $c->flash->{error_msg} = 'Enter a number for each colour before applying. A blank is not zero.';
                 $c->res->redirect($back);
                 return $c->detach;
             }
@@ -7744,7 +7781,7 @@ sub consignment_count_review :Path('/Inventory/consignment/count/review') :Args(
             # on the count screen left it hidden in a list that only grows.
             $c->res->redirect(
                 ($res->{ok} && $res->{consignment_id})
-                    ? $c->uri_for('/Inventory/consignment/view', $res->{consignment_id})
+                    ? $c->uri_for('/Accounting/manufacturing/traveler_view', 'consignment-' . $res->{consignment_id})
                     : ($placement
                         ? $c->uri_for('/Inventory/consignment/count', $placement->id)
                         : $c->uri_for('/Inventory/consignment')));

@@ -411,6 +411,194 @@ sub update_text {
     return { ok => 1, count_id => $count->id, raw_text => format_text($counts, \@colours), lines => $rows };
 }
 
+# Replace a draft from the per-colour number fields. A blank is not a zero:
+# applying an unfilled colour would bill the whole maintained quantity as sold.
+sub update_counts {
+    my ($self, $c, $count_id, $posted) = @_;
+    my $schema = $self->_schema($c) or return { ok => 0, error => 'Database not available' };
+
+    my $count = eval {
+        $schema->resultset('Accounting::InventoryLocationCount')->find(
+            { 'me.id' => $count_id }, { prefetch => ['placement'] });
+    };
+    return { ok => 0, error => "Count #$count_id not found" } unless $count;
+    return { ok => 0, error => 'Count is not a draft' } unless ($count->status // '') eq 'draft';
+
+    my $pl = $count->placement;
+    my @colours = $pl ? $pl->colour_list : qw(blue yellow red green);
+    my $expected = $pl ? $pl->target_map : {};
+    $expected = expected_map($count->location->contents_description, \@colours)
+        if (!%$expected && $count->location);
+
+    $posted ||= {};
+    my %counts;
+    for my $colour (@colours) {
+        my $v = $posted->{$colour};
+        $v = '' unless defined $v;
+        $v =~ s/\s+//g;
+        return { ok => 0, error => "Enter a number for $colour. A blank is not zero." }
+            unless $v =~ /^\d{1,3}$/;
+        $counts{$colour} = $v + 0;
+    }
+
+    my $rows = build_lines(\%counts, $expected, \@colours);
+    my $err;
+    try {
+        $schema->txn_do(sub {
+            $count->update({
+                raw_text   => format_text(\%counts, \@colours),
+                updated_at => $self->_now,
+            });
+            $count->lines->delete;
+            for my $r (@$rows) {
+                $schema->resultset('Accounting::InventoryLocationCountLine')->create({
+                    count_id       => $count->id,
+                    item_id        => $count->item_id,
+                    colour         => $r->{colour},
+                    qty_expected   => $r->{qty_expected},
+                    qty_counted    => $r->{qty_counted},
+                    qty_delta      => $r->{qty_delta},
+                    filament_color => $r->{colour},
+                    sort_order     => $r->{sort_order},
+                });
+            }
+        });
+    }
+    catch { $err = $_ };
+    return { ok => 0, error => "Could not save the colour counts: $err" } if $err;
+
+    return { ok => 1, count_id => $count->id, raw_text => format_text(\%counts, \@colours), lines => $rows };
+}
+
+# The colour page for a consignment location. The colours come from the
+# placement, not from a photo read. An open draft is reused; otherwise a blank
+# draft is created so the numbers can be typed. A blank is not stored as zero.
+sub sheet_for_location {
+    my ($self, $c, %args) = @_;
+    my $schema = $self->_schema($c) or return { ok => 0, error => 'Database not available' };
+    my $site = $args{sitename} || $self->_request_site($c);
+    return { ok => 0, error => 'No site' } unless defined $site && $site =~ /\S/;
+    my $loc_id = $args{location_id};
+    return { ok => 0, error => 'No location' } unless defined $loc_id && $loc_id =~ /^\d+$/;
+
+    my $pl = eval {
+        $schema->resultset('Accounting::InventoryConsignmentPlacement')->search({
+            'me.sitename'    => $site,
+            'me.location_id' => $loc_id,
+            'me.status'      => 'active',
+        }, { order_by => 'me.id' })->first;
+    };
+    if ($@) {
+        $self->_log($c, 'error', "placement lookup failed: $@");
+        return { ok => 0, error => 'Could not load the consignment placement.' };
+    }
+    return { ok => 0, error => 'This location has no consignment placement.' } unless $pl;
+
+    my $count = eval {
+        $schema->resultset('Accounting::InventoryLocationCount')->search({
+            sitename     => $site,
+            placement_id => $pl->id,
+            status       => 'draft',
+        }, { order_by => { -desc => 'me.id' } })->first;
+    };
+    if ($@) {
+        $self->_log($c, 'error', "draft lookup failed: $@");
+        return { ok => 0, error => 'Could not load the open count.' };
+    }
+    unless ($count) {
+        my $made = $self->_blank_draft($c, $pl, $site);
+        return $made unless $made->{ok};
+        $count = $made->{count};
+    }
+
+    my @colours  = $pl->colour_list;
+    my $expected = $pl->target_map || {};
+    my $entered  = (($count->raw_text // '') =~ /\S/) ? 1 : 0;
+    my %counted;
+    if ($entered) {
+        for my $line ($count->lines->all) {
+            $counted{ $line->colour } = $line->qty_counted + 0;
+        }
+    }
+    my @rows;
+    for my $colour (@colours) {
+        push @rows, {
+            colour       => $colour,
+            qty_expected => ($expected->{$colour} // 0) + 0,
+            qty_counted  => $entered ? ($counted{$colour} // 0) : undef,
+        };
+    }
+    return {
+        ok            => 1,
+        placement_id  => $pl->id + 0,
+        location_id   => $pl->location_id + 0,
+        location_name => ($pl->location ? $pl->location->name : ''),
+        item_name     => ($pl->item ? $pl->item->name : ''),
+        item_id       => $pl->item_id + 0,
+        count_id      => $count->id + 0,
+        page_path     => '/Inventory/consignment/count/review/' . $count->id,
+        colours       => \@rows,
+    };
+}
+
+sub _blank_draft {
+    my ($self, $c, $pl, $site) = @_;
+    my $schema = $self->_schema($c) or return { ok => 0, error => 'Database not available' };
+    # Header only. Zero qty_counted lines look like a real count of zero.
+    # sheet_for_location builds colour rows from the placement when raw_text
+    # is blank; update_counts writes lines once the user types numbers.
+    my ($count, $err);
+    try {
+        $schema->txn_do(sub {
+            $count = $schema->resultset('Accounting::InventoryLocationCount')->create({
+                sitename     => $site || $pl->sitename,
+                placement_id => $pl->id,
+                location_id  => $pl->location_id,
+                partner_id   => $pl->partner_id,
+                item_id      => $pl->item_id,
+                source       => 'manual',
+                raw_text     => '',
+                status       => 'draft',
+                counted_by   => $self->_username($c),
+                counted_at   => $self->_now,
+                notes        => 'Opened from the app so each colour can be typed.',
+            });
+        });
+    }
+    catch { $err = $_ };
+    if ($err || !$count) {
+        $self->_log($c, 'error', "could not open a blank colour count: " . ($err // 'no row'));
+        return { ok => 0, error => 'Could not open the colour count.' };
+    }
+    return { ok => 1, count => $count };
+}
+
+# Typed numbers from the app. Apply only when the user ticked confirm.
+sub save_app_counts {
+    my ($self, $c, %args) = @_;
+    my $schema = $self->_schema($c) or return { ok => 0, error => 'Database not available' };
+    my $count = eval {
+        $schema->resultset('Accounting::InventoryLocationCount')->find($args{count_id});
+    };
+    return { ok => 0, error => 'Count not found' } unless $count;
+    if (defined $args{sitename} && $args{sitename} =~ /\S/
+        && ($count->sitename // '') ne $args{sitename}) {
+        return { ok => 0, error => 'Count is not on this site' };
+    }
+    if (defined $args{location_id} && $args{location_id} =~ /^\d+$/
+        && ($count->location_id + 0) != ($args{location_id} + 0)) {
+        return { ok => 0, error => 'Count is not for this container' };
+    }
+    my $posted = $args{counts};
+    return { ok => 0, error => 'Enter a number for each colour.' } unless ref $posted eq 'HASH';
+    my $saved = $self->update_counts($c, $count->id, $posted);
+    return $saved unless $saved->{ok};
+    return $saved unless $args{apply};
+    return { ok => 0, error => 'Tick that the numbers are correct before applying.' }
+        unless $args{confirm};
+    return $self->apply($c, $count->id);
+}
+
 # Abandon a draft and drop its photo.
 sub discard {
     my ($self, $c, $count_id) = @_;

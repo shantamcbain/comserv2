@@ -24,7 +24,7 @@
   <div class="content-container">
     <div class="app-section">
       <h2>Camera</h2>
-      <p>The picture below is the live stream. It does not start until you click Show in page, so opening this screen does not steal the camera. One viewer only — close VLC or another tab first. If the box stays black, press Start camera, then Show in page again.</p>
+      <p>The picture below is relayed by this app. The browser does not open the printer address. Click Show in page. One viewer only — close VLC first. Release camera frees the connection.</p>
       <div data-printer-flv data-flv-url="http://[% lan_host | html %]:18088/flv">
         <video controls muted playsinline></video>
         <p>

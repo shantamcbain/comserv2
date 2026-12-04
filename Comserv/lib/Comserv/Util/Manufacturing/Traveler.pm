@@ -1325,6 +1325,70 @@ sub get_customers_with_open_orders {
         }
     }
 
+    # Open replacement consignments are work the same way an order is. They
+    # were missing from this list, so a count that sold stock never showed a
+    # traveler for the item.
+    eval {
+        my $cs = $c->model('DBEncy')->resultset('Accounting::InventoryConsignment')->search(
+            {
+                sitename => $self->_sitename($c),
+                status   => { -not_in => [qw(settled cancelled canceled void)] },
+            },
+            { order_by => { -desc => 'me.id' }, prefetch => [ 'partner', { lines => 'item' } ] },
+        );
+        while (my $con = $cs->next) {
+            my $ref = $con->reference_number // '';
+            my $is_repl = $ref =~ /^REPL-/;
+            my @bits;
+            my $work = 0;
+            for my $line ($con->lines->all) {
+                my $item = eval { $line->item };
+                my $sold = 0 + ($line->quantity_sold // 0);
+                my $sent = 0 + ($line->quantity_sent // 0);
+                my $qty  = $sold > 0 ? $sold : ($is_repl ? $sent : 0);
+                next unless $qty > 0;
+                $work += $qty;
+                my $name = ($item && $item->name) || 'item';
+                my $sku  = ($item && $item->sku) ? ' (' . $item->sku . ')' : '';
+                push @bits, $qty . 'x ' . $name . $sku;
+            }
+            next unless $work > 0;
+            my $partner = eval { $con->partner->name } || 'Consignment';
+            my $cid = 'consignment-' . $con->id;
+            my $row = {
+                customer      => $partner,
+                order_id      => $cid,
+                order_date    => $self->_fmt_date($con->created_at),
+                items         => join('; ', @bits),
+                status        => $con->status || 'open',
+                scope_note    => $is_repl
+                    ? 'Replacement consignment — pull or print, then refill'
+                    : 'Consignment',
+                source        => 'consignment',
+                has_hdry      => 0,
+                link          => $c->uri_for('/Accounting/manufacturing/traveler_view', $cid),
+                print_link    => $c->uri_for('/Accounting/manufacturing/print', $cid),
+                customer_link => $c->uri_for('/Accounting/manufacturing/customer', uri_escape($partner)),
+            };
+            $by_customer{$partner} ||= {
+                customer      => $partner,
+                order_count   => 0,
+                open_orders   => [],
+                items_preview => [],
+                customer_link => $row->{customer_link},
+                latest_date   => $row->{order_date},
+            };
+            $by_customer{$partner}{order_count}++;
+            push @{ $by_customer{$partner}{open_orders} }, $row;
+            push @{ $by_customer{$partner}{items_preview} }, $row->{items}
+                if @{ $by_customer{$partner}{items_preview} } < 3;
+        }
+    };
+    if ($@) {
+        $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__,
+            'get_customers_with_open_orders', "consignment traveler list failed: $@");
+    }
+
     my @customers = map { $by_customer{$_} } sort {
         (lc($a) eq 'in-house') ? -1
       : (lc($b) eq 'in-house') ? 1
@@ -1444,6 +1508,12 @@ sub get_traveler_data {
         return $self->_traveler_for_item($c, 0 + $1);
     }
 
+    # Replacement batch from a consignment count. Must be resolved before the
+    # SKU/default fallback, or consignment-N opens the HDRY sheet instead.
+    if ($order_id =~ /^consignment-(\d+)$/i) {
+        return $self->_traveler_for_consignment($c, 0 + $1);
+    }
+
     # Numeric: prefer real customer order, else inventory item
     if ($order_id =~ /^\d+$/) {
         my $co = eval {
@@ -1471,6 +1541,135 @@ sub get_traveler_data {
 
     # Default in-house system
     return $self->_traveler_for_item($c, HDRY_SYSTEM_ID);
+}
+
+# Sheet for a consignment batch. A REPL- batch owes quantity_sent back to the
+# container (quantity_sold is still 0 until that batch itself sells). A normal
+# batch owes quantity_sold.
+sub _traveler_for_consignment {
+    my ($self, $c, $consignment_id) = @_;
+    my $unknown = {
+        order_id      => 'consignment-' . $consignment_id,
+        order_kind    => 'consignment',
+        customer_name => 'Unknown',
+        order_date    => '',
+        parent_sku    => '',
+        parent_name   => 'Consignment #' . $consignment_id,
+        notes         => "No consignment #$consignment_id.",
+        parts         => [],
+        modules       => [],
+        id            => $consignment_id,
+        bom_note      => '',
+    };
+
+    # Stash or session only. _sitename() falls back to 'default' and would
+    # match a default-site row when this session has no site.
+    my $site = $c->stash->{SiteName} || $c->session->{SiteName};
+    return $unknown unless defined $site && $site =~ /\A[A-Za-z0-9_. -]+\z/;
+
+    my $schema = eval { $c->model('DBEncy') };
+    # find() keeps only unique-key columns, so sitename in a find hash is
+    # dropped and the row loads by id alone. Scope the resultset first, then
+    # find by id+sitename, so both predicates are in the one query.
+    my $con = $schema && eval {
+        $schema->resultset('Accounting::InventoryConsignment')->search({
+            sitename => $site,
+        })->find({
+            id       => $consignment_id,
+            sitename => $site,
+        });
+    };
+    unless ($con) {
+        my $err = $@;
+        $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__,
+            '_traveler_for_consignment',
+            "consignment #$consignment_id not found for session site $site"
+            . ($err ? ": $err" : ''));
+        return $unknown;
+    }
+
+    my $ref     = $con->reference_number // '';
+    my $is_repl = $ref =~ /^REPL-/ ? 1 : 0;
+    my $is_fill = $ref =~ /^FILL-/ ? 1 : 0;
+    # REPL- and FILL- store the units still to place in quantity_sent. A normal
+    # delivery already sent those units, so only quantity_sold is still work.
+    my $owe_sent = $is_repl || $is_fill;
+    my $partner = eval { $con->partner->name } || 'Consignment';
+    my @leaves;
+    my @bits;
+    eval {
+        for my $line ($con->lines->all) {
+            my $item = eval { $line->item };
+            next unless $item;
+            my $sold = 0 + ($line->quantity_sold // 0);
+            my $sent = 0 + ($line->quantity_sent // 0);
+            my $qty  = $sold > 0 ? $sold : ($owe_sent ? $sent : 0);
+            next unless $qty > 0;
+            my $iid  = $item->id;
+            my $isku = $item->sku || '';
+            my $origin = eval { $item->item_origin } // '';
+            my $bom  = $self->_list_bom($c, $iid, $isku);
+            my $bl   = $bom->{lines} || [];
+            # A printed item's cost lines (kWh, machine hours) are not parts to
+            # pick or print. The item itself is the traveler line.
+            if ($origin eq '3d_printed' || !@$bl) {
+                push @leaves, {
+                    component_item_id => $iid,
+                    sku               => $isku,
+                    name              => $item->name || $isku,
+                    quantity          => $qty,
+                    item_origin       => $origin,
+                };
+            } else {
+                push @leaves, $self->_explode_to_leaves($c, $iid, $isku, $qty, {});
+            }
+            push @bits, sprintf('%sx %s (%s)', $qty, $item->name || '', $isku);
+        }
+    };
+    if ($@) {
+        $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__,
+            '_traveler_for_consignment', "consignment #$consignment_id lines failed: $@");
+    }
+
+    my @colours;
+    eval {
+        my $jobs = $schema->resultset('Printing3dJob')->search({
+            consignment_id => $con->id,
+            sitename       => $site,
+            status         => { -in => [qw(queued assigned printing)] },
+        });
+        while (my $j = $jobs->next) {
+            my $qty = $j->quantity || 1;
+            my $col = $j->filament_color || '';
+            push @colours, $col ? "$qty x $col" : "$qty";
+        }
+    };
+
+    my @merged = $self->_merge_leaves(@leaves);
+    my $parts  = $self->_parts_from_leaves($c, @merged);
+    my $colour_note = @colours ? (' Colours queued: ' . join(', ', @colours) . '.') : '';
+
+    return {
+        order_id      => 'consignment-' . $con->id,
+        order_kind    => 'consignment',
+        customer_name => $partner,
+        order_date    => $self->_fmt_date($con->created_at),
+        parent_sku    => $ref,
+        parent_name   => ($is_fill ? 'Fill consignment #' : $is_repl ? 'Replacement consignment #' : 'Consignment #') . $con->id,
+        notes         => join(' ', grep { $_ } (
+            $con->notes,
+            join(' | ', @bits),
+            $colour_note,
+        )) || 'Consignment traveler',
+        live_url      => '' . $c->uri_for('/Accounting/manufacturing/traveler_view', 'consignment-' . $con->id),
+        print_url     => '' . $c->uri_for('/Accounting/manufacturing/print', 'consignment-' . $con->id),
+        parts         => $parts,
+        modules       => $self->get_dryer_modules($c),
+        id            => $con->id,
+        bom_note      => ($is_repl || $is_fill)
+            ? 'Units still to put in the container. In the box means move stock; need print means queue it.'
+            : 'Sold quantity to replace. In the box means move stock; need print means queue it.',
+    };
 }
 
 sub _traveler_for_customer_order {
