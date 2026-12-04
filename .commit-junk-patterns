@@ -11,6 +11,20 @@
 *~
 *.orig
 
+# Credential-file backups and editor leftovers (also blocked by secret_guard
+# file-name rules). Covers db_config.json.backup.N and similar suffixes.
+db_config.json.*
+credentials.json.*
+auth.json.*
+# OPNsense API key file (todo #2856); real copy lives in ~/.comserv/secrets.
+opnsense.json
+*/opnsense.json
+*opnsense.json.*
+*opnsense.json~
+!*opnsense.json.example
+.env.*
+!.env.example
+
 # Runtime data written by the app
 Comserv/data/ai_usage_readings.jsonl
 Comserv/data/*_cache.json
