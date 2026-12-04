@@ -1,0 +1,523 @@
+[% META
+   title = "Comserv Library System Plan"
+   description = "App-wide library for books and other stored information, with feature-based access, Nextcloud storage, usage tags, and Comserv search. Informational, not medical advice."
+   roles = "admin,developer"
+   TemplateType = "Documentation"
+   category = "plans"
+   page_version = "0.03"
+   last_updated = "2026-12-03"
+   site_specific = "false"
+   project_id = "316"
+   project_code = "LIBRARY"
+%]
+[% PageVersion = 'Documentation/LibrarySystemPlan.tt,v 0.03 2026/12/03 grok-bot Exp shanta - decisions: live Nextcloud URL, admin-approve, CSC-only approvers, coding prompts' %]
+[% IF c.session.debug_mode == 1 %]
+    [% PageVersion %]
+[% END %]
+
+<div class="container">
+    [% INCLUDE 'admin/documentation/_doc_header.tt'
+        page_title   = 'Comserv Library System Plan'
+        site_name    = site_name
+        user_role    = user_role
+        last_updated = last_updated
+        page_name    = page_name
+        doc_project_id   = project_id
+        doc_project_code = project_code %]
+
+    <div id="toc" class="row doc-toc">
+        <div class="col-100">
+            <h2 class="doc-h2">Quick Navigation</h2>
+            <div class="doc-navrow">
+                <a href="#scope" class="doc-navlink">Scope</a>
+                <a href="#problem" class="doc-navlink">Problem</a>
+                <a href="#evidence" class="doc-navlink">Evidence</a>
+                <a href="#impact" class="doc-navlink">Impact</a>
+                <a href="#solution" class="doc-navlink">Solution</a>
+                <a href="#access" class="doc-navlink">Features access</a>
+                <a href="#sso" class="doc-navlink">Same credentials</a>
+                <a href="#folders" class="doc-navlink">Folder layout</a>
+                <a href="#context-chat" class="doc-navlink">Context Chat</a>
+                <a href="#comserv-builds" class="doc-navlink">What Comserv builds</a>
+                <a href="#storage" class="doc-navlink">Storage</a>
+                <a href="#git" class="doc-navlink">Git and versions</a>
+                <a href="#public-domain" class="doc-navlink">Public domain</a>
+                <a href="#copyright" class="doc-navlink">Copyright</a>
+                <a href="#reference" class="doc-navlink">McKinney reference</a>
+                <a href="#checklist" class="doc-navlink">Developer checklist</a>
+                <a href="#phases" class="doc-navlink">Phases</a>
+                <a href="#risk" class="doc-navlink">Risk / undo</a>
+                <a href="#decisions" class="doc-navlink">Decisions</a>
+                <a href="#prompts" class="doc-navlink">Coding prompts</a>
+                <a href="#open-questions" class="doc-navlink">Open questions</a>
+            </div>
+            <p class="doc-backtop"><a href="#toc">&#8593; Back to Top</a></p>
+        </div>
+    </div>
+
+    <div class="row">
+        <div class="col-100">
+            <h1 class="doc-h1">Comserv Library System Plan</h1>
+            <p class="doc-muted">Last updated 3 Dec 2026 (America/Vancouver) | Version 0.03 | Status: draft for review | Project
+                <a href="[% c.uri_for('/project/details') %]?project_id=316" class="doc-link">#316 LIBRARY</a>,
+                related to
+                <a href="[% c.uri_for('/project/details') %]?project_id=315" class="doc-link">#315 Self-hosted Nextcloud</a>
+                and
+                <a href="[% c.uri_for('/project/details') %]?project_id=317" class="doc-link">#317 Nextcloud host VM</a>.
+                Earlier title: HealthKitchen Book Library and Book Search Plan
+                (<a href="[% c.uri_for('/Documentation/HealthKitchenBookLibraryPlan') %]" class="doc-link">old URL</a> points here).
+            </p>
+            <p class="doc-info">The library is app-wide. It is not a HealthKitchen-only feature. HealthKitchen, Beemaster, ENCY, and other sites are consumers. Nextcloud server work is owned by the Cloud server bot (projects #315 and #317). This plan is informational; health answers that use library material are not medical advice. Nothing here authorizes copying, indexing, or sharing Dr. McKinney's books, or any other copyrighted book, beyond what Shanta has approved.</p>
+        </div>
+    </div>
+
+    <div class="row">
+        <div class="col-100">
+            <h2 id="decisions" class="doc-h2">Decisions (3 Dec 2026)</h2>
+            <p class="doc-body">Shanta, 8:21 AM PT:</p>
+            <ul class="doc-body">
+                <li>Calendar is already in the app as part of the <strong>planning</strong> add-on. It is not a separate catalog key, and it does not need to be added as one.</li>
+                <li>Nextcloud is running at <a href="https://cloud.computersystemconsulting.ca" class="doc-link">https://cloud.computersystemconsulting.ca</a>, and is available on the LAN at 192.168.1.16. Public <code class="doc-code">/status.php</code> on 3 Dec 2026 (unauthenticated) returned installed, not in maintenance, version <strong>34.0.6</strong> (internal 34.0.6.2). The unauthenticated capabilities document includes <code class="doc-code">app_api</code>, <code class="doc-code">calendar</code>, <code class="doc-code">bruteforce</code>, and <code class="doc-code">theming</code>. The apps list requires login, so installed apps such as Context Chat or <code class="doc-code">user_oidc</code> were not listed.</li>
+                <li>Library access is <strong>admin-approved</strong>, not self-serve.</li>
+                <li>Only CSC admins should have the ability to approve. The existing approve code already requires a CSC admin (<code class="doc-code">_is_csc_admin</code>). <code class="doc-code">_core_site_name</code> also allows the <em>target site</em> of an enable to be 3d or Shanta, not only CSC. That target-site list is a separate question; do not change that code until Shanta asks for it.</li>
+                <li>Whether the Proxmox host 192.168.1.2 has enough free memory for a 12 GB Context Chat VM is still open: BatchMode SSH from the workstation as root, shanta, and several other users was refused (publickey,password), and there is no Host entry for 192.168.1.2 in <code class="doc-code">~/.ssh/config</code>. A live reading is still needed (command in Open questions).</li>
+            </ul>
+            <p class="doc-backtop"><a href="#toc">&#8593; Back to Top</a></p>
+        </div>
+    </div>
+
+    <div class="row">
+        <div class="col-100">
+            <h2 id="scope" class="doc-h2">Scope</h2>
+            <p class="doc-body">The library is the application's store and reference layer for information the system holds as files: books, manuals, bee records, herb references, and similar documents. Every site can use it once the site or the member has the library feature. Examples:</p>
+            <ul class="doc-body">
+                <li>Beemaster tracks bee information and may store manuals, inspection notes, and references.</li>
+                <li>ENCY already has a reference system (citations and purchase links) and should be able to point at library passages.</li>
+                <li>HealthKitchen uses the same library to help tune a diet, citing book and page, with Shanta-only books kept out of other users' answers.</li>
+            </ul>
+            <p class="doc-body">The library feature is requested the same way a member requests other add-ons, such as planning (which already includes Calendar) or Beekeeping: through the features / add-ons system. A CSC admin approves. After approval, the app provisions what that person needs on Nextcloud (https://cloud.computersystemconsulting.ca), using the same Comserv account credentials.</p>
+            <p class="doc-backtop"><a href="#toc">&#8593; Back to Top</a></p>
+        </div>
+    </div>
+
+    <div class="row">
+        <div class="col-100">
+            <h2 id="problem" class="doc-h2">Problem</h2>
+            <p class="doc-body">Books and other reference files are scattered (Documents, Downloads, several places on the NFS share, and more than one Calibre library). New ones arrive in Documents or Downloads. Some are public domain. Some, including Dr. Neil McKinney's naturopathic oncology texts, are copyrighted and may be used only by Shanta until she has usage rights from Neil. If those files leak into answers or shares for other users, that is both a legal problem and a trust problem.</p>
+            <p class="doc-body">There is no shared catalog, no usage tag, and no library search hooked up to Comserv features. Training a new model on the files would copy wording into weights, cost a lot of computer time, and have to be redone when a file changes. A HealthKitchen-only design would also miss Beemaster, ENCY, and the rest of the app. Access cannot be a special case for one site; it has to use the same feature apply/approve path members already use, and the same login they already have.</p>
+            <p class="doc-backtop"><a href="#toc">&#8593; Back to Top</a></p>
+        </div>
+    </div>
+
+    <div class="row">
+        <div class="col-100">
+            <h2 id="evidence" class="doc-h2">Evidence</h2>
+            <p class="doc-body">Read-only inventory on 30 Nov 2026, and code review on 3 Dec 2026 (America/Vancouver):</p>
+            <ul class="doc-body">
+                <li>Two digital copies of Dr. McKinney's oncology book are in Documents: <code class="doc-code">NatOnc4.pdf</code> (file 29 Nov 2026; PDF created 1 Feb 2026) and <code class="doc-code">NatOnc4-sadptk-khu7ff.pdf</code> (file 27 Nov 2026; PDF created 30 May 2021). Both are 467 pages. PDF title is "Naturally There's Hope", author "Neil". The two files are not byte-identical. His site says the digital edition is updated from time to time.</li>
+                <li>The NFS share (192.168.1.175:/mnt/data, mounted at <code class="doc-code">~/nfs</code>) has about 276 PDF/EPUB/MOBI files within depth 7, mostly a Calibre brewing library at <code class="doc-code">~/nfs/WeaverBeck/3CD0-E37E/brew</code> (about 1.8 GB, has <code class="doc-code">metadata.db</code>). A second Calibre library on the same disk is 219 MB. Three other Calibre folders are stubs without metadata.db. Health and food titles include Preedy, Bamforth, Watkins (1997), Boukraa, Hutkins, and Katz. Many 1700s–1800s brewing books are likely public domain. The modern ones are copyrighted unless Shanta has rights.</li>
+                <li>Two empty git directories were started for sorting books and never used: <code class="doc-code">/home/shanta/comserv/Books</code> and <code class="doc-code">/home/shanta/nfs/comserv/Books</code> (initialized 10 Jun 2024, no commits, no remotes, no git-lfs or git-annex).</li>
+                <li>The workstation already has Ollama with <code class="doc-code">nomic-embed-text</code> and <code class="doc-code">qwen2.5vl:3b</code>/<code class="doc-code">7b</code>. Shared <code class="doc-code">ModelChains</code> must not be changed for one consumer. ENCY reference #36 is the 2010 McKinney edition; #40 is the Fourth Edition purchase citation.</li>
+                <li>The features / add-ons system already exists (see Access). Project
+                    <a href="[% c.uri_for('/project/details') %]?project_id=315" class="doc-link">#315</a>
+                    is the self-hosted Nextcloud service (Docker, data on NFS, not merged into Catalyst). Project
+                    <a href="[% c.uri_for('/project/details') %]?project_id=317" class="doc-link">#317</a>
+                    is the host VM at 192.168.1.16 (2 vCPU, 4 GB RAM, 16 GB disk, Ubuntu 24.04, data on NFS). Nextcloud is live at <a href="https://cloud.computersystemconsulting.ca" class="doc-link">https://cloud.computersystemconsulting.ca</a> (LAN 192.168.1.16). Public status on 3 Dec 2026: version 34.0.6, installed, not in maintenance. No Nextcloud or OIDC integration code was found in the healthkitchen worktree. A Comserv worktree named <code class="doc-code">nextcloud</code> is mapped to workstation port 4017; that is a Comserv branch, not the Nextcloud server.</li>
+            </ul>
+            <p class="doc-backtop"><a href="#toc">&#8593; Back to Top</a></p>
+        </div>
+    </div>
+
+    <div class="row">
+        <div class="col-100">
+            <h2 id="impact" class="doc-h2">Impact</h2>
+            <p class="doc-body">Without a tagged, feature-gated library, Comserv cannot safely use stored books and documents as a shared reference layer. HealthKitchen cannot tune a diet from the books; Beemaster cannot hang bee manuals and records off the same store; ENCY citations stay disconnected from the files. If McKinney material, or any other Shanta-only file, is indexed in the app git, sent to a paid service, or used to answer another user, rights are at risk. If versions are not kept, the two NatOnc4 files show how a later digital update can silently replace an earlier one. If access is invented only for HealthKitchen, other sites will be left out or will grow a second, inconsistent permission path.</p>
+            <p class="doc-backtop"><a href="#toc">&#8593; Back to Top</a></p>
+        </div>
+    </div>
+
+    <div class="row">
+        <div class="col-100">
+            <h2 id="solution" class="doc-h2">Solution</h2>
+            <p class="doc-body">Do not train a new model on the files, and do not make the library a HealthKitchen-only module. Use Nextcloud as the store and the reader front end (project #315; path on NFS still to be confirmed with Shanta). Control access with the existing features / add-ons system: the member applies, a CSC admin approves (library is not self-serve), and Comserv then provisions the Nextcloud user and the feature groups through the Nextcloud provisioning API. The same Comserv login is used, preferably by making Comserv an OpenID Connect provider and using the Nextcloud <code class="doc-code">user_oidc</code> app. On removal, deprovision or disable that Nextcloud access.</p>
+            <p class="doc-body">Files in Nextcloud sit in folders that match the usage tag. Comserv itself enforces those tags when it answers a question, cites book and page, and joins ENCY, recipes, and inventory. Context Chat is evaluated as a ready-made local RAG layer, or as a model to copy, before anything is installed. Nextcloud server work stays with the Cloud server bot.</p>
+            <p class="doc-backtop"><a href="#toc">&#8593; Back to Top</a></p>
+        </div>
+    </div>
+
+    <div class="row">
+        <div class="col-100">
+            <h2 id="access" class="doc-h2">Access via the features system</h2>
+            <p class="doc-body">Comserv already has a features / add-ons system. The library should use it, not a new permission path. How it works today:</p>
+            <ul class="doc-body">
+                <li>The built-in catalog lives in <code class="doc-code">Comserv::Controller::Admin::SiteModules::_default_addon_catalog</code> (and can be stored in the <code class="doc-code">system_modules</code> table). Current keys include beekeeping, planning, accounting, ency, healthkitchen, ecommerce, helpdesk, foraging, brew, membership, and 3d. Calendar is not a separate catalog key; it is already part of the planning add-on. The library should be added as a new catalog key, for example <code class="doc-code">library</code>.</li>
+                <li>Site enablement is the <code class="doc-code">site_modules</code> table (<code class="doc-code">sitename</code>, <code class="doc-code">module_name</code>, <code class="doc-code">enabled</code>, <code class="doc-code">min_role</code>). Admin routes: <code class="doc-code">/admin/site_modules</code>, toggle, set_min_role, edit_addon.</li>
+                <li>Subscribe is a request, not access. Hosting signup writes <code class="doc-code">requested_addons</code> on the hosting account. <code class="doc-code">/membership/addons</code> must not write <code class="doc-code">site_modules.enabled</code>. A CSC admin reviews <code class="doc-code">/admin/site_modules/approval_queue</code> and posts <code class="doc-code">/admin/site_modules/approve_addon</code>, which enables the module for a named site.</li>
+                <li>Who may approve is already limited to CSC admins (<code class="doc-code">_is_csc_admin</code>), which matches Shanta's decision. The same approve path only allows the <em>target site</em> of an enable to be 3d, CSC, or Shanta (<code class="doc-code">_core_site_name</code>). Beemaster, ENCY, and other sites are not in that target list. Whether that list should shrink to CSC only, or stay as it is, is a separate question. Do not change <code class="doc-code">_core_site_name</code> until Shanta asks. Per-user grants (<code class="doc-code">user_module_access</code> or <code class="doc-code">membership_service_access</code>) remain available without widening the core-site list.</li>
+                <li>Per-user overrides: <code class="doc-code">user_module_access</code> (<code class="doc-code">username</code>, <code class="doc-code">sitename</code>, <code class="doc-code">module_name</code>, <code class="doc-code">granted</code>, <code class="doc-code">granted_by</code>), via <code class="doc-code">/admin/site_modules/grant_user</code> and <code class="doc-code">revoke_user</code>.</li>
+                <li>Membership entitlement: <code class="doc-code">membership_service_access</code> (<code class="doc-code">user_id</code>, <code class="doc-code">site_id</code>, <code class="doc-code">service_name</code>, <code class="doc-code">granted_by</code> membership|manual|admin, <code class="doc-code">is_active</code>). <code class="doc-code">MembershipHelper::can_access</code> checks this first, then plan benefits, then legacy plan columns. Health Kitchen is the one add-on members may self-grant today (<code class="doc-code">/membership/enable_addon</code>). Library is admin-approved only; do not add it to the self-serve list.</li>
+            </ul>
+            <p class="doc-body">When library is approved (or later self-granted), Comserv should also call the Nextcloud provisioning API (OCS) to create or enable the person as a Nextcloud user and add them to the feature groups that match what they may see (for example a group per usage tag, plus a group for the feature itself). When the feature is removed or the membership ends, Comserv should deprovision or disable that Nextcloud user or drop them from those groups. The Cloud server bot owns the Nextcloud side of that API; Comserv owns the hook from approve/revoke.</p>
+            <p class="doc-backtop"><a href="#toc">&#8593; Back to Top</a></p>
+        </div>
+    </div>
+
+    <div class="row">
+        <div class="col-100">
+            <h2 id="sso" class="doc-h2">Same credentials</h2>
+            <p class="doc-body">The member should use the same Comserv (comserv2) account on Nextcloud. Recommended path: make Comserv an OpenID Connect provider, and install the official Nextcloud app <code class="doc-code">user_oidc</code> (<a href="https://apps.nextcloud.com/apps/user_oidc" class="doc-link">app store</a>; admin notes: <a href="https://docs.nextcloud.com/server/stable/admin_manual/configuration_user/user_auth_oidc.html" class="doc-link">OIDC authentication</a>). Comserv does not currently expose an OIDC discovery endpoint or token service in the healthkitchen worktree; that provider still has to be built. Nextcloud can auto-provision the user on first login, but this plan still wants an explicit provisioning call at approve time so groups and folder access exist before the first visit.</p>
+            <p class="doc-body">Alternative: sync a password (or a hash) from Comserv into Nextcloud. Downsides: two password stores; a reset in one place can leave the other stale; hash formats may not match; Nextcloud password policy can reject a valid Comserv password; there is no single sign-on session, so the person still logs in twice; a failed or delayed sync looks like a lockout. Use this only if OIDC is delayed, and treat it as temporary.</p>
+            <p class="doc-backtop"><a href="#toc">&#8593; Back to Top</a></p>
+        </div>
+    </div>
+
+    <div class="row">
+        <div class="col-100">
+            <h2 id="folders" class="doc-h2">Nextcloud folder and group layout</h2>
+            <p class="doc-body">Group folders (or equivalent Nextcloud group shares) should follow the usage tags, so Nextcloud's own ACLs and Comserv's tag filter stay aligned:</p>
+            <ul class="doc-body">
+                <li><code class="doc-code">public_domain/</code> — group for members who have the library feature. May be used in answers for any of those users, with book and page cited.</li>
+                <li><code class="doc-code">licensed/</code> — group for members whose grant includes licensed material. Still cite book and page; follow the licence terms.</li>
+                <li><code class="doc-code">shanta_only/</code> — Shanta (and later any person she explicitly names). Dr. McKinney's books stay here until usage rights are recorded. Must never feed another user's answer or be shared to a wider Nextcloud group.</li>
+            </ul>
+            <p class="doc-body">Unknown modern copyrighted files default to <code class="doc-code">shanta_only</code>. The exact Nextcloud root path on NFS is still to be confirmed with Shanta (earlier recommendation was <code class="doc-code">/mnt/data/books</code>, visible as <code class="doc-code">~/nfs/books</code>; that folder was not created). The Cloud server bot sets up the folders and groups on the server; Comserv keeps the tag metadata and enforces the same rules in search and answers.</p>
+            <p class="doc-backtop"><a href="#toc">&#8593; Back to Top</a></p>
+        </div>
+    </div>
+
+    <div class="row">
+        <div class="col-100">
+            <h2 id="context-chat" class="doc-h2">Context Chat evaluation</h2>
+            <p class="doc-body"><a href="https://docs.nextcloud.com/server/stable/admin_manual/ai/app_context_chat.html" class="doc-link">Context Chat</a> is Nextcloud's built-in assistant RAG: the PHP app <code class="doc-code">context_chat</code> plus the Python External App <code class="doc-code">context_chat_backend</code>. It indexes a user's files into a PostgreSQL/pgvector store, embeds them locally (llama.cpp by default), and answers through Nextcloud Assistant. Major and minor versions of the two apps must match. Official docs list a minimum Nextcloud 32, a deploy daemon, and a text-to-text provider. A CPU-only install is documented at about 12 GB of system RAM, with a dedicated machine recommended. The planned Nextcloud VM (#317) is 4 GB of RAM. That is likely too small to run Context Chat on the same VM as Nextcloud without a separate, larger host or a much smaller custom index.</p>
+            <p class="doc-body">Evaluate before installing:</p>
+            <ol class="doc-body">
+                <li>Does Context Chat honour Nextcloud group-folder permissions strictly enough that a <code class="doc-code">shanta_only</code> file cannot appear in another user's context? If not, do not use it against the Shanta-only folder.</li>
+                <li>Can it run on a machine other than the 4 GB VM, or is the RAM plan changed?</li>
+                <li>If it is not a fit, copy the pattern (local embeddings, permission-filtered retrieval) in Comserv, using workstation <code class="doc-code">nomic-embed-text</code>, and keep the index next to the store, not in the app git.</li>
+            </ol>
+            <p class="doc-body">The Cloud server bot owns any install or sizing decision on the Nextcloud host. Comserv still owns tag enforcement and citations in its own answers, even if Context Chat is used as a reader assistant inside Nextcloud.</p>
+            <p class="doc-backtop"><a href="#toc">&#8593; Back to Top</a></p>
+        </div>
+    </div>
+
+    <div class="row">
+        <div class="col-100">
+            <h2 id="comserv-builds" class="doc-h2">What Comserv builds itself</h2>
+            <p class="doc-body">Nextcloud holds and displays the files. Comserv still builds:</p>
+            <ul class="doc-body">
+                <li>The <code class="doc-code">library</code> catalog entry, apply/approve hooks (admin-approved, not self-serve), and the provisioning/deprovisioning calls.</li>
+                <li>The OIDC provider so Nextcloud can use the Comserv login (or a temporary password-sync fallback).</li>
+                <li>Usage-tag metadata and enforcement in every search and answer, including a second check that a Shanta-only passage was not used for another user.</li>
+                <li>Page citations (book title, edition, and page) on every answer that used a library passage.</li>
+                <li>Joins from those passages to ENCY records, recipes, and inventory, so a consumer like HealthKitchen or Beemaster can use the same store without owning it.</li>
+                <li>Consumer-specific routing stays in that consumer's code. Example: HealthKitchen may send a meal photo to local Qwen and a diet draft to a small general model, then flag replies that jump to drugs or procedures and skip food, rest, and movement. That is not a change to shared <code class="doc-code">ModelChains</code>.</li>
+            </ul>
+            <p class="doc-backtop"><a href="#toc">&#8593; Back to Top</a></p>
+        </div>
+    </div>
+
+    <div class="row">
+        <div class="col-100">
+            <h2 id="storage" class="doc-h2">Book storage</h2>
+            <p class="doc-body">The canonical store is Nextcloud, with the files on the NFS share, not on the workstation disk and not in the Comserv git tree. The exact Nextcloud/NFS path is still to be confirmed with Shanta. An earlier recommendation was <code class="doc-code">/mnt/data/books</code> (visible as <code class="doc-code">~/nfs/books</code>); that folder does not exist yet and this plan does not create it. Calibre can remain a cataloguing tool for ingest and metadata, but it is not the reader front end once Nextcloud is in place.</p>
+            <p class="doc-body">Recommended practices, unchanged except that the store is Nextcloud:</p>
+            <ul class="doc-body">
+                <li>Incoming folders for Documents and Downloads, so new files are ingested and tagged before they are searchable.</li>
+                <li>Deduplicate by file hash (SHA-256). Same hash means one catalog row, with a note of every location that still has a copy until extras are removed.</li>
+                <li>Keep editions and versions as separate records identified by edition, date, and hash. The two NatOnc4 PDFs are the working example: same title, different PDF dates (May 2021 and Feb 2026), not the same file.</li>
+                <li>A checksum manifest (hash, path, size, edition, tag) sits beside the library so a missing or changed file is obvious.</li>
+                <li>Existing Calibre libraries are merged only after a hash compare. Do not delete the old libraries until Shanta has checked the report. This plan does not move or merge anything yet.</li>
+            </ul>
+            <p class="doc-backtop"><a href="#toc">&#8593; Back to Top</a></p>
+        </div>
+    </div>
+
+    <div class="row">
+        <div class="col-100">
+            <h2 id="git" class="doc-h2">Git and versions</h2>
+            <p class="doc-body">Shanta thought git could store several books with the same name and keep each version. That part is true: git does keep every version of a same-name file. The problem is that large binary PDFs bloat a git repo forever, and git cannot usefully diff them. The empty Books repos show the idea was started, but no books were ever committed, which was fortunate.</p>
+            <p class="doc-body">Recommendation: do not reuse <code class="doc-code">/home/shanta/comserv/Books</code> or <code class="doc-code">/home/shanta/nfs/comserv/Books</code> as a plain git repo of PDFs. Leave those directories as they are until Shanta decides. For everyday versioning, use Nextcloud (and Calibre metadata) plus the checksum manifest. If git-style history is still wanted later, use git-annex or git-lfs so the repo stores pointers and the files themselves live outside git history. Book files still must not be committed to the Comserv application git.</p>
+            <p class="doc-backtop"><a href="#toc">&#8593; Back to Top</a></p>
+        </div>
+    </div>
+
+    <div class="row">
+        <div class="col-100">
+            <h2 id="public-domain" class="doc-h2">Public domain sources</h2>
+            <p class="doc-body">Public domain herbal, agricultural, and nutrition books can fill the shared side of the library. Official sites (verified 30 Nov 2026):</p>
+            <ul class="doc-body">
+                <li><a href="https://www.gutenberg.org/" class="doc-link">Project Gutenberg</a> — https://www.gutenberg.org/</li>
+                <li><a href="https://archive.org/" class="doc-link">Internet Archive</a> — https://archive.org/</li>
+                <li><a href="https://www.biodiversitylibrary.org/" class="doc-link">Biodiversity Heritage Library</a> — https://www.biodiversitylibrary.org/</li>
+            </ul>
+            <p class="doc-body">Each imported book still gets a usage tag after a rights check. "Old" is not automatically public domain. BHL also has some in-copyright works used by permission; tag those <code class="doc-code">licensed</code> or skip them if the licence does not cover this use. Nothing is downloaded in this plan.</p>
+            <p class="doc-backtop"><a href="#toc">&#8593; Back to Top</a></p>
+        </div>
+    </div>
+
+    <div class="row">
+        <div class="col-100">
+            <h2 id="copyright" class="doc-h2">Copyright and fair dealing</h2>
+            <p class="doc-body">This section is general information, not legal advice.</p>
+            <ul class="doc-body">
+                <li>Ideas and facts are not copyrighted. The wording of a book is.</li>
+                <li>In Canada, fair dealing allows short quoted passages for research, private study, education, criticism, or review, as long as the source is named and the amount is small.</li>
+                <li>Comserv may summarize what a book says in its own words, show a short quote, and give the book title and page number so a reader can buy or consult the book for the full text.</li>
+                <li>It must not show long passages or whole chapters to other users without permission (for McKinney's books, that permission is Neil's).</li>
+                <li>Shanta's own private use is broader than what can be offered to other users. A <code class="doc-code">shanta_only</code> tag, and a Nextcloud group that only she is in, is how the assistant and the file store keep that line.</li>
+            </ul>
+            <p class="doc-backtop"><a href="#toc">&#8593; Back to Top</a></p>
+        </div>
+    </div>
+
+    <div class="row">
+        <div class="col-100">
+            <h2 id="reference" class="doc-h2">McKinney reference</h2>
+            <p class="doc-body">The book is a naturopathic oncology text used by oncology students and practitioners. Official title: <strong>Naturopathic Oncology, Fourth Edition</strong> (also listed as <em>Naturopathic Oncology: An Encyclopedic Guide for Patients &amp; Physicians</em>). The digital file's PDF title is "Naturally There's Hope". Publisher: Liaison Press. ISBN (paperback): 9781926946153. Year of the fourth edition: 2020. Author: Dr. Neil McKinney, ND.</p>
+            <p class="doc-body">Official purchase page (his own site, digital edition): <a href="https://www.drneilmckinney.ca/product/naturopathic-oncology-fourth-edition" class="doc-link">https://www.drneilmckinney.ca/product/naturopathic-oncology-fourth-edition</a>. Canada print page: <a href="https://www.drneilmckinney.ca/product/naturopathic-oncology-print-canada-only/" class="doc-link">https://www.drneilmckinney.ca/product/naturopathic-oncology-print-canada-only/</a>.</p>
+            <p class="doc-body">ENCY <a href="[% c.uri_for('/ENCY/Reference', 36) %]" class="doc-link">reference #36</a> is the 2010 edition (ISBN 978-0-9865280-0-7). <a href="[% c.uri_for('/ENCY/Reference', 40) %]" class="doc-link">Reference #40</a> is the Fourth Edition, citation and purchase link only, no book content and no local file path. Tag remains <code class="doc-code">shanta_only</code> for answer generation and for the Nextcloud folder until rights are granted.</p>
+            <p class="doc-backtop"><a href="#toc">&#8593; Back to Top</a></p>
+        </div>
+    </div>
+
+    <div class="row">
+        <div class="col-100">
+            <h2 id="checklist" class="doc-h2">Developer checklist</h2>
+            <p class="doc-body">Bots and developers should not start coding against a HealthKitchen-only library. Use this list so work is not missed or done twice. Mark nothing Done until Shanta has verified it. No hand SQL or schema in a branch; any later table goes through Result classes and Schema Compare.</p>
+            <ol class="doc-body">
+                <li>Treat the library as app-wide. HealthKitchen, Beemaster, and ENCY are consumers.</li>
+                <li>Add a <code class="doc-code">library</code> entry to the add-on catalog and wire apply, approve, and revoke. Do not invent a second permission system. Library is admin-approved, not self-serve. Only CSC admins approve. Do not change <code class="doc-code">_core_site_name</code> in this work.</li>
+                <li>Extend or replace the core-site-only approve list (currently 3d, CSC, Shanta) so other sites can receive the feature if that is required.</li>
+                <li>On approve, provision the Nextcloud user and feature groups through the provisioning API; on removal, deprovision or disable. Coordinate with the Cloud server bot; do not configure the Nextcloud server from a random bot.</li>
+                <li>Build Comserv as an OIDC provider and point Nextcloud <code class="doc-code">user_oidc</code> at it. Do not start with password sync unless OIDC is delayed, and document that it is temporary.</li>
+                <li>Put files in Nextcloud folders that match <code class="doc-code">public_domain</code> / <code class="doc-code">licensed</code> / <code class="doc-code">shanta_only</code>. McKinney stays <code class="doc-code">shanta_only</code>.</li>
+                <li>Evaluate Context Chat before installing it, including RAM (the planned VM has 4 GB) and whether it can leak Shanta-only files. If it is not a fit, copy the pattern with local <code class="doc-code">nomic-embed-text</code>.</li>
+                <li>Keep book files out of the Comserv git repo and off paid indexers. Do not reuse the empty Books git directories as a plain git of PDFs.</li>
+                <li>Comserv still enforces usage tags, cites book and page, and joins ENCY, recipes, and inventory. Consumer-specific prompts stay in that consumer's code.</li>
+                <li>Health content stays informational, not medical advice. Do not move, copy, or index books until Shanta agrees the path and has seen a hash report.</li>
+            </ol>
+            <p class="doc-backtop"><a href="#toc">&#8593; Back to Top</a></p>
+        </div>
+    </div>
+
+    <div class="row">
+        <div class="col-100">
+            <h2 id="phases" class="doc-h2">Phases</h2>
+            <p class="doc-body">Work is tracked on project
+                <a href="[% c.uri_for('/project/details') %]?project_id=316" class="doc-link">#316 LIBRARY</a>.
+                Nextcloud server and VM work stays on
+                <a href="[% c.uri_for('/project/details') %]?project_id=315" class="doc-link">#315</a>
+                and
+                <a href="[% c.uri_for('/project/details') %]?project_id=317" class="doc-link">#317</a>
+                and is owned by the Cloud server bot.</p>
+            <ol class="doc-body">
+                <li>Write and review this app-wide plan (this page). Todo <a href="[% c.uri_for('/todo/details') %]?record_id=2865" class="doc-link">#2865</a>.</li>
+                <li>Features-system access and Nextcloud provisioning/deprovisioning hooks. Todo <a href="[% c.uri_for('/todo/details') %]?record_id=2906" class="doc-link">#2906</a>.</li>
+                <li>OIDC single sign-on: Comserv as provider, Nextcloud <code class="doc-code">user_oidc</code>. Todo <a href="[% c.uri_for('/todo/details') %]?record_id=2907" class="doc-link">#2907</a>. Cloud server bot does the Nextcloud app install.</li>
+                <li>Nextcloud folder and group layout for the three usage tags. Todo <a href="[% c.uri_for('/todo/details') %]?record_id=2908" class="doc-link">#2908</a>. Cloud server bot does the server folders; Comserv holds the tags.</li>
+                <li>Context Chat evaluation (fit, RAM, permissions). Todo <a href="[% c.uri_for('/todo/details') %]?record_id=2909" class="doc-link">#2909</a>. Cloud server bot owns any install.</li>
+                <li>Book library storage and dedupe on the agreed Nextcloud/NFS path. Todo <a href="[% c.uri_for('/todo/details') %]?record_id=2866" class="doc-link">#2866</a>.</li>
+                <li>Usage tags for every ingested file. Todo <a href="[% c.uri_for('/todo/details') %]?record_id=2867" class="doc-link">#2867</a>.</li>
+                <li>Local or Comserv book index and search, with citations. Todo <a href="[% c.uri_for('/todo/details') %]?record_id=2868" class="doc-link">#2868</a>.</li>
+                <li>HealthKitchen diet assistant routing, as a consumer of the library, not its owner. Todo <a href="[% c.uri_for('/todo/details') %]?record_id=2869" class="doc-link">#2869</a>.</li>
+                <li>Public domain book sourcing. Todo <a href="[% c.uri_for('/todo/details') %]?record_id=2870" class="doc-link">#2870</a>.</li>
+                <li>McKinney Fourth Edition reference (ENCY <a href="[% c.uri_for('/ENCY/Reference', 40) %]" class="doc-link">#40</a>). Todo <a href="[% c.uri_for('/todo/details') %]?record_id=2871" class="doc-link">#2871</a>; leave open until Shanta verifies.</li>
+            </ol>
+            <p class="doc-backtop"><a href="#toc">&#8593; Back to Top</a></p>
+        </div>
+    </div>
+
+    <div class="row">
+        <div class="col-100">
+            <h2 id="risk" class="doc-h2">Risk / undo</h2>
+            <ul class="doc-body">
+                <li><strong>Rights leak.</strong> A Shanta-only book could be used for another user if tags, Nextcloud groups, or Context Chat filters fail. Undo: stop the assistant, fix the filter, and review citation logs. Mitigation: default unknown books to shanta_only; never put book files in git or on a paid indexer; do not enable Context Chat on the Shanta-only folder until the evaluation says it is safe.</li>
+                <li><strong>Accidental merge or delete.</strong> Deduping could drop a real edition. Undo: keep the old Calibre libraries until Shanta accepts a hash report; never delete in the first pass.</li>
+                <li><strong>Git bloat if someone commits PDFs.</strong> Undo is painful (history rewrite). Mitigation: do not reuse the empty Books git repos for binaries; keep a manifest instead.</li>
+                <li><strong>Split-brain logins.</strong> Password sync can leave a stale password or two logins. Undo: disable the sync and require OIDC. Mitigation: prefer OIDC from the start.</li>
+                <li><strong>Overloading the Nextcloud VM.</strong> Context Chat's documented CPU RAM need is larger than the planned 4 GB VM. Undo: do not install it there; run the backend elsewhere or copy the pattern in Comserv.</li>
+                <li><strong>Schema or app-chain changes.</strong> This work must not edit shared ModelChains or add schema by hand. If a table is needed later, use Result classes and Schema Compare, with a way to drop the unused objects.</li>
+                <li><strong>Medical overreach</strong> in HealthKitchen answers. Mitigation: informational wording, food/rest/movement first, second check, and no auto-authoritative medical claims.</li>
+                <li><strong>Nextcloud service risk</strong> is described on project #315 (another service to update, monitor, and back up). Undo there is to stop the containers and remove the hostname, one change at a time.</li>
+            </ul>
+            <p class="doc-body">See also:
+                <a href="[% c.uri_for('/Documentation/HealthKitchenPlan') %]" class="doc-link">Health Kitchen Plan</a>,
+                <a href="[% c.uri_for('/project/details') %]?project_id=315" class="doc-link">#315 Nextcloud</a>,
+                <a href="[% c.uri_for('/project/details') %]?project_id=301" class="doc-link">#301 HK-KNOWLEDGE</a>.
+            </p>
+            <p class="doc-backtop"><a href="#toc">&#8593; Back to Top</a></p>
+        </div>
+    </div>
+
+    <div class="row">
+        <div class="col-100">
+            <h2 id="prompts" class="doc-h2">Coding prompts</h2>
+            <p class="doc-body">Ready-to-paste prompts for Hermes or the Comserv AI editor, one per todo. They are also stored on todos #2906, #2907, and #2908. Use the healthkitchen worktree unless you are already on the nextcloud worktree. Do not create a new branch. Do not restart ports. Log work on the todo and do not mark it Done until Shanta verifies.</p>
+            <h3 class="doc-h3">Todo #2906 — Features-system access and Nextcloud provisioning</h3>
+            <p class="doc-muted">Copy the text below into Hermes or the AI editor.</p>
+            <textarea class="doc-code" rows="28" readonly="readonly" style="width:100%;font-family:monospace;font-size:0.9em">TODO #2906 — Library add-on key plus Nextcloud provisioning on approve/revoke
+
+Worktree and branch
+- Preferred for this work: /home/shanta/.comserv/worktrees/healthkitchen/Comserv/Comserv
+  Branch: healthkitchen. Log todos and review the plan on dev port :4015 (Shanta starts that port; do not restart or repoint ports).
+- Alternative (do not create a new branch): the existing nextcloud worktree is /home/shanta/.comserv/worktrees/nextcloud/Comserv, branch nextcloud, port 4017. Use it only if you are already working there for Nextcloud integration. Do not switch a running port to a different branch.
+- Leave all edits uncommitted. No git writes of any kind (no commit, merge, push, stash, or checkout).
+
+Goal
+Add a `library` key to the existing features / add-ons catalog and hook Nextcloud user and group provisioning to approve and revoke. Library access is admin-approved, not self-serve. Only CSC admins may approve (this is already what _is_csc_admin enforces). Do not change _core_site_name (it currently also allows target sites 3d and Shanta); that is a separate question and is out of scope for this todo. After a CSC admin approves library for a user or for the CSC site, Comserv must create or enable that person as a Nextcloud user and add them to the feature groups through the official Nextcloud OCS provisioning API. On revoke or disable, deprovision or disable that access. Nextcloud is live at https://cloud.computersystemconsulting.ca (LAN 192.168.1.16). Server-side Nextcloud configuration is owned by the Cloud server bot (projects #315 and #317); this todo is Comserv-side hooks only.
+
+Read these files first
+- lib/Comserv/Controller/Admin/SiteModules.pm — _default_addon_catalog, approve_addon, _is_csc_admin, _core_site_name, _pending_addon_requests, grant_user, revoke_user
+- lib/Comserv/Controller/Membership.pm — addons, enable_addon, disable_addon, hosting_signup (requested_addons)
+- lib/Comserv/Util/MembershipHelper.pm — can_access
+- lib/Comserv/Model/Schema/Ency/Result/SiteModule.pm
+- lib/Comserv/Model/Schema/Ency/Result/SystemModule.pm
+- lib/Comserv/Model/Schema/Ency/Result/UserModuleAccess.pm
+- lib/Comserv/Model/Schema/Ency/Result/MembershipServiceAccess.pm
+- lib/Comserv/Model/Schema/Ency/Result/Accounting/HostingAccount.pm (requested_addons)
+- root/membership/Addons.tt
+- root/admin/site_modules/edit_addon.tt
+- root/Documentation/LibrarySystemPlan.tt (plan v0.03+, decisions and this prompt)
+
+Rules
+- No git writes. Leave changes uncommitted.
+- No SQL and no one-off DB scripts. If a table or column is needed, add it only as a DBIx::Class Result class and stop for Schema Compare (Shanta clicks). Prefer reusing site_modules, system_modules, user_module_access, and membership_service_access.
+- Idempotent seed in code only: add `library` to _default_addon_catalog (and update_or_create a SystemModule row from that catalog if that pattern already exists). Do not hand-insert rows.
+- No secrets in code or git. Nextcloud provision credentials and the base URL come from environment or a config file outside git. The public URL is https://cloud.computersystemconsulting.ca.
+- Keep new modules small and focused (for example a Nextcloud provisioning client used by approve/revoke).
+- Do not add library to MEMBER_SELF_SERVE_ADDON. It is admin-approved only.
+- Do not move, copy, or index book files.
+- Health or diet answers that later use library material stay informational, not medical advice (no need to add a disclaimer on a provision API itself).
+- Log work on todo #2906: POST /todo/open_log and /todo/close_log on :4015 with actor and notes. Do not call done_with_log until Shanta verifies.
+
+Implement
+1. Add catalog key `library` (name such as &quot;Library&quot;, owner CSC, short description that it is the app-wide file library, route something like /library or a documentation/status page if no controller exists yet).
+2. Members request it the same way as other add-ons (requested_addons / approval queue). CSC admin approves via the existing approve path. Do not enable it from /membership/enable_addon.
+3. On approve (and on an explicit per-user grant of library), call the Nextcloud OCS provisioning API to create or enable the user if needed and add them to the library feature groups (at least a library group; tag groups public_domain / licensed / shanta_only may be added or left to #2908 — if you only add the feature group here, say so).
+4. On revoke, disable, or membership removal of library, remove them from those groups and disable or deprovision the Nextcloud account only if library was the reason it existed; do not delete an account that is still needed for other reasons.
+5. Calls must be idempotent (safe to retry). Log success and failure without recording secrets or passwords.
+6. If the Nextcloud API is unreachable, the Comserv approve should still be recorded and the provision failure must be visible to the admin so it can be retried.
+
+Acceptance tests
+- The library add-on appears in the catalog / add-ons UI.
+- A non-admin cannot enable library for themselves (enable_addon rejects it).
+- A CSC admin can approve a library request using the existing approval queue.
+- Approving a test or dry-run path does not write secrets into the repo or logs.
+- Provision and deprovision are idempotent; a second approve does not error as a duplicate.
+- _core_site_name and _is_csc_admin are not &quot;cleaned up&quot; or broadened in this change.
+- Report: files changed, how to configure the Nextcloud provision credentials (env/config outside git), how to retry a failed provision, and any Schema Compare Shanta must click. Leave work uncommitted. Leave #2906 in progress, not Done.</textarea>
+            <h3 class="doc-h3">Todo #2907 — OIDC single sign-on (Comserv as provider)</h3>
+            <p class="doc-muted">Copy the text below into Hermes or the AI editor.</p>
+            <textarea class="doc-code" rows="28" readonly="readonly" style="width:100%;font-family:monospace;font-size:0.9em">TODO #2907 — Comserv as an OIDC provider for Nextcloud user_oidc
+
+Worktree and branch
+- Preferred for this work: /home/shanta/.comserv/worktrees/healthkitchen/Comserv/Comserv
+  Branch: healthkitchen. Log todos and review the plan on dev port :4015 (Shanta starts that port; do not restart or repoint ports).
+- Alternative (do not create a new branch): /home/shanta/.comserv/worktrees/nextcloud/Comserv, branch nextcloud, port 4017, only if you are already working there. Do not switch a running port to a different branch.
+- Leave all edits uncommitted. No git writes of any kind (no commit, merge, push, stash, or checkout).
+
+Goal
+Members must use the same Comserv (comserv2) account on Nextcloud. Build Comserv as an OpenID Connect provider so the official Nextcloud app user_oidc can authenticate against it. Nextcloud is live at https://cloud.computersystemconsulting.ca (LAN 192.168.1.16). Installing and configuring user_oidc on the Nextcloud server is owned by the Cloud server bot (projects #315 and #317). This todo is the Comserv provider: discovery, authorization, token, and user-info endpoints, plus a safe way to register the Nextcloud client (client id and secret stored outside git). Password sync is not the solution; do not implement password sync in this todo.
+
+Read these files first
+- root/Documentation/LibrarySystemPlan.tt (plan v0.03+, SSO section and this prompt)
+- lib/Comserv/Controller/ for existing login and session handling (User login, session username / user_id / email)
+- lib/Comserv/Model/Schema/Ency/Result/User.pm (or the current user result) for username and email attributes
+- Confirm there is no existing OpenID discovery or token controller in this tree (earlier review found none; Payment.pm OAuth is PayPal, not an IdP)
+- How this app already reads secrets from env or a config path outside git (follow that pattern; do not invent a new secrets file in the repo)
+
+Official references (public)
+- https://apps.nextcloud.com/apps/user_oidc
+- https://docs.nextcloud.com/server/stable/admin_manual/configuration_user/user_auth_oidc.html
+- https://github.com/nextcloud/user_oidc
+
+Rules
+- No git writes. Leave changes uncommitted.
+- No SQL and no one-off DB scripts. If a table is required (clients, auth codes, refresh tokens), add Result classes only and stop for Schema Compare (Shanta clicks). Keep the first version as small as possible.
+- No secrets in code or git. OIDC client secret, signing keys, and issuer URL come from environment or a config file outside git. Do not commit private keys.
+- Small, focused modules (for example Comserv::Controller::OIDC plus a small utility). Follow existing controller/routing style.
+- Issuer and redirect URLs must be configurable. Nextcloud&#x27;s user_oidc will need the discovery URL (typically /.well-known/openid-configuration) and a redirect URI on https://cloud.computersystemconsulting.ca (the exact user_oidc callback path is in its docs).
+- Scope should support at least openid email profile, with a stable subject (prefer the Comserv username or user id, documented clearly).
+- Informational, not medical advice, does not apply to the OIDC endpoints themselves.
+- Log work on todo #2907: POST /todo/open_log and /todo/close_log on :4015. Do not call done_with_log until Shanta verifies.
+
+Implement
+1. Serve OpenID discovery at a well-known URL, plus authorization, token, JWKS, and userinfo endpoints sufficient for user_oidc.
+2. Authorization must require an existing Comserv login (or present the existing login and then continue). Do not create a second password.
+3. Provide a documented way for an admin (or the Cloud server bot) to register the Nextcloud client: client id, client secret, redirect URI. Store the secret outside git.
+4. Document the exact discovery URL, issuer, and claims mapping so user_oidc can be configured without guesswork.
+5. Do not install or log into Nextcloud yourself; hand the discovery URL and registration steps to the Cloud server bot / Shanta.
+
+Acceptance tests
+- GET /.well-known/openid-configuration (or the documented path) returns a JSON document with issuer, authorization_endpoint, token_endpoint, jwks_uri, userinfo_endpoint, and supported scopes.
+- An unauthenticated authorization request is sent to Comserv login and can return to the authorize step after login.
+- Client secret and signing keys never appear in the git tree or in ordinary application logs.
+- user_oidc&#x27;s required scopes and a documented subject claim are present.
+- Report: files changed, the discovery URL on :4015 and how it will look in production, which env/config keys must be set, and any Schema Compare Shanta must click. Leave work uncommitted. Leave #2907 in progress, not Done. Include a short handoff note for the Cloud server bot to point user_oidc at Comserv (no secrets in that note).</textarea>
+            <h3 class="doc-h3">Todo #2908 — Nextcloud group and folder layout (Comserv-side)</h3>
+            <p class="doc-muted">Copy the text below into Hermes or the AI editor.</p>
+            <textarea class="doc-code" rows="28" readonly="readonly" style="width:100%;font-family:monospace;font-size:0.9em">TODO #2908 — Nextcloud group and folder layout (Comserv-side)
+
+Worktree and branch
+- Preferred for this work: /home/shanta/.comserv/worktrees/healthkitchen/Comserv/Comserv
+  Branch: healthkitchen. Log todos and review the plan on dev port :4015 (Shanta starts that port; do not restart or repoint ports).
+- Alternative (do not create a new branch): /home/shanta/.comserv/worktrees/nextcloud/Comserv, branch nextcloud, port 4017, only if you are already working there. Do not switch a running port to a different branch.
+- Leave all edits uncommitted. No git writes of any kind (no commit, merge, push, stash, or checkout).
+
+Goal
+Define, in Comserv, the Nextcloud group and folder layout that matches the usage tags, and any idempotent code needed to keep Comserv&#x27;s tags aligned with those groups. The Cloud server bot owns creating the actual Group Folders (or equivalent) on the Nextcloud server (projects #315 and #317). This todo is the Comserv-side config, naming, and mapping. Do not move, copy, or index any book files. Do not change the Nextcloud server by hand unless you are only calling a documented, idempotent provisioning/group API already introduced in #2906, and even then do not upload or relocate books.
+
+Nextcloud is live at https://cloud.computersystemconsulting.ca (LAN 192.168.1.16). The exact NFS path under Nextcloud is still to be confirmed with Shanta (earlier idea: /mnt/data/books).
+
+Required layout
+- public_domain/ — Nextcloud group for members who have the library feature. May be used in answers for those users, with book and page cited.
+- licensed/ — group for members whose grant includes licensed material. Still cite book and page; follow the licence.
+- shanta_only/ — Shanta only (and later anyone she explicitly names). Dr. McKinney&#x27;s books stay here until usage rights are recorded. Must never feed another user&#x27;s answer or be shared to a wider group.
+- Unknown modern copyrighted files default to shanta_only.
+
+Read these files first
+- root/Documentation/LibrarySystemPlan.tt (folder layout, usage tags, copyright/fair dealing, this prompt)
+- Whatever Nextcloud provisioning client or config #2906 added, if it is already in the tree
+- lib/Comserv/Util/MembershipHelper.pm and SiteModules/Membership grant paths, so group membership can follow a library grant
+- ENCY reference #40 is the McKinney Fourth Edition citation only; do not attach a local file path
+
+Rules
+- No git writes. Leave changes uncommitted.
+- No SQL and no one-off DB scripts. If a table is needed for tag or folder metadata, add a Result class only and stop for Schema Compare (Shanta clicks).
+- Idempotent seed in code: constants or a small config module for group names, folder names, and tag keys (public_domain, licensed, shanta_only). Do not hard-code secrets. Nextcloud URL and credentials come from environment or config outside git.
+- Do not move, copy, delete, or index book files, including the NatOnc4 PDFs.
+- Keep files small and focused.
+- Health content that later cites these folders stays informational, not medical advice. McKinney material stays shanta_only.
+- Log work on todo #2908: POST /todo/open_log and /todo/close_log on :4015. Do not call done_with_log until Shanta verifies.
+
+Implement
+1. A single Comserv source of truth for the three tags, the Nextcloud group names, and the folder names (so #2906 provisioning and later search can share it).
+2. Mapping rules: a user with the library feature gets the public_domain group; licensed and shanta_only are never granted by a normal library approve (shanta_only is Shanta, or an explicit named grant). Document that clearly.
+3. If #2906&#x27;s provision client is available, optionally ensure the three groups exist (idempotent create-if-missing). Do not create folders full of files. Do not assign Shanta-only access to anyone else.
+4. Leave a short handoff note in the plan or the todo notes for the Cloud server bot: the three folder names to create as Group Folders, and that the NFS path is still to be confirmed with Shanta.
+
+Acceptance tests
+- Group and folder names are defined in one place and match public_domain, licensed, and shanta_only.
+- A normal library approve would only map to the public_domain group, not shanta_only.
+- No book files were moved or uploaded.
+- No secrets are in the repo.
+- Report: files changed, the exact group and folder names, any Schema Compare Shanta must click, and the handoff text for the Cloud server bot. Leave work uncommitted. Leave #2908 in progress, not Done.</textarea>
+            <p class="doc-backtop"><a href="#toc">&#8593; Back to Top</a></p>
+        </div>
+    </div>
+
+    <div class="row">
+        <div class="col-100">
+            <h2 id="open-questions" class="doc-h2">Open questions</h2>
+            <ul class="doc-body">
+                <li>Confirm the Nextcloud/NFS path (earlier idea: <code class="doc-code">/mnt/data/books</code>).</li>
+                <li>Whether <code class="doc-code">_core_site_name</code> should be narrowed to CSC only (it also allows 3d and Shanta as enable targets). No code change until that is decided.</li>
+                <li>Does the Proxmox host 192.168.1.2 have enough free memory for a 12 GB Context Chat VM or a resize? A live reading is still needed. From the workstation, BatchMode SSH was refused. Please run, with the account and key you use for proxmox720, this read-only command and send the output:
+                    <pre class="doc-code">ssh -o BatchMode=yes -o ConnectTimeout=5 root@192.168.1.2 'echo "=== free -g ==="; free -g; echo "=== free -h ==="; free -h; echo "=== pvesh nodes ==="; pvesh get /nodes --output-format json'</pre>
+                    If root is not the usual user, change the user name only. Do not change anything on the host.</li>
+                <li>If Context Chat does not fit on 192.168.1.2 or on the 4 GB Nextcloud VM, should the backend run elsewhere, or should Comserv copy the pattern locally with <code class="doc-code">nomic-embed-text</code>?</li>
+            </ul>
+            <p class="doc-backtop"><a href="#toc">&#8593; Back to Top</a></p>
+        </div>
+    </div>
+</div>
