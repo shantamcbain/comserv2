@@ -211,6 +211,17 @@ sub format_file_block {
     return "[FILE: $path]$note\n```\n$body\n```\n[/FILE]";
 }
 
+# Shared with the editor agent prompts in Model::AI2::Chat (todo #2924, E3):
+# the editor routes each fenced block to the file named on its fence line.
+sub block_label_rule {
+    return "LABEL EVERY CODE BLOCK with the repo-relative path of the file it is for, in the fence line (```perl lib/Comserv/Controller/AI2.pm) or on a line \"File: lib/Comserv/Controller/AI2.pm\" directly above the block. To CHANGE AN EXISTING FILE of more than about 150 lines (or one you were not shown whole), give SEARCH/REPLACE hunks instead of the whole file: inside a block labelled with that file's path write <<<<<<< SEARCH, then the exact current lines to change copied unchanged (enough lines that they match only once), then =======, then the new lines, then >>>>>>> REPLACE (several hunks may share one block; a hunk is whole lines). For a NEW file, or an existing file under about 150 lines, give the whole file once, holding its COMPLETE new contents. Never use '...' or a comment to skip lines. A block with no path is NOT applied when the reply has more than one block. Put shell commands in ```bash blocks, never in a file block.";
+}
+
+# E7: the editor must not write code that turns certificate checking off.
+sub tls_rule {
+    return "Never disable TLS/SSL certificate or hostname verification in code you write (no verify_hostname => 0, SSL_verify_mode => 0 / SSL_VERIFY_NONE, curl -k, verify=False, rejectUnauthorized: false); if a certificate error blocks you, say so instead.";
+}
+
 sub editor_contract {
     return join("\n",
         "You can READ Comserv application source. The open editor buffer is a [FILE:] block when present.",
@@ -219,7 +230,7 @@ sub editor_contract {
         "Optional line slice: [READ_FILE: lib/Comserv/Controller/AI2.pm:100-200]",
         "Only lib/, root/, sql/, script/, t/ — never .env, secrets, or credentials.",
         "For git (investigator mode): include [GIT: recent commits] or [GIT: diff HEAD~1] in your thinking; server will attach safe output.",
-        "After files load, answer from the code. Put suggested edits in one fenced code block so Approve can apply them.",
+        "After files load, answer from the code. " . block_label_rule() . " " . tls_rule(),
     );
 }
 

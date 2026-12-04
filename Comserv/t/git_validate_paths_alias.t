@@ -105,4 +105,20 @@ my $rem = $self->_validate_paths($c, ['data/ai_trials/particle_1.state.json']);
 is($rem->{alias_prefix}, '', 'no alias for an SSH target');
 is(scalar @{ $rem->{invalid} }, 1, 'SSH target keeps strict root-relative validation');
 
+# --- rename display string from porcelain ---------------------------------
+$PORCELAIN .= "R  Comserv/root/static/config/agents.json -> Comserv/config/agents.json\n";
+$self->{_git_service} = FakeGitService->new(repo => $repo);
+my $ren = $self->_validate_paths($c, [
+    'Comserv/root/static/config/agents.json -> Comserv/config/agents.json',
+    'Comserv/config/agents.json',
+]);
+is_deeply($ren->{invalid}, [], 'rename arrow form is not rejected')
+    or diag('invalid: ' . join(', ', @{ $ren->{invalid} }));
+is_deeply($ren->{valid}, [
+    'Comserv/config/agents.json',
+    'Comserv/config/agents.json',
+], 'rename form is rewritten to the destination');
+my $fake = $self->_validate_paths($c, ['missing/old.json -> missing/new.json']);
+is(scalar @{ $fake->{invalid} }, 1, 'arrow form whose destination is not dirty is rejected');
+
 done_testing();

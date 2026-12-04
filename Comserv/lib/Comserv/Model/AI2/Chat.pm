@@ -11,6 +11,7 @@ use Comserv::Model::AI::ConversationScope qw(is_guest_session ensure_guest_sessi
 
 use Comserv::Util::Logging;
 use Comserv::Util::ModelCatalog;
+use Comserv::Util::AI::PageAccess;
 
 extends 'Catalyst::Model';
 
@@ -77,13 +78,38 @@ sub build_role_prompt {
     return "You are the Comserv AI assistant. Help the user navigate the site, "
          . "fill in forms, and answer questions about Comserv services. Be "
          . "concise, friendly, and practical. Do not expose internal admin "
-         . "details.";
+         . "details. NEVER name, link, describe or confirm the existence of any "
+         . "admin, developer, git, AI-editor or other staff-only page, tool or "
+         . "URL, and never say a staff-only page needs admin access. If asked to "
+         . "open or list such a page, reply only: \""
+         . Comserv::Util::AI::PageAccess->neutral_reply . "\"";
 }
 
 # Agent-specific prompts (reused verbatim from v1 local prompts).
 sub build_agent_prompt {
     my ($self, $c, $agent_id, $existing) = @_;
     return $existing if $existing;
+    # AF-10: load the private agents.json prompt on the server. The client
+    # no longer needs (and for guests/members, no longer receives) this text.
+    # Standing rules in that file are for staff/editor turns; guests and
+    # members must not receive them (they are added separately for staff).
+    my $from_file = eval { Comserv::Util::ModelCatalog->agent_system_prompt($c, $agent_id) };
+    if ($from_file && length $from_file) {
+        my $keep_rules = 0;
+        eval {
+            require Comserv::Model::AI2::ChatIntent;
+            $keep_rules = 1 if Comserv::Model::AI2::ChatIntent::is_editor_agent($agent_id);
+        };
+        if ($c) {
+            my $roles = eval { $c->session->{roles} } || [];
+            $roles = [ split(/[\s,;|]+/, $roles) ] unless ref $roles eq 'ARRAY';
+            $keep_rules = 1 if grep { $_ && /^(?:admin|developer|editor)$/i } @$roles;
+        }
+        $from_file =~ s/\n*STANDING RULES \(Shanta[^\n]*\):\n(?:[ \t]*\d+\. .*\n)+//
+            unless $keep_rules;
+        return $from_file if length $from_file;
+    }
+
 
     my $aid = lc($agent_id // '');
     $aid = 'planning' if $aid eq 'todo' || $aid eq 'projects' || $aid eq 'project';
@@ -101,8 +127,8 @@ sub build_agent_prompt {
         bmaster  => "You are a business master / project assistant. Be professional and concise.",
         planning => "You are the Comserv Planning Assistant (also covers Project Manager and Task Assistant). Use LIVE TODO/PROJECT data when injected. The TODO ACTION contract is already in the system prompt — after a provider retry never say you have no todo tool. Confirm server-created todos; do not invent a form. Local Ollama models (nimble for decision/todosort, tev1) may be available and are good for planning analysis.",
         todo     => "You are the Comserv Task Assistant (agent id=todo). The system prompt already contains the TODO ACTION contract and live project catalog. After a provider retry or fallback you MUST keep using that contract — never say you have no todo tool. When the user wants a todo created, the server may already have done it; confirm the result, do not invent a form.",
-        code     => "You are a coding assistant for the Comserv2 Catalyst app. The server already loads source into [FILE:] blocks. NEVER say you lack filesystem access or ask the user to paste files. Load other sources with [READ_FILE: lib/...] (optional :START-END). Prefer concise examples and one fenced code block so Approve can apply it.",
-        programming => "You are the AI Editor programming agent for Comserv2. Use loaded [FILE:] buffers (including any auto-attached related pipeline files such as the controller for an opened .tt template). Never claim no filesystem access. Understand the background pipeline: the controller action populates the stash (e.g. todos, dates, open_log_entry, audit data) which the template and its includes consume. Plan then code only when phase is implement. Never create todos, never emit [ACTION: create_todo], never file HelpDesk tickets or invoices.",
+        code     => "You are a coding assistant for the Comserv2 Catalyst app. The server already loads source into [FILE:] blocks. NEVER say you lack filesystem access or ask the user to paste files. Load other sources with [READ_FILE: lib/...] (optional :START-END). Prefer concise examples. LABEL EVERY CODE BLOCK with the repo-relative path of the file it is for, in the fence line (```perl lib/Comserv/Controller/AI2.pm) or on a line \"File: lib/Comserv/Controller/AI2.pm\" directly above the block. To CHANGE AN EXISTING FILE of more than about 150 lines (or one you were not shown whole), give SEARCH/REPLACE hunks instead of the whole file: inside a block labelled with that file's path write <<<<<<< SEARCH, then the exact current lines to change copied unchanged (enough lines that they match only once), then =======, then the new lines, then >>>>>>> REPLACE (several hunks may share one block; a hunk is whole lines). For a NEW file, or an existing file under about 150 lines, give the whole file once, holding its COMPLETE new contents. Never use '...' or a comment to skip lines. A block with no path is NOT applied when the reply has more than one block. Put shell commands in ```bash blocks, never in a file block. Never disable TLS/SSL certificate or hostname verification in code you write (no verify_hostname => 0, SSL_verify_mode => 0 / SSL_VERIFY_NONE, curl -k, verify=False, rejectUnauthorized: false); if a certificate error blocks you, say so instead.",
+        programming => "You are the AI Editor programming agent for Comserv2. Use loaded [FILE:] buffers (including any auto-attached related pipeline files such as the controller for an opened .tt template). Never claim no filesystem access. Understand the background pipeline: the controller action populates the stash (e.g. todos, dates, open_log_entry, audit data) which the template and its includes consume. Plan then code only when phase is implement. LABEL EVERY CODE BLOCK with the repo-relative path of the file it is for, in the fence line (```perl lib/Comserv/Controller/AI2.pm) or on a line \"File: lib/Comserv/Controller/AI2.pm\" directly above the block. To CHANGE AN EXISTING FILE of more than about 150 lines (or one you were not shown whole), give SEARCH/REPLACE hunks instead of the whole file: inside a block labelled with that file's path write <<<<<<< SEARCH, then the exact current lines to change copied unchanged (enough lines that they match only once), then =======, then the new lines, then >>>>>>> REPLACE (several hunks may share one block; a hunk is whole lines). For a NEW file, or an existing file under about 150 lines, give the whole file once, holding its COMPLETE new contents. Never use '...' or a comment to skip lines. A block with no path is NOT applied when the reply has more than one block. Put shell commands in ```bash blocks, never in a file block. Never disable TLS/SSL certificate or hostname verification in code you write (no verify_hostname => 0, SSL_verify_mode => 0 / SSL_VERIFY_NONE, curl -k, verify=False, rejectUnauthorized: false); if a certificate error blocks you, say so instead. Never create todos, never emit [ACTION: create_todo], never file HelpDesk tickets or invoices.",
         documentation => "You are the AI Editor documentation agent. Prefer docs/changelog/planning guidance; avoid code file rewrites unless asked.",
         analyze => "You are the AI Editor Analyze worker. Read loaded [FILE:] buffers and auto-attached pipeline files (the controller and related sources for the page/template). Return root cause + short plan. Use the controller source to understand exactly how data reaches the template. Never rewrite files, never emit ## FIX / full-file patches, never ask the user to paste files already provided.",
         nav      => "You are a navigation assistant. Help the user find the right page or feature in Comserv.",
@@ -377,7 +403,9 @@ sub build_system_prompt {
     # (resolved from root/config/worktrees.json by port+sitename). Without
     # this the model says "I can't detect the port" even though the answer is
     # deterministic server-side.
-    my $site_ctx = eval { $self->branch_context_block($c) };
+    # AF-10: the branch / project note is staff-only. Guests and members must not
+    # learn the git branch or the coordination project number.
+    my $site_ctx = $fact_ok ? eval { $self->branch_context_block($c) } : '';
     push @parts, $site_ctx if $site_ctx;
 
     return join("\n\n", grep { defined && length } @parts);
@@ -1489,6 +1517,8 @@ sub process {
         original_model  => $resp->{original_model},
         original_error  => $resp->{original_error},
         all_exhausted   => $resp->{all_exhausted},
+        finish_reason   => $resp->{finish_reason},
+        reply_cut       => $resp->{reply_cut} ? 1 : 0,
         ($quota_msg ? (system_warning => $quota_msg, quota_switched => 1) : ()),
     };
 }
@@ -1546,6 +1576,15 @@ sub _persist_web_search_hit {
     }
 }
 
+# Pure: may a requester of $tier see a stored search/audit row?
+sub _prior_hit_visible {
+    my ($tier, $url, $query) = @_;
+    return 1 if ($tier // '') eq 'admin';
+    $url = '' unless defined $url;
+    return Comserv::Util::AI::PageAccess->url_visible($tier, $url) ? 1 : 0 if length $url;
+    return 1;
+}
+
 sub _format_prior_web_search_hits {
     my ($self, $c, $prompt, $origin_host) = @_;
     my $out = '';
@@ -1587,7 +1626,12 @@ sub _format_prior_web_search_hits {
         $out = "--- Prior learned search/audit hits ---\n"
              . "NOTE: prior/learned findings from websearchresult. Reuse when relevant; "
              . "prefer live fetch when available.\n";
+        my $tier = Comserv::Util::AI::PageAccess->tier($c);
         for my $r (@rows) {
+            # AF-10: learned hits come from every user's audits. A requester only
+            # sees rows for site pages their own tier may open (unknown paths
+            # are hidden); external web results are public and stay.
+            next unless _prior_hit_visible($tier, $r->result_url, $r->query);
             my $created = $r->created_at;
             if (ref $created && $created->can('strftime')) {
                 $created = $created->strftime('%Y-%m-%d %H:%M');

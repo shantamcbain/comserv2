@@ -18,6 +18,106 @@ sub _api_base_url {
     return "https://$host:$port/api";
 }
 
+# ---------------------------------------------------------------------------
+# Config lives in the ency app_secrets table (todo #2856): shared across
+# servers, never in git, never in ~/.comserv/secrets. The repo only carries
+# config/infrastructure/opnsense.json.example with blank key/secret.
+# Reads and writes go through Comserv::Util::AppSecret: the API key and
+# secret are stored ENC:... (proxmox key); host/port/verify_ssl are not
+# secrets and stay plaintext. A legacy plaintext key still loads.
+# Row names: opnsense_host, opnsense_port, opnsense_verify_ssl,
+# opnsense_api_key, opnsense_api_secret.
+use Comserv::Util::AppSecret;
+
+my @FIELDS  = qw(host port verify_ssl key secret);
+my %IS_CRED = map { $_ => 1 } qw(key secret);
+my %DB_KEYS = map { $_ => ($IS_CRED{$_} ? "opnsense_api_$_" : "opnsense_$_") } @FIELDS;
+my %DB_DESC = (
+    host       => 'OPNsense API host (not secret)',
+    port       => 'OPNsense API port (not secret)',
+    verify_ssl => 'OPNsense verify SSL flag (not secret)',
+    key        => 'OPNsense API key (encrypted)',
+    secret     => 'OPNsense API secret (encrypted)',
+);
+sub db_keys { return {%DB_KEYS} }
+
+sub _dbh { return Comserv::Util::AppSecret::dbh_from($_[0]) }
+
+# Returns the config hash from app_secrets, or {} if no DB handle / no rows.
+# No file fallback: never reads ~/.comserv/secrets or the repo tree.
+sub load_config {
+    my ($h) = @_;
+    my $dbh = _dbh($h) or return {};
+    my %by_db = reverse %DB_KEYS;
+    my $rows = eval { Comserv::Util::AppSecret::get_many($dbh, sort values %DB_KEYS) } or return {};
+    my %cfg;
+    for my $k (keys %$rows) {
+        $cfg{ $by_db{$k} } = $rows->{$k} if exists $by_db{$k};
+    }
+    $cfg{port} = int($cfg{port}) if defined $cfg{port} && $cfg{port} =~ /^\d+$/;
+    return \%cfg;
+}
+
+# Metadata for the admin page: is each credential stored, encrypted, and
+# how long. Never returns values.
+sub secret_status {
+    my ($h) = @_;
+    my $dbh = _dbh($h) or return {};
+    my $rows = eval { Comserv::Util::AppSecret::status($dbh, $DB_KEYS{key}, $DB_KEYS{secret}) } || [];
+    my %by_db = reverse %DB_KEYS;
+    my %out = map { $_ => { present => 0, encrypted => 0 } } qw(key secret);
+    for my $r (@$rows) {
+        my $f = $by_db{ $r->{key} } or next;
+        $out{$f} = { present => ($r->{length} ? 1 : 0), encrypted => $r->{encrypted},
+                     updated_at => $r->{updated_at}, updated_by => $r->{updated_by} };
+    }
+    $out{all_encrypted} = ($out{key}{encrypted} && $out{secret}{encrypted}) ? 1 : 0;
+    return \%out;
+}
+
+# True when a save would reuse a stored key against a different host
+# (todo #2934): the posted host differs from the stored host, and the
+# key or secret field is blank (blank keeps the stored credential).
+# The controller must refuse and ask for both to be entered again.
+# Leading/trailing space is ignored so a typo-trim is not a "change".
+sub host_change_needs_reentry {
+    my ($stored, $posted) = @_;
+    $stored ||= {};
+    $posted ||= {};
+    my $old = defined $stored->{host} ? $stored->{host} : '';
+    my $new = defined $posted->{host} ? $posted->{host} : '';
+    $old =~ s/^\s+|\s+$//g;
+    $new =~ s/^\s+|\s+$//g;
+    return 0 unless length $old && $new ne $old;
+    my $key    = defined $posted->{key}    ? $posted->{key}    : '';
+    my $secret = defined $posted->{secret} ? $posted->{secret} : '';
+    return (!length $key || !length $secret) ? 1 : 0;
+}
+
+# Upserts the config into app_secrets. Key and secret are encrypted.
+# Blank key/secret leave the stored values alone (a blank password field
+# must not wipe the credential). Dies when no DB handle is available or
+# encryption fails; never writes a file.
+# A host change with a blank key or secret must be refused by the
+# caller (see host_change_needs_reentry) before this is invoked.
+sub save_config {
+    my ($h, $config, $who) = @_;
+    my $dbh = _dbh($h) or die "No database handle for app_secrets; OPNsense config not saved\n";
+    $config ||= {};
+    $who = (defined $who && $who =~ /^[A-Za-z0-9_.@-]{1,80}$/) ? $who : 'admin';
+    my @saved;
+    for my $f (@FIELDS) {
+        next unless exists $config->{$f};
+        my $v = $config->{$f};
+        $v = '' unless defined $v;
+        next if $IS_CRED{$f} && $v eq '';
+        Comserv::Util::AppSecret::set($dbh, $DB_KEYS{$f}, "$v",
+            description => $DB_DESC{$f}, by => $who);
+        push @saved, $DB_KEYS{$f};
+    }
+    return \@saved;
+}
+
 sub new {
     my ($class, $config) = @_;
     $config ||= {};
@@ -867,6 +967,89 @@ sub ensure_dev_csc_gateway {
         backend_url  => "http://$backend_ip:$backend_port/",
         note         => 'Workstation must allow TCP :3001 from the gateway (192.168.1.1). '
                       . 'On the workstation run: sudo script/open_dev3001_for_gateway.sh',
+    };
+}
+
+
+# ---------------------------------------------------------------------------
+# API key rotation (todo #2856). Endpoints verified against OPNsense core
+# docs (development/api/core/auth.html) and Auth/Api/UserController.php:
+#   GET  auth/user/search_api_key        rows: username, key, id (= base64 key)
+#   POST auth/user/add_api_key/<user>    {result:"ok", key, secret, hostname}
+#   POST auth/user/del_api_key/<id>      {result:"deleted"|"not found"}
+# Upstream marks search/del_api_key "remove for 27.1" (moving to
+# auth/user_api_key); if delete fails the old key must be removed in the GUI.
+# Order: find the owner of the current key, create a new key, prove the new
+# key works, save it encrypted (via $opts{save}), then delete the old key
+# with the NEW key. A failure before save deletes the new key again.
+# Return values carry no key or secret.
+sub _api_key_rows {
+    my ($self) = @_;
+    my $r = $self->api_get('auth/user/search_api_key');
+    return (undef, $r->{line} || 'search_api_key failed') unless $r->{ok} && ref $r->{json} eq 'HASH';
+    return (_rows($r->{json}), undef);
+}
+
+sub _del_api_key {
+    my ($self, $id) = @_;
+    require URI::Escape;
+    my $r = $self->api_post('auth/user/del_api_key/' . URI::Escape::uri_escape($id), {});
+    return ($r->{ok} && ref $r->{json} eq 'HASH' && ($r->{json}{result} // '') eq 'deleted') ? 1 : 0;
+}
+
+sub rotate_api_key {
+    my ($self, %opts) = @_;
+    my $save = $opts{save};
+    return { ok => 0, stage => 'args', error => 'No save step given; refusing to create a key that would not be stored.' }
+        unless ref $save eq 'CODE';
+    return { ok => 0, stage => 'args', error => 'OPNsense API is not configured.' } unless $self->configured;
+
+    my $old_key = $self->{key};
+    my ($rows, $err) = $self->_api_key_rows;
+    return { ok => 0, stage => 'find', error => "Could not list API keys: $err" } unless $rows;
+    my ($mine) = grep { ref $_ eq 'HASH' && defined $_->{key} && $_->{key} eq $old_key } @$rows;
+    return { ok => 0, stage => 'find', error => 'The stored API key was not found in OPNsense, so its owner is unknown. Nothing was changed.' }
+        unless $mine && defined $mine->{username} && length $mine->{username};
+    my $user   = $mine->{username};
+    require MIME::Base64;
+    my $old_id = (defined $mine->{id} && length $mine->{id}) ? $mine->{id} : MIME::Base64::encode_base64($old_key, '');
+
+    require URI::Escape;
+    my $add = $self->api_post('auth/user/add_api_key/' . URI::Escape::uri_escape($user), {});
+    my $aj  = ref $add->{json} eq 'HASH' ? $add->{json} : {};
+    return { ok => 0, stage => 'create', user => $user, error => 'OPNsense did not create a new API key (' . ($add->{line} || 'no reply') . '). Nothing was changed.' }
+        unless $add->{ok} && ($aj->{result} // '') eq 'ok' && $aj->{key} && $aj->{secret};
+    my %new = (key => $aj->{key}, secret => $aj->{secret});
+    my $new_id = MIME::Base64::encode_base64($new{key}, '');
+
+    my $client = (ref $self)->new({
+        host => $self->{host}, port => $self->{port}, verify_ssl => $self->{verify_ssl}, %new,
+    });
+    $client->{ua} = $self->{ua} if $self->{ua};
+    @{$client}{qw(base base_verified)} = @{$self}{qw(base base_verified)};
+
+    my ($check) = $client->_api_key_rows;
+    unless ($check && grep { ref $_ eq 'HASH' && ($_->{key} // '') eq $new{key} } @$check) {
+        my $undone = $self->_del_api_key($new_id);
+        return { ok => 0, stage => 'verify', user => $user, new_key_removed => $undone,
+                 error => 'The new key did not work, so it was ' . ($undone ? 'deleted again' : 'NOT deleted (remove it in the OPNsense GUI)') . '. The old key is unchanged.' };
+    }
+
+    my $saved = eval { $save->({%new}); 1 };
+    unless ($saved) {
+        my $undone = $self->_del_api_key($new_id);
+        return { ok => 0, stage => 'save', user => $user, new_key_removed => $undone,
+                 error => 'The new key could not be saved to the database, so it was ' . ($undone ? 'deleted again' : 'NOT deleted (remove it in the OPNsense GUI)') . '. The old key is unchanged.' };
+    }
+
+    my $deleted = $client->_del_api_key($old_id);
+    return {
+        ok          => 1,
+        user        => $user,
+        old_deleted => $deleted,
+        message     => $deleted
+            ? "New API key for $user saved encrypted and working. The old key was deleted in OPNsense."
+            : "New API key for $user saved encrypted and working, but the old key was NOT deleted. Delete it in OPNsense: System > Access > Users, edit $user, API keys.",
     };
 }
 

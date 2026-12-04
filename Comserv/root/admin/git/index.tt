@@ -256,26 +256,29 @@
                             </thead>
                             <tbody>
                                 [% FOREACH f IN git_status.staged_files %]
+                                [% SET show = git_status.file_label.$f || f %]
                                 <tr>
                                     <td><input type="checkbox" name="paths" value="[% f | html %]" data-git-file="1"></td>
-                                    <td><code class="code-inline">[% f | html %]</code>
+                                    <td><code class="code-inline">[% show | html %]</code>
                                         <button type="button" class="admin-btn admin-btn-sm" data-git-view-diff="[% f | html %]" style="margin-left:8px;">Diff</button></td>
                                     <td><span class="status-badge">staged</span></td>
                                 </tr>
                                 [% END %]
                                 [% FOREACH f IN git_status.modified_files %]
+                                [% SET show = git_status.file_label.$f || f %]
                                 <tr>
                                     <td><input type="checkbox" name="paths" value="[% f | html %]" data-git-file="1"></td>
-                                    <td><code class="code-inline">[% f | html %]</code>
+                                    <td><code class="code-inline">[% show | html %]</code>
                                         <button type="button" class="admin-btn admin-btn-sm" data-git-view-diff="[% f | html %]" style="margin-left:8px;">Diff</button></td>
                                     <td><span class="status-badge">modified</span></td>
                                 </tr>
                                 [% END %]
                                 [% FOREACH f IN git_status.untracked_files %]
+                                [% SET show = git_status.file_label.$f || f %]
                                 <tr>
                                     <td><input type="checkbox" name="paths" value="[% f | html %]"
                                               data-git-file="1" data-git-untracked="1"></td>
-                                    <td><code class="code-inline">[% f | html %]</code>
+                                    <td><code class="code-inline">[% show | html %]</code>
                                         <button type="button" class="admin-btn admin-btn-sm" data-git-view-diff="[% f | html %]" style="margin-left:8px;">Diff</button></td>
                                     <td><span class="status-badge">untracked</span></td>
                                 </tr>

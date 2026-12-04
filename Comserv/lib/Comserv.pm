@@ -267,6 +267,31 @@ sub psgi_app {
 # slow-but-waiting requests (AI, git, backups) and app alarm() calls are not
 # affected. Details and limits: Comserv::Util::RequestWatchdog.
 use Comserv::Util::RequestWatchdog ();
+
+# AF-10: do not serve root/static/config/agents.json. Static::Simple does not
+# read an `ignore` key, and files under dirs => static skip ignore_dirs, so a
+# file copied back to that path would be public again without this guard.
+around 'dispatch' => sub {
+    my ($orig, $c, @rest) = @_;
+    my $path = '';
+    my $ok = eval { $path = $c->req->path // ''; 1 };
+    if (!$ok) {
+        eval {
+            Comserv::Util::Logging->instance->log_with_details(
+                $c, 'error', __FILE__, __LINE__, 'agents_static_guard',
+                "dispatch path check failed: $@");
+        };
+    }
+    elsif ($path =~ m{(?:^|/)static/config/agents\.json\z}i) {
+        eval { $c->_static_file(undef) } if $c->can('_static_file');
+        $c->res->status(404);
+        $c->res->content_type('text/plain; charset=UTF-8');
+        $c->res->body('Not found');
+        return;
+    }
+    return $c->$orig(@rest);
+};
+
 around 'handle_request' => sub {
     my ($orig, $class, @args) = @_;
     my %a   = (@args % 2) ? () : @args;

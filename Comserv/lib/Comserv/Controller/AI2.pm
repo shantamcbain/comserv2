@@ -54,7 +54,7 @@ sub auto :Private {
     my %editor_action = map { $_ => 1 } qw(
         right_dock_panel right_dock_project right_dock_commit
         right_dock_terminal right_dock_settings
-        load_file file_checksum save_file
+        load_file file_checksum save_file create_file apply_edits
         git_status file_diff file_tree
         handoffs handoffs_open
         git_worktrees git_create_worktree
@@ -162,6 +162,7 @@ sub providers :Local :Args(0) {
             price_known      => ( exists $m->{price_known} && defined $m->{price_known} )
                                 ? ( $m->{price_known} ? 1 : 0 ) : 1,
             price_tier      => $m->{price_tier},
+            coding_chain    => $m->{in_coding_chain} ? 1 : 0,
         };
     }
 
@@ -214,6 +215,26 @@ sub providers :Local :Args(0) {
     }));
 }
 
+
+# GET /ai2/agents — role-filtered agent catalog (AF-10).
+# Guests and members get only the agents they may use, with no system prompts
+# and no staff-only URLs. Admins and developers get the full list. The file
+# itself lives in config/agents.json and is not served under /static.
+sub agents :Local :Args(0) {
+    my ($self, $c) = @_;
+    $c->response->content_type('application/json');
+    # Role-specific body. A shared or browser cache must not reuse a guest
+    # list after login, or an admin list for a later guest.
+    $c->response->header('Cache-Control' => 'private, no-store');
+    my $data = eval { Comserv::Util::ModelCatalog->agents_for_role($c) };
+    if ($@ || !$data) {
+        $self->logging->log_with_details($c, 'error', __FILE__, __LINE__,
+            'ai2_agents', "agents_for_role failed: $@");
+        $c->response->body(encode_json({ success => 0, agents => {} }));
+        return;
+    }
+    $c->response->body(encode_json({ success => 1, %$data }));
+}
 
 # PyCharm-like AI Code Editor popup (new clean system)
 sub editing_widget_popup :Local :Args(0) {
@@ -472,15 +493,147 @@ sub save_file :Local :Args(0) {
     my $content  = $body->{content};
 
     my $ef     = Comserv::Util::EditorFile->new($c);
-    my $result = $ef->write_file($c, $rel_path, $content);
+    my %guard  = (confirm_shrink => ($body->{confirm_shrink} ? 1 : 0), ack_insecure_tls => ($body->{ack_insecure_tls} ? 1 : 0));
+    my $result = $ef->write_file($c, $rel_path, $content, %guard);
+    $self->_ai2_log_editor_write($c, 'save_file', $rel_path, $result, \%guard);
 
     if ($result->{success}) {
         $c->res->body(encode_json($result));
     } else {
-        my $status = $result->{error} eq 'Forbidden' ? 403
+        my $status = $result->{status} ? delete($result->{status})
+                   : $result->{error} eq 'Forbidden' ? 403
                    : $result->{error} eq 'Syntax error' ? 422
                    : $result->{error} eq 'No content provided' ? 400
                    : 500;
+        $c->res->status($status);
+        $c->res->body(encode_json($result));
+    }
+}
+
+
+# Log a guarded editor write (todo #2924). Never logs file content.
+sub _ai2_log_editor_write {
+    my ($self, $c, $action, $rel_path, $result, $guard) = @_;
+    return unless ref $result eq 'HASH';
+    my $code = $result->{code} // '';
+    return if $result->{success} && !($guard && ($guard->{confirm_shrink} || $guard->{ack_insecure_tls}));
+    eval {
+        $self->logging->log_with_details($c, ($result->{success} ? 'info' : 'warn'), __FILE__, __LINE__,
+            'ai2_editor_write',
+            sprintf('%s user=%s path=%s result=%s%s%s', $action, ($c->session->{username} || '?'),
+                substr(defined $rel_path && !ref $rel_path ? $rel_path : '', 0, 200),
+                ($result->{success} ? 'saved' : 'refused'),
+                (length $code ? " code=$code" : ''),
+                ($guard ? join('', map { $guard->{$_} ? " $_=1" : '' } qw(confirm_shrink ack_insecure_tls)) : '')));
+        1;
+    };
+    return;
+}
+
+# POST /ai2/apply_edits  { edits: [ {path, search, replace}, ... ], confirm_shrink?, ack_insecure_tls? }
+# Change-only edits (todo #2924, E4b). Developer/admin only (auto() +
+# _ai2_require_editor_role). All-or-nothing: every SEARCH must match its file
+# exactly once, every file must pass the save_file guards, and nothing is
+# written otherwise. See Comserv::Util::EditorEdits. Logged without content.
+sub apply_edits :Local :Args(0) {
+    my ($self, $c) = @_;
+    return unless $self->_ai2_require_editor_role($c);
+
+    $c->res->content_type('application/json');
+
+    my $body;
+    try {
+        my $body_fh = $c->req->body;
+        my $json_text = $body_fh ? do { local $/; <$body_fh> } : '';
+        $body = decode_json($json_text || '{}');
+    } catch {
+        $c->res->status(400);
+        $c->res->body(encode_json({ success => 0, error => 'Invalid JSON' }));
+        return;
+    };
+    unless (ref $body eq 'HASH') {
+        $c->res->status(400);
+        $c->res->body(encode_json({ success => 0, error => 'Invalid JSON' }));
+        return;
+    }
+
+    my %guard = (confirm_shrink => ($body->{confirm_shrink} ? 1 : 0), ack_insecure_tls => ($body->{ack_insecure_tls} ? 1 : 0));
+    require Comserv::Util::EditorEdits;
+    my $result = Comserv::Util::EditorEdits->apply($c, $body->{edits}, %guard);
+
+    my $who  = $c->session->{username} || '?';
+    my @edit = ref $body->{edits} eq 'ARRAY' ? @{ $body->{edits} } : ();
+    my %seen;
+    my @paths = grep { !$seen{$_}++ } map { ref $_ eq 'HASH' && defined $_->{path} && !ref $_->{path} ? substr($_->{path}, 0, 200) : () } @edit;
+    eval {
+        if ($result->{success}) {
+            for my $f (@{ $result->{files} || [] }) {
+                $self->logging->log_with_details($c, 'info', __FILE__, __LINE__, 'ai2_apply_edits',
+                    sprintf('apply_edits user=%s path=%s result=saved hunks=%d bytes=%d%s', $who, $f->{path},
+                        $f->{hunks}, $f->{bytes}, join('', map { $guard{$_} ? " $_=1" : '' } qw(confirm_shrink ack_insecure_tls))));
+            }
+        } else {
+            $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__, 'ai2_apply_edits',
+                sprintf('apply_edits user=%s paths=%s result=refused code=%s hunks=%d', $who,
+                    join(',', @paths[0 .. ($#paths > 4 ? 4 : $#paths)]), ($result->{code} // ''), scalar(@edit)));
+        }
+        1;
+    };
+
+    unless ($result->{success}) {
+        $c->res->status(delete($result->{status}) || 500);
+    }
+    $c->res->body(encode_json($result));
+}
+
+# POST /ai2/create_file  { path, content }
+# Creates a NEW file under the editor root (todo #2924, E2). Developer/admin
+# only (auto() + _ai2_require_editor_role). The path is relative and confined
+# by Comserv::Util::EditorFile::create_file; an existing file is never
+# overwritten here (409) - use save_file for that.
+sub create_file :Local :Args(0) {
+    my ($self, $c) = @_;
+    return unless $self->_ai2_require_editor_role($c);
+
+    $c->res->content_type('application/json');
+
+    my $body;
+    try {
+        my $body_fh = $c->req->body;
+        my $json_text = $body_fh ? do { local $/; <$body_fh> } : '';
+        $body = decode_json($json_text || '{}');
+    } catch {
+        $c->res->status(400);
+        $c->res->body(encode_json({ success => 0, error => 'Invalid JSON' }));
+        return;
+    };
+    return unless ref $body eq 'HASH';
+
+    my $rel_path = $body->{path};
+    my $content  = $body->{content};
+    $rel_path = '' unless defined $rel_path && !ref $rel_path;
+
+    my $ef     = Comserv::Util::EditorFile->new($c);
+    my %guard  = (ack_insecure_tls => ($body->{ack_insecure_tls} ? 1 : 0));
+    my $result = $ef->create_file($c, $rel_path, $content, %guard);
+
+    my $who = $c->session->{username} || '?';
+    eval {
+        $self->logging->log_with_details($c, ($result->{success} ? 'info' : 'warn'), __FILE__, __LINE__,
+            'ai2_create_file',
+            sprintf('create_file user=%s path=%s result=%s%s bytes=%s', $who,
+                substr($rel_path, 0, 200),
+                ($result->{success} ? 'created' : 'refused'),
+                ($result->{success} ? '' : ' (' . ($result->{error} // '') . ')'),
+                (defined $content && !ref $content ? length($content) : 0)));
+        1;
+    };
+
+    if ($result->{success}) {
+        $c->res->body(encode_json({ success => 1, created => 1, path => $result->{rel_path},
+                                    bytes => $result->{bytes}, mtime => $result->{mtime} }));
+    } else {
+        my $status = delete($result->{status}) || 500;
         $c->res->status($status);
         $c->res->body(encode_json($result));
     }
@@ -1110,6 +1263,7 @@ sub chat :Local :Args(0) {
     # provider opens that path; it is never set for a logged-in session.
     my $is_guest_chat = (defined $user_id && length $user_id) ? 0 : 1;
     $c->stash->{ai_guest_chat} = 1 if $is_guest_chat;
+    my %guest_page;     # AF-10: server-checked page fields for a guest turn
 
     # Parse JSON body (mirrors v1 parsing)
     my $json_data = {};
@@ -1135,10 +1289,31 @@ sub chat :Local :Args(0) {
         my $gip = Comserv::Util::AI::GuestGuard->client_ip($c);
         if ($why) {
             Comserv::Util::AI::GuestGuard->log_block($c, $gip, $why, $clean->{prompt});
+            # AF-10: typing an admin route gets the same neutral answer as a page
+            # that does not exist, not a refusal that hints something is there.
+            if ($why eq 'admin_route' || $why eq 'traversal' || $why =~ /^param_/) {
+                $self->_neutral_chat_reply($c);
+                return;
+            }
             $c->res->body(encode_json({ success => 0, error => Comserv::Util::AI::GuestGuard->refusal() }));
             return;
         }
+        # Page the guest is looking at: only what the server can verify is a page
+        # a guest may see is kept. Built into a data block further down; the
+        # client `system` text is still dropped.
+        require Comserv::Util::AI::PageAccess;
+        %guest_page = (
+            page_path    => scalar Comserv::Util::AI::PageAccess->normalize_path($json_data->{page_path}),
+            page_title   => $json_data->{page_title},
+            page_content => $json_data->{page_content},
+        );
         $json_data = { prompt => $clean->{prompt}, history => $clean->{history}, agent_id => 'general' };
+        if (length $guest_page{page_path}
+            && Comserv::Util::AI::PageAccess->path_allowed('guest', $guest_page{page_path})) {
+            $json_data->{page_path} = $guest_page{page_path};
+        } else {
+            %guest_page = ();
+        }
     }
 
     my $prompt  = $json_data->{prompt} // '';
@@ -1215,6 +1390,29 @@ sub chat :Local :Args(0) {
     unless ($prompt && length($prompt) > 0) {
         $c->res->body(encode_json({ success => 0, error => 'Prompt is required' }));
         return;
+    }
+
+    # AF-10 (Shanta Dec 4): the server decides what a requester may be told about
+    # pages. A guest or member asking to open, link or list an admin / developer /
+    # git / AI-editor page gets the neutral "not found" answer: no model call, no
+    # URL, no name, no "you need admin".
+    require Comserv::Util::AI::PageAccess;
+    my $access_tier = Comserv::Util::AI::PageAccess->tier($c);
+    if (Comserv::Util::AI::PageAccess->restricted_probe($access_tier, $prompt)) {
+        $self->logging->log_with_details($c, 'info', __FILE__, __LINE__, 'ai2_chat',
+            "restricted page probe answered neutrally (tier=$access_tier)");
+        $self->_neutral_chat_reply($c);
+        return;
+    }
+
+    my $guest_page_context = '';
+    if ($is_guest_chat && length($guest_page{page_path} // '')) {
+        my $doc = '';
+        if ($guest_page{page_path} ne '/' && Comserv::Controller::AI->can('_page_doc_lookup')) {
+            my ($rel, $raw) = eval { Comserv::Controller::AI::_page_doc_lookup($c, $guest_page{page_path}) };
+            $doc = Comserv::Controller::AI::_page_doc_clean($raw) if $rel && defined $raw;
+        }
+        $guest_page_context = Comserv::Util::AI::PageAccess->page_context_block('guest', %guest_page, doc => $doc);
     }
 
     # ── Inventory photo / barcode intent: the SAME PhotoRead subs as
@@ -1549,6 +1747,7 @@ sub chat :Local :Args(0) {
             agent_id        => $agent_id,
             system          => $system,
             daily_plan_context => $daily_plan_context,
+            ($guest_page_context ? (page_context => $guest_page_context) : ()),
             page_path       => $page_path,
             page_title      => $page_title,
             page_content    => $page_content,
@@ -1577,6 +1776,16 @@ sub chat :Local :Args(0) {
 
     $result //= { success => 0, error => 'No response' };
 
+    # AF-10: last line of defence. If a model still wrote a staff-only path for a
+    # guest or member, the whole reply becomes the neutral answer; the trace and
+    # citations drop anything that points at a page the requester cannot open.
+    if ($access_tier ne 'admin') {
+        $result->{response} = Comserv::Util::AI::PageAccess->scrub_reply($access_tier, $result->{response})
+            if defined $result->{response};
+        $result->{thinking}  = Comserv::Util::AI::PageAccess->scrub_trace($access_tier, $result->{thinking});
+        $result->{citations} = Comserv::Util::AI::PageAccess->scrub_citations($access_tier, $result->{citations});
+    }
+
     # Auto web-search / same-origin enrich lives in Model::AI2::Chat::process
     # (so it runs even when this controller is stale under -r).
     $c->res->body(encode_json({
@@ -1600,6 +1809,8 @@ sub chat :Local :Args(0) {
         original_model   => $result->{original_model},
         original_error   => $result->{original_error},
         all_exhausted    => $result->{all_exhausted},
+        finish_reason    => $result->{finish_reason},
+        reply_cut        => $result->{reply_cut} ? 1 : 0,
         ($image_read ? (image_read => $image_read) : ()),
     }));
 }
@@ -1608,6 +1819,50 @@ sub chat :Local :Args(0) {
 # v2 voice pipeline + agentic actions (ported from v1 /ai/* 2026-07-24).
 # Thin dispatch: all logic lives in Model::AI2::{Transcribe,Actions}.
 # -------------------------------------------------------------------
+
+# Neutral "not found" chat reply (AF-10). Same shape as a normal answer.
+sub _neutral_chat_reply {
+    my ($self, $c) = @_;
+    require Comserv::Util::AI::PageAccess;
+    $c->res->content_type('application/json');
+    $c->res->body(encode_json({
+        success => 1, response => Comserv::Util::AI::PageAccess->neutral_reply,
+        model => '', provider => '', needs_web_search => 0, error => undef,
+        thinking => [], files_read => [], citations => [],
+    }));
+}
+
+# POST /ai2/nav_resolve {query, candidates?:[{label,url}], strict?:1}
+# The browser proposes (its own page links); the server approves. Returns only
+# pages the requester may open, as site paths. Nothing else is ever navigated
+# to (AF-10). An empty list is the answer for restricted and unknown pages.
+sub nav_resolve :Local :Args(0) {
+    my ($self, $c) = @_;
+    $c->response->content_type('application/json');
+    my $data = {};
+    if (($c->request->content_type || '') =~ /application\/json/i) {
+        try {
+            my $raw = $c->req->can('content') ? $c->req->content : $c->request->body;
+            $raw = do { local $/; <$raw> } if ref($raw);
+            $data = decode_json($raw) if $raw && length($raw);
+        } catch { $data = {} };
+    }
+    $data = {} unless ref $data eq 'HASH';
+    require Comserv::Util::AI::PageAccess;
+    my $PA   = 'Comserv::Util::AI::PageAccess';
+    my $tier = $PA->tier($c);
+    my $q    = defined $data->{query} && !ref $data->{query} ? substr($data->{query}, 0, 300) : '';
+    my @own = grep { defined && length } (
+        eval { $c->req->uri->host },
+        map { my $h = eval { $c->req->header($_) }; defined $h ? (split /\s*,\s*/, $h)[0] : () } qw(Host X-Forwarded-Host),
+    );
+    s/:\d+$// for @own;
+    my %cand = map { $_->{url} => $_ } @{ $PA->approve_candidates($tier, [ grep { ref $_ eq 'HASH' } @{ ref $data->{candidates} eq 'ARRAY' ? $data->{candidates} : [] } ], \@own) };
+    my @matches = values %cand;
+    push @matches, grep { !$cand{ $_->{url} } } @{ $PA->resolve_nav($tier, $q, strict => ($data->{strict} ? 1 : 0)) };
+    @matches = @matches[0 .. 7] if @matches > 8;
+    $c->response->body(encode_json({ success => 1, matches => \@matches }));
+}
 
 # POST /ai2/transcribe — audio upload -> whisper background job (job_id).
 sub transcribe :Local :Args(0) {
