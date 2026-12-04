@@ -223,6 +223,9 @@ sub providers :Local :Args(0) {
 sub agents :Local :Args(0) {
     my ($self, $c) = @_;
     $c->response->content_type('application/json');
+    # Role-specific body. A shared or browser cache must not reuse a guest
+    # list after login, or an admin list for a later guest.
+    $c->response->header('Cache-Control' => 'private, no-store');
     my $data = eval { Comserv::Util::ModelCatalog->agents_for_role($c) };
     if ($@ || !$data) {
         $self->logging->log_with_details($c, 'error', __FILE__, __LINE__,

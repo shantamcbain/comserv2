@@ -227,9 +227,11 @@ sub _validate_paths {
         # format: XY <path>   (XY = two status chars, then a space)
         next unless $line =~ /^(..)\s(.+)$/;
         my ($xy, $file) = ($1, $2);
-        # porcelain may quote paths with odd chars or show "old -> new" on renames
-        $file =~ s/^"(.*)"$/$1/;
+        # porcelain may quote paths with odd chars or show "old -> new" on renames.
+        # Index the destination: that is the path git add/commit can take.
+        $file =~ s/^"(.*)"\z/$1/;
         $file = (split / -> /, $file)[-1] if $file =~ / -> /;
+        $file =~ s/^"(.*)"\z/$1/;
         $known{$file} = ($xy eq '??') ? 'untracked' : 'tracked';
     }
 
@@ -267,6 +269,23 @@ sub _validate_paths {
                 $self->logging->log_with_details($c, 'info', __FILE__, __LINE__, '_validate_paths',
                     "resolved app-relative path '$p' to repo-relative '$aliased'");
                 $p = $aliased;   # canonical form, also what git gets below
+            }
+        }
+        # The working-tree row used to submit the porcelain display
+        # "old -> new". That string is not a path. Accept it and hand git
+        # the destination, which is what the change set is indexed by.
+        if ($p =~ / -> /) {
+            my $dest = (split / -> /, $p)[-1];
+            $dest =~ s/^"(.*)"\z/$1/;
+            if (!exists $known{$dest} && length $alias_prefix
+                && index($dest, $alias_prefix) != 0
+                && exists $known{$alias_prefix . $dest}) {
+                $dest = $alias_prefix . $dest;
+            }
+            if (exists $known{$dest}) {
+                $self->logging->log_with_details($c, 'info', __FILE__, __LINE__, '_validate_paths',
+                    "resolved rename path to '$dest'");
+                $p = $dest;
             }
         }
         unless (exists $known{$p}) {

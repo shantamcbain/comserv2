@@ -211,9 +211,10 @@
         } catch (e) { }
     }
     
-    // Load agents configuration from JSON file
+    // Role-filtered catalog from GET /ai2/agents. no-store: a guest list must
+    // not be reused after login.
     function loadAgentsConfig() {
-        return fetch(config.apiEndpoints.agentsConfig)
+        return fetch(config.apiEndpoints.agentsConfig, { cache: 'no-store' })
             .then(response => {
                 if (!response.ok) {
                     console.error('Failed to load /ai2/agents:', response.status);

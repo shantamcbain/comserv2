@@ -178,6 +178,7 @@ sub _display_rank_for {
 # tests and CLI callers working when $c is missing or its path_to is a stub.
 {
     my $_AGENTS;
+    my $_AGENTS_MTIME = -1;
     sub agents_file_path {
         my ($class, $c) = @_;
         my @cands;
@@ -197,9 +198,13 @@ sub _display_rank_for {
 
     sub _agents_config {
         my ($class, $c) = @_;
-        return $_AGENTS if $_AGENTS;
         my $path = $class->agents_file_path($c);
         return {} unless $path && -f $path;
+        # config/ is outside the -r lib/ watch. A process cache with no mtime
+        # check would keep serving a replaced agents.json until restart.
+        my $mtime = (stat(_))[9];
+        $mtime = -1 unless defined $mtime;
+        return $_AGENTS if $_AGENTS && $mtime == $_AGENTS_MTIME;
         my $raw = do {
             open my $fh, '<:encoding(UTF-8)', $path or return {};
             local $/;
@@ -216,11 +221,13 @@ sub _display_rank_for {
             return {};
         }
         $_AGENTS = (ref($data) eq 'HASH' && $data->{agents}) ? $data->{agents} : {};
+        $_AGENTS_MTIME = $mtime;
         return $_AGENTS;
     }
 }
 
-# Full system prompt for one agent, loaded on the server (never required from the client).
+# Full system prompt for one agent, read from private config/agents.json.
+# Never taken from the client. Unknown ids return ''.
 sub agent_system_prompt {
     my ($class, $c, $agent_id) = @_;
     $agent_id = lc($agent_id // '');
@@ -232,9 +239,10 @@ sub agent_system_prompt {
 }
 
 # Role-filtered agent catalog for GET /ai2/agents (AF-10).
-# Guests and members: only agents they may use, with no system_prompt and with
-# url_patterns limited to pages their tier may open. Admins/developers: the
-# full list, including prompts.
+# Guests and members: only agents they may use, with no system_prompt or
+# directives, and with url_patterns limited to pages their tier may open.
+# Admins/developers: the full list, including prompts. The private file keeps
+# the full text; this sub is what the client is allowed to see.
 sub agents_for_role {
     my ($class, $c) = @_;
     require Comserv::Util::AI::PageAccess;
@@ -248,6 +256,7 @@ sub agents_for_role {
         my %a = %$src;
         if ($tier ne 'admin') {
             delete $a{system_prompt};
+            delete $a{directives};
             if (ref $a{url_patterns} eq 'ARRAY') {
                 $a{url_patterns} = [
                     grep {
