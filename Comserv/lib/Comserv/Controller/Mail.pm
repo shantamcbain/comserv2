@@ -65,7 +65,7 @@ sub index :Path :Args(0) {
     $c->forward($c->view('TT'));
 }
 
-sub send_welcome_email :Local {
+sub send_welcome_email :Private {
     my ($self, $c, $user) = @_;
     
     my $site_id = $user->site_id;
@@ -593,7 +593,23 @@ sub test_smtp_config :Local {
 # New method to create a mail account using Virtualmin API
 sub create_mail_account :Local {
     my ($self, $c) = @_;
-    
+
+    # Creates a real mailbox through Virtualmin with the server's admin credentials:
+    # global admin only, same as the mail admin dashboard whose form posts here.
+    # Refuse before any parameter is read or logged.
+    require Comserv::Util::AdminAuth;
+    unless (Comserv::Util::AdminAuth->new->session_has_any_role($c, 'admin')) {
+        if ($c->session->{username}) {
+            $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__, 'create_mail_account',
+                "Non-admin user attempted to create a mail account");
+            $c->flash->{error_msg} = 'Access denied. Admin privileges required.';
+            $c->res->redirect($c->uri_for('/mail'));
+        } else {
+            $c->res->redirect($c->uri_for('/user/login', { return_to => $c->uri_for('/mail/mail_admin_dashboard') }));
+        }
+        return;
+    }
+
     my $params = $c->req->params;
 
     my $email_user = $params->{email_user};

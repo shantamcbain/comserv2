@@ -633,6 +633,18 @@
     background: var(--admin-orange-dark, #d97706);
 }
 
+/* #2197: danger-level system notifications must look different from warnings */
+.banner-hosting[data-notify-level="danger"] {
+    background: #fdecea;
+    border-color: var(--admin-red, #c0392b);
+}
+.banner-hosting[data-notify-level="danger"] .banner-hosting-title {
+    color: #922b21;
+}
+.banner-hosting[data-notify-level="danger"] .banner-hosting-link {
+    background: var(--admin-red, #c0392b);
+}
+
 .banner-invoice {
     background: #fff0f0;
     border:2px solid var(--admin-red, #c0392b);

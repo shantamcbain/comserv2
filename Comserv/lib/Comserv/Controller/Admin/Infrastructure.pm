@@ -12,6 +12,7 @@ use DateTime;
 use LWP::UserAgent;
 use HTTP::Request;
 use MIME::Base64 qw(encode_base64);
+use Digest::SHA qw(sha256_hex);
 use Comserv::Util::Logging;
 use Comserv::Util::Opnsense;
 use Comserv::Util::OpnsenseLegacyFile;
@@ -32,10 +33,12 @@ sub begin :Private {
     $self->logging->log_with_details($c, 'debug', __FILE__, __LINE__, 'begin', 
         "User accessing path: " . $c->req->uri);
     
-    # Skip role check for API endpoints - just need valid session
-    my $path = $c->req->path;
-    if ($path =~ m{/infrastructure/(cluster/status|monitoring/status|kubectl|deploy)}) {
-        # Just check if user is logged in
+    # No path is exempted by client address. A reverse proxy, tunnel, or
+    # local HAProxy presents remote clients as 127.0.0.1. Read-only status
+    # polls may be reached by any logged-in user. kubectl and deploy are
+    # not exempt; they fall through to the role check below.
+    my $path = $c->req->path // '';
+    if ($path =~ m{\Aadmin/infrastructure/(?:cluster/status|monitoring/status)(?:/|\z)}) {
         return if $c->session->{username};
     }
     
@@ -532,6 +535,7 @@ sub opnsense_index :Path('/admin/infrastructure/opnsense') :Args(0) {
         gateway_audit   => $gateway_audit,
         gateway_doc_links => Comserv::Util::GatewayPlan->doc_links($c),
         dev_hosts_snippet => Comserv::Util::GatewayOrchestrator->hosts_file_snippet($gateway_plan),
+        policy_csrf     => $self->_policy_csrf_token($c),
         template        => 'admin/infrastructure/opnsense.tt',
     );
 }
@@ -599,6 +603,24 @@ sub opnsense_action :Path('/admin/infrastructure/opnsense/action') :Args(0) {
 
     my $action = $c->req->parameters->{action} || '';
     my $p = $c->req->parameters;
+    if ($action eq 'policy_route_host' || $action eq 'disable_policy_route') {
+        unless ($self->_policy_route_admin($c)) {
+            $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__, 'opnsense_action',
+                'policy route refused: admin session required');
+            $c->flash->{error_msg} = 'admin session required';
+            $c->response->redirect($c->uri_for('/admin/infrastructure/opnsense'));
+            return;
+        }
+        my $tok = $p->{csrf_token};
+        $tok = $c->req->header('X-CSRF-Token') if !defined $tok || $tok eq '';
+        unless ($self->_policy_csrf_ok($c, $tok)) {
+            $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__, 'opnsense_action',
+                'policy route refused: missing or bad CSRF token');
+            $c->flash->{error_msg} = 'Policy route refused. Reload the page and submit again.';
+            $c->response->redirect($c->uri_for('/admin/infrastructure/opnsense'));
+            return;
+        }
+    }
     my $result;
 
     if ($action eq 'apply_nat') {
@@ -669,6 +691,25 @@ sub opnsense_action :Path('/admin/infrastructure/opnsense/action') :Args(0) {
         if ($result->{success}) {
             $c->flash->{success_msg} = 'Gateway plan rule order saved (dev rules first, wildcard last).';
         }
+    } elsif ($action eq 'policy_route_host' || $action eq 'disable_policy_route') {
+        my $opts = {
+            ip          => $self->_text_param($p->{ip}) || '192.168.1.16',
+            gateway     => $self->_text_param($p->{gateway}) || 'GW_CABLE',
+            alias       => $self->_text_param($p->{alias}) || 'NEXTCLOUD_VM',
+            description => $self->_text_param($p->{description}) || 'nextcloud VM 100 via cable modem',
+            interface   => $self->_text_param($p->{interface}) || 'lan',
+        };
+        $result = $action eq 'disable_policy_route'
+            ? $api->disable_policy_route($opts)
+            : $api->ensure_policy_route($opts);
+        if ($result->{success}) {
+            $c->flash->{success_msg} = $action eq 'disable_policy_route'
+                ? 'Disabled the policy route. System default gateway was not changed.'
+                : "Policy route $opts->{ip} via $opts->{gateway} is above the default LAN allow. System default gateway was not changed.";
+        }
+        $self->logging->log_with_details($c, $result->{success} ? 'info' : 'error', __FILE__, __LINE__,
+            'opnsense_action', "$action ip=$opts->{ip} gw=$opts->{gateway} ok=" . ($result->{success} // 0)
+            . ' err=' . ($result->{error} // ''));
     } elsif ($action eq 'fix_dev_unbound') {
         my $domain_part = $p->{domain} || 'computersystemconsulting.ca';
         my $tgt = Comserv::Util::GatewayOrchestrator->targets;
@@ -744,6 +785,123 @@ sub _dev_zerotier_access_hints {
                            . "It currently points at production1 (:$tgt->{prod_port}). For dev Starman :$dev_port use workstation.zero or $tgt->{dev_workstation_zt}, "
                            . 'or change the Cloudflare A record to the workstation ZeroTier IP.',
     };
+}
+
+sub _policy_route_admin {
+    my ($self, $c) = @_;
+    return 0 unless $c && $c->session->{username};
+    my $roles = $c->session->{roles} || [];
+    $roles = [split(/\s*,\s*/, $roles)] unless ref $roles eq 'ARRAY';
+    return (grep { defined $_ && $_ =~ /^admin$/i } @$roles) ? 1 : 0;
+}
+
+sub _policy_csrf_token {
+    my ($self, $c) = @_;
+    my $t = $c->session->{opnsense_policy_csrf};
+    unless (defined $t && !ref $t && length $t) {
+        my $rand = '';
+        my $n = 0;
+        if (open my $fh, '<:raw', '/dev/urandom') {
+            $n = read $fh, $rand, 32;
+            close $fh;
+        }
+        unless (defined $n && $n == 32 && length $rand == 32) {
+            $self->logging->log_with_details($c, 'error', __FILE__, __LINE__, '_policy_csrf_token',
+                'CSRF token not issued: /dev/urandom did not return 32 bytes');
+            return '';
+        }
+        $t = sha256_hex($rand);
+        $c->session->{opnsense_policy_csrf} = $t;
+    }
+    return $t;
+}
+
+sub _policy_csrf_ok {
+    my ($self, $c, $got) = @_;
+    my $want = $c->session->{opnsense_policy_csrf} // '';
+    return 0 if !defined $got || ref $got;
+    return 0 unless length $want && length $got && length($got) == length($want);
+    my $diff = 0;
+    $diff |= ord(substr($want, $_, 1)) ^ ord(substr($got, $_, 1)) for 0 .. length($want) - 1;
+    return $diff == 0 ? 1 : 0;
+}
+
+sub _text_param {
+    my ($self, $v) = @_;
+    return '' if !defined $v || ref $v;
+    $v =~ s/^\s+|\s+$//g;
+    return $v;
+}
+
+sub opnsense_policy_route :Path('/admin/infrastructure/opnsense/policy_route') :Args(0) {
+    my ($self, $c) = @_;
+    unless ($self->_policy_route_admin($c)) {
+        $c->res->status(403);
+        $c->stash->{json} = { success => 0, error => 'admin session required' };
+        $c->forward('View::JSON');
+        return;
+    }
+    unless ($c->req->method eq 'POST') {
+        $c->res->status(405);
+        $c->stash->{json} = { success => 0, error => 'POST required' };
+        $c->forward('View::JSON');
+        return;
+    }
+    my $body;
+    eval {
+        my $fh = $c->req->body;
+        my $raw = '';
+        if ($fh) {
+            local $/;
+            $raw = <$fh> // '';
+        }
+        if (length $raw) {
+            $body = decode_json($raw);
+        } else {
+            my $p = $c->req->params;
+            $body = ref $p eq 'HASH' ? { %$p } : {};
+        }
+    };
+    if ($@ || ref $body ne 'HASH') {
+        $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__, 'opnsense_policy_route',
+            'invalid JSON body');
+        $c->res->status(400);
+        $c->stash->{json} = { success => 0, error => 'invalid JSON' };
+        $c->forward('View::JSON');
+        return;
+    }
+    my $tok = $body->{csrf_token};
+    $tok = $c->req->header('X-CSRF-Token') if !defined $tok || ref $tok || $tok eq '';
+    unless ($self->_policy_csrf_ok($c, $tok)) {
+        $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__, 'opnsense_policy_route',
+            'refused: missing or bad CSRF token');
+        $c->res->status(403);
+        $c->stash->{json} = { success => 0, error => 'CSRF token required' };
+        $c->forward('View::JSON');
+        return;
+    }
+    my $config = $self->_load_opnsense_config($c);
+    my $api = Comserv::Util::Opnsense->new($config);
+    unless ($api && $api->configured) {
+        $c->stash->{json} = { success => 0, error => 'OPNsense not configured' };
+        $c->forward('View::JSON');
+        return;
+    }
+    my $opts = {
+        ip          => $self->_text_param($body->{ip}) || '192.168.1.16',
+        gateway     => $self->_text_param($body->{gateway}) || 'GW_CABLE',
+        alias       => $self->_text_param($body->{alias}) || 'NEXTCLOUD_VM',
+        description => $self->_text_param($body->{description}) || 'nextcloud VM 100 via cable modem',
+        interface   => $self->_text_param($body->{interface}) || 'lan',
+    };
+    my $undo = $body->{undo} ? 1 : 0;
+    my $result = $undo ? $api->disable_policy_route($opts) : $api->ensure_policy_route($opts);
+    $self->logging->log_with_details($c, ($result->{success} ? 'info' : 'error'), __FILE__, __LINE__,
+        'opnsense_policy_route', ($undo ? 'disable' : 'ensure')
+        . " ip=$opts->{ip} gw=$opts->{gateway} ok=" . ($result->{success} // 0)
+        . ' err=' . ($result->{error} // ''));
+    $c->stash->{json} = $result;
+    $c->forward('View::JSON');
 }
 
 sub _load_opnsense_config {

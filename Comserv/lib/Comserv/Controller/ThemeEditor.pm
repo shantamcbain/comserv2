@@ -8,9 +8,25 @@ BEGIN { extends 'Catalyst::Controller'; }
 use JSON;
 use File::Slurp;
 use Try::Tiny;
+use Comserv::Util::AdminAuth;
 
 sub edit : Local {
     my ( $self, $c ) = @_;
+
+    # Theme definitions live on disk. Same admin-only gate as ThemeAdmin.
+    # Public theme CSS is served elsewhere and is not touched here.
+    unless (Comserv::Util::AdminAuth->new->session_has_any_role($c, 'admin')) {
+        if ($c->session->{username}) {
+            $c->response->status(403);
+            $c->response->content_type('text/plain; charset=utf-8');
+            $c->response->body('Access denied. Admin privileges required.');
+        } else {
+            $c->response->redirect($c->uri_for('/user/login', {
+                return_to => $c->uri_for('/themeeditor/edit'),
+            }));
+        }
+        return;
+    }
 
     # Use the canonical theme_definitions.json location in static/config
     my $json_file = $c->model('ThemeConfig')->get_theme_definitions_path($c);

@@ -374,8 +374,11 @@ sub run :Path('/admin/hardware_monitor/run') :Args(0) {
     }
     return if Comserv::Util::HealthPrimary->skip_response($c, 'hardware_monitor.run');
 
-    # Daily My day agenda email (05:15 PT default). Only runs on the health
-    # primary (:3001). Failures here must never affect hardware monitoring.
+    # Daily My day agenda email (05:15 PT default). Runs only on the health
+    # primary: the prod container (:5000, ticked every 5 min by the workstation
+    # cron hardware_monitor.pl) or :3001 if something ticks it. DailyAgenda
+    # keeps its own sent-today marker in user_preferences, so it never double
+    # sends. Failures here must never affect hardware monitoring.
     eval {
         require Comserv::Util::DailyAgenda;
         Comserv::Util::DailyAgenda->maybe_run($c);

@@ -1,14 +1,13 @@
 package Comserv::Util::AI::CodeReviewer;
 
-# In-app code reviewer (Oct 12 2026, eval #34). Shanta approved 9:35 AM PT:
-# "Review at commit with Sonnet 5.5, $0.50/day cap".
+# In-app code reviewer (Oct 12 2026, eval #34). Primary is Sonnet 5.5.
 #   - Runs ONLY when asked at commit time (pre-commit hook endpoint / button),
 #     never on every change.
 #   - Primary anthropic/claude-sonnet-5.5, alternate openai/gpt-6-sol
 #     (data/ai_reviewer.json). Never reviews output written by a model of its
 #     own vendor: that step is skipped.
-#   - Hard daily cap (cap_usd_per_day, PT calendar day). A paid call is refused
-#     if spent + worst-case estimate would pass the cap (free models still run).
+#   - No daily spend cap. Today's cost is recorded and does not skip a paid
+#     reviewer or the fixer.
 #   - Every call goes through Provider::OpenRouter->chat (Ledger audit row,
 #     purpose code_review) and also writes its own Ledger row via
 #     AI::Usage->log (request_type code_review) so it shows as its own usage.
@@ -17,9 +16,8 @@ package Comserv::Util::AI::CodeReviewer;
 #     review/should_block/gate_view live in Comserv::Util::AI::ReviewRun:
 #     primary at max_tokens (8000), primary again at 12000 after a cut-off or
 #     failure, alternate, then free coding models from data/ai_model_chains.json
-#     (Comserv::Util::AI::ReviewGate). Vendor independence at every step. When
-#     the daily cap is hit, paid steps are skipped and the free reviewer runs.
-#     The result records which model gave the review (model, pick, attempts).
+#     (Comserv::Util::AI::ReviewGate). Vendor independence at every step. There
+#     is no daily cap. The result records which model gave the review (model, pick, attempts).
 #   - mode 'block' also refuses a parsed review with a high finding, security
 #     below 4, or correctness below 3. The fixer is a third vendor and returns
 #     a diff only; it does not write files.
@@ -51,7 +49,7 @@ sub _free_fixer {
 sub config {
     my ($s) = @_;
     my $c = _read_json($s->config_file) || {};
-    return { enabled => 0, mode => 'warn', cap_usd_per_day => 0.50, primary => 'anthropic/claude-sonnet-5.5',
+    return { enabled => 0, mode => 'warn', primary => 'anthropic/claude-sonnet-5.5',
              alternate => 'openai/gpt-6-sol', fixer => _free_fixer(),
              prices => {}, max_diff_chars => 60000, max_tokens => 8000, free_models => [], %$c };
 }
@@ -211,7 +209,6 @@ sub gate_view { my ($s, $res) = @_; return Comserv::Util::AI::ReviewRun->gate_vi
 sub propose_fix {
     my ($s, $c, %a) = @_;
     my $cfg = $s->config;
-    my ($spent) = $s->spent_today;
     my $fixer = $cfg->{fixer} || _free_fixer();
     $fixer = _free_fixer() if $fixer =~ /v4-pro|north-mini/i;  # never v4-pro; north-mini gone from OpenRouter (Nov 22 2026)
     my %busy = map { vendor($_) => 1 } grep { defined && length } @{ $a{author_models} || [] };
@@ -230,11 +227,6 @@ sub propose_fix {
         'If you cannot fix it safely, return an empty reply.');
     my $user = "Findings:\n$list\n\nDiff:\n" . substr($a{diff}, 0, ($cfg->{max_diff_chars} || 60000));
     my $msgs = [ { role => 'system', content => $sys }, { role => 'user', content => $user } ];
-    my $chars = length($sys) + length($user);
-    my $est = $s->estimate_usd($fixer, $chars, $cfg->{max_tokens});
-    if ($spent + $est > $cfg->{cap_usd_per_day}) {
-        return { ok => 0, skipped => 1, model => $fixer, reason => 'daily cap reached; fixer not called' };
-    }
     my $prov = eval { $c->model('AI2::Provider::OpenRouter') };
     return { ok => 0, skipped => 1, reason => 'OpenRouter provider unavailable' } unless $prov;
     my $r = $prov->chat($c, model => $fixer, messages => $msgs, max_tokens => $cfg->{max_tokens}, purpose => 'code_review');

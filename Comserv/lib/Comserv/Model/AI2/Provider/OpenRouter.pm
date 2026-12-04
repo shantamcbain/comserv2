@@ -261,6 +261,12 @@ sub _chat_http {
         # Ledger audit row carries real dollars, not a token-rate guess.
         usage       => { include => JSON::true },
     };
+    # Reasoning models spend max_tokens thinking; cap the thinking share so a
+    # short job (commit message) still gets an answer (ReplyBudget, todo #2883).
+    # Only models that think by default get the param; others are untouched.
+    if (my $rp = Comserv::Util::AI::ReplyBudget->reasoning_param($c, %args, model => $model)) {
+        $payload->{reasoning} = $rp;
+    }
 
     my $ua = LWP::UserAgent->new(timeout => 180);
     $ua->agent('Comserv-AI/1.0');
@@ -392,7 +398,11 @@ sub _audit_ledger {
             push @chain, $f[3];
             last if @chain >= 4;
         }
-        my $purpose = $a{purpose} // purpose_from_chain(\@chain);
+        # Router::_chat_one forwards its ROUTING purpose (coding/chat/title...)
+        # for ReplyBudget. That is not an audit tag: keep the caller-derived tag
+        # and record the routing purpose beside it. A direct caller's explicit
+        # purpose => 'tag' still wins (todo #2883).
+        my $purpose = ($a{via_router} ? undef : $a{purpose}) // purpose_from_chain(\@chain);
         my $cost = $u->{cost};
         my $model = $r->{model} || $a{model} || 'unknown';
         $model =~ s/^[^|]+\|//;
@@ -400,6 +410,7 @@ sub _audit_ledger {
         require Comserv::Model::AI::Usage;
         my $meta = {
             audit => 1, purpose => $purpose, caller => join(' < ', @chain),
+            ($a{via_router} && defined $a{purpose} && !ref $a{purpose} ? (route_purpose => $a{purpose}) : ()),
             cost_source => (defined $cost ? 'openrouter_usage' : 'none'),
             (defined $r->{id}       ? (generation_id => $r->{id})       : ()),
             (defined $r->{upstream} ? (upstream      => $r->{upstream}) : ()),

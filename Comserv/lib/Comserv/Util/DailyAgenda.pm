@@ -7,17 +7,22 @@ package Comserv::Util::DailyAgenda;
 #   3. data entry (priority 6-7)
 # The same structure is attached to GET /api/planning/my_day as `agenda`.
 #
-# Scheduling: maybe_run() is called from the :3001 health-primary hardware
-# monitor tick (every 5 minutes). It sends only inside a 90-minute window
-# after the per-user send time (default 05:15 America/Vancouver) and only
-# once per user per PT day (state file under ~/.comserv/state/daily_agenda).
+# Scheduling: maybe_run() is called from the health-primary hardware monitor
+# tick (/admin/hardware_monitor/run, every 5 minutes; in production that is the
+# comserv2-web-prod container on :5000) and from script/send_daily_agenda.pl
+# --if-due (workstation cron fallback). It sends only inside a 90-minute window
+# after the per-user send time (default 05:15 America/Vancouver) and only once
+# per user per PT day. The sent-today marker lives in user_preferences (shared
+# by every host on the same ENCY DB) plus a best-effort state file.
 
 use strict;
 use warnings;
 use HTML::Entities qw(encode_entities);
 use File::Path qw(make_path);
 use File::Spec;
+use Fcntl qw(O_CREAT O_EXCL O_WRONLY);
 use DateTime;
+use JSON qw(encode_json);
 
 use constant DEFAULT_SEND_HM     => '05:15';
 use constant DEFAULT_TZ          => 'America/Vancouver';
@@ -445,27 +450,208 @@ sub send_hm_for_user {
 }
 
 # ---- sent-today marker -----------------------------------------------------
+#
+# Why this is more than a file: the production container runs as user
+# `comserv` and /home/comserv/.comserv is root-owned and read-only there, so a
+# home-directory file can never be written. The marker therefore lives in the
+# existing user_preferences table (pref_key planning.agenda_email_last_sent,
+# no schema change) and is shared by every host that talks to the same ENCY
+# database: the prod container tick and the workstation cron cannot double
+# send. A best-effort file marker is kept as a second store.
+#
+# Flow in maybe_run: claim (state "claimed") BEFORE sending, then mark "sent"
+# after success, or release the claim on failure so the next 5-minute tick
+# retries. A claim older than CLAIM_STALE_SEC (a crashed send) is ignored.
+# If no store can be written at all, nothing is sent (never spam every tick).
+
+use constant MARKER_PREF     => 'planning.agenda_email_last_sent';
+use constant CLAIM_STALE_SEC => 20 * 60;
+
+sub marker_pref { MARKER_PREF }
+
+sub _state_dirs {
+    my ($class) = @_;
+    my @d;
+    push @d, File::Spec->catdir($ENV{COMSERV_STATE_DIR}, 'daily_agenda')
+        if $ENV{COMSERV_STATE_DIR};
+    push @d, $STATE_DIR;
+    push @d, '/tmp/comserv/state/daily_agenda';
+    my %seen;
+    return grep { !$seen{$_}++ } @d;
+}
 
 sub _state_path {
-    my ($class, $user_id, $ymd) = @_;
+    my ($class, $user_id, $ymd, $dir) = @_;
     $user_id = 'unknown' unless defined $user_id && "$user_id" =~ /^\d+$/;
     $ymd = $class->today_ymd_pt unless $ymd && $ymd =~ /^\d{4}-\d{2}-\d{2}$/;
-    return File::Spec->catfile($STATE_DIR, "sent.$user_id.$ymd");
+    return File::Spec->catfile($dir || $STATE_DIR, "sent.$user_id.$ymd");
 }
 
+sub _state_fresh {
+    my ($class, $state, $ts) = @_;
+    return 1 if defined $state && $state eq 'sent';
+    return 0 unless defined $state && $state eq 'claimed';
+    return (time - ($ts || 0)) < CLAIM_STALE_SEC ? 1 : 0;
+}
+
+sub _marker_row {
+    my ($class, $schema, $user_id) = @_;
+    return unless $schema && $user_id;
+    return eval {
+        $schema->resultset('UserPreference')
+               ->search({ user_id => $user_id, pref_key => MARKER_PREF }, { rows => 1 })->first;
+    };
+}
+
+# Does any store say today's agenda was sent (or is being sent right now)?
 sub already_sent {
-    my ($class, $user_id, $ymd) = @_;
-    return -e $class->_state_path($user_id, $ymd) ? 1 : 0;
+    my ($class, $user_id, $ymd, %o) = @_;
+    $ymd = $class->today_ymd_pt unless $ymd && $ymd =~ /^\d{4}-\d{2}-\d{2}$/;
+    if (my $row = $class->_marker_row($o{schema}, $user_id)) {
+        my $v = eval { $row->decoded_value };
+        return 1 if ref $v eq 'HASH' && ($v->{date} // '') eq $ymd
+                 && $class->_state_fresh($v->{state}, $v->{ts});
+    }
+    for my $dir ($class->_state_dirs) {
+        my $path = $class->_state_path($user_id, $ymd, $dir);
+        next unless -e $path;
+        my ($state, $ts) = ('sent', 0);
+        if (open my $fh, '<', $path) {
+            my $line = <$fh>; close $fh;
+            ($state, $ts) = ($1, $2) if defined $line && $line =~ /^(sent|claimed)\s+(\d+)/;
+        }
+        return 1 if $class->_state_fresh($state, $ts);
+    }
+    return 0;
 }
 
-sub mark_sent {
+# Write a marker. Not the claim path: this overwrites. Used after a send won.
+sub _write_marker {
+    my ($class, $user_id, $ymd, $state, %o) = @_;
+    my $stored = 0;
+    my $now    = time;
+    my $payload = { date => $ymd, state => $state, ts => $now,
+        at => $class->now_pt->strftime('%Y-%m-%d %H:%M:%S %Z') };
+    if (my $schema = $o{schema}) {
+        my $ok = eval {
+            my $rs  = $schema->resultset('UserPreference');
+            my $row = $rs->find_or_create({ user_id => $user_id, pref_key => MARKER_PREF });
+            $row->set_encoded_value($payload);
+            $row->update;
+            1;
+        };
+        $stored++ if $ok;
+    }
+    for my $dir ($class->_state_dirs) {
+        my $path = $class->_state_path($user_id, $ymd, $dir);
+        eval { make_path($dir, { mode => 0700 }) };
+        if (open my $fh, '>', $path) {
+            print {$fh} "$state $now ", $class->now_pt->strftime('%Y-%m-%d %H:%M:%S %Z'), "\n";
+            close $fh;
+            eval { chmod 0600, $path };
+            $stored++;
+            last;
+        }
+    }
+    return $stored;
+}
+
+# 1 = this host holds the claim, 0 = another host already does, -1 = store down.
+# The insert carries the claimed value, so the unique key (user_id, pref_key)
+# decides the winner in one statement. The loser does not overwrite a live claim.
+sub _claim_db {
+    my ($class, $user_id, $ymd, $schema) = @_;
+    return -1 unless $schema && $user_id;
+    my $rs = eval { $schema->resultset('UserPreference') } or return -1;
+    my $now = time;
+    my $payload = { date => $ymd, state => 'claimed', ts => $now,
+        at => $class->now_pt->strftime('%Y-%m-%d %H:%M:%S %Z') };
+    my $created = eval {
+        $rs->create({
+            user_id    => $user_id,
+            pref_key   => MARKER_PREF,
+            pref_value => encode_json($payload),
+        });
+        1;
+    };
+    return 1 if $created;
+
+    # Take over a stale claim only. The re-read runs inside a transaction when the
+    # schema supports one, so the FOR UPDATE lock is held across the check and the
+    # write; outside a transaction the lock would be released at statement end and
+    # protect nothing. If the schema has no txn_do the unique key is still the
+    # real defence: only the host whose create() succeeded ever reaches here.
+    my $takeover = sub {
+        my $row = eval {
+            $rs->search({ user_id => $user_id, pref_key => MARKER_PREF },
+                        { rows => 1, for => 'update' })->first;
+        };
+        return -1 unless $row;
+        my $v = eval { $row->decoded_value };
+        return 0 if ref $v eq 'HASH' && ($v->{date} // '') eq $ymd
+                 && $class->_state_fresh($v->{state}, $v->{ts});
+        my $ok = eval { $row->set_encoded_value($payload); $row->update; 1 };
+        return $ok ? 1 : -1;
+    };
+    my $won = eval {
+        $schema->can('txn_do') ? $schema->txn_do($takeover) : $takeover->();
+    };
+    return defined $won ? $won : -1;
+}
+
+# O_EXCL so a second process on this host cannot also claim the file.
+sub _claim_file {
     my ($class, $user_id, $ymd) = @_;
-    eval { make_path($STATE_DIR, { mode => 0700 }) };
-    my $path = $class->_state_path($user_id, $ymd);
-    open my $fh, '>', $path or return 0;
-    print {$fh} $class->now_pt->strftime('%Y-%m-%d %H:%M:%S %Z'), "\n";
-    close $fh;
-    eval { chmod 0600, $path };
+    my $now = time;
+    for my $dir ($class->_state_dirs) {
+        eval { make_path($dir, { mode => 0700 }) };
+        my $path = $class->_state_path($user_id, $ymd, $dir);
+        if (sysopen my $fh, $path, O_CREAT | O_EXCL | O_WRONLY, 0600) {
+            print {$fh} "claimed $now ", $class->now_pt->strftime('%Y-%m-%d %H:%M:%S %Z'), "\n";
+            close $fh;
+            return 1;
+        }
+        next unless -e $path;
+        my ($state, $ts) = ('sent', 0);
+        if (open my $fh, '<', $path) {
+            my $line = <$fh>; close $fh;
+            ($state, $ts) = ($1, $2) if defined $line && $line =~ /^(sent|claimed)\s+(\d+)/;
+        }
+        next if $class->_state_fresh($state, $ts);
+        unlink $path;
+        if (sysopen my $fh, $path, O_CREAT | O_EXCL | O_WRONLY, 0600) {
+            print {$fh} "claimed $now ", $class->now_pt->strftime('%Y-%m-%d %H:%M:%S %Z'), "\n";
+            close $fh;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+sub claim_send {
+    my ($class, $uid, $ymd, %o) = @_;
+    my $db = $o{schema} ? $class->_claim_db($uid, $ymd, $o{schema}) : -1;
+    return 0 if $db == 0;
+    my $file = $class->_claim_file($uid, $ymd);
+    return 0 if $db < 0 && !$file;
+    return ($db > 0 ? 1 : 0) + ($file ? 1 : 0);
+}
+sub mark_sent { my ($class, $uid, $ymd, %o) = @_; return $class->_write_marker($uid, $ymd, 'sent', %o) }
+
+# Failed send: forget the claim so the next tick can retry.
+sub release_claim {
+    my ($class, $user_id, $ymd, %o) = @_;
+    if (my $row = $class->_marker_row($o{schema}, $user_id)) {
+        my $v = eval { $row->decoded_value };
+        eval { $row->delete } if ref $v eq 'HASH' && ($v->{state} // '') eq 'claimed';
+    }
+    for my $dir ($class->_state_dirs) {
+        my $path = $class->_state_path($user_id, $ymd, $dir);
+        next unless -e $path;
+        my $state = '';
+        if (open my $fh, '<', $path) { my $l = <$fh>; close $fh; $state = $1 if defined $l && $l =~ /^(\w+)/ }
+        unlink $path if $state eq 'claimed';
+    }
     return 1;
 }
 
@@ -509,6 +695,18 @@ sub recipient_email {
     return;
 }
 
+# Site whose SMTP settings the agenda uses. Order: stash/session (a real web
+# request), then the CSC site row by name. Returns undef when none is found.
+sub resolve_site_id {
+    my ($class, $c, $schema) = @_;
+    my $id = eval { $c->stash->{site_id} } || eval { $c->session->{site_id} };
+    return $id if $id;
+    my $row = eval {
+        ($schema || $c->model('DBEncy'))->resultset('Site')->find({ name => 'CSC' });
+    };
+    return $row ? $row->id : undef;
+}
+
 sub send_agenda {
     my ($class, $c, %opts) = @_;
     my $user    = $opts{user} or return { ok => 0, error => 'no user' };
@@ -535,10 +733,16 @@ sub send_agenda {
         return { ok => 1, dry_run => 1, to => $to, subject => $subj, html => $html, text => $text, day => $day };
     }
 
+    # The health tick is a bare curl with no session and no site, and SMTP
+    # settings are per site in the DB, so resolve the CSC site explicitly.
+    my $site_id = $opts{site_id} || $class->resolve_site_id($c, $schema);
+    return { ok => 0, error => 'no site_id for SMTP config', to => $to, subject => $subj }
+        unless $site_id;
+
     my $ok = eval {
         $c->model('Mail')->send_email(
             $c, $to, $subj, $html,
-            $opts{site_id} || $c->stash->{site_id} || $c->session->{site_id},
+            $site_id,
             {
                 html      => 1,
                 text_body => $text,
@@ -552,7 +756,7 @@ sub send_agenda {
         $err =~ s/\s+at\s+\S+\s+line\s+\d+.*//s;
         return { ok => 0, error => $err, to => $to, subject => $subj };
     }
-    $class->mark_sent($user->{user_id}, $date) unless $opts{test} || $opts{no_mark};
+    $class->mark_sent($user->{user_id}, $date, schema => $schema) unless $opts{test} || $opts{no_mark};
     return { ok => 1, to => $to, subject => $subj, date => $date };
 }
 
@@ -597,7 +801,17 @@ sub candidate_users {
     return \@users;
 }
 
-# Called from the :3001 health-primary tick. Never dies to the caller.
+sub _log {
+    my ($class, $c, $level, $msg) = @_;
+    eval {
+        require Comserv::Util::Logging;
+        Comserv::Util::Logging->instance->log_with_details($c, $level, __FILE__, __LINE__, 'daily_agenda', $msg);
+    };
+}
+
+# Called from the health-primary tick (/admin/hardware_monitor/run): the prod
+# container on :5000, or any dev server that is health primary. Also called by
+# script/send_daily_agenda.pl --if-due. Never dies to the caller.
 sub maybe_run {
     my ($class, $c, %opts) = @_;
     my $out = eval { $class->_maybe_run($c, %opts) };
@@ -633,22 +847,29 @@ sub _maybe_run {
             push @skipped, { username => $user->{username}, reason => "outside window ($hm)" };
             next;
         }
-        if (!$opts{force} && $class->already_sent($user->{user_id}, $date)) {
+        if (!$opts{force} && $class->already_sent($user->{user_id}, $date, schema => $schema)) {
             push @skipped, { username => $user->{username}, reason => 'already sent today' };
             next;
         }
-        my $res = $class->send_agenda($c, user => $user, date => $date, schema => $schema, test => $opts{test});
+        # Claim first so a second tick or host cannot send at the same time.
+        # A real (non-test) send needs at least one working marker store.
+        my $claimed = $opts{test} ? 1
+                    : $class->claim_send($user->{user_id}, $date, schema => $schema);
+        unless ($claimed) {
+            push @skipped, { username => $user->{username}, reason => 'no marker store writable; not sending' };
+            $class->_log($c, 'error', "Daily agenda NOT sent for $user->{username}: no marker store (user_preferences and state dir both unwritable)");
+            next;
+        }
+        my $res = $class->send_agenda($c, user => $user, date => $date, schema => $schema,
+                                      test => $opts{test}, no_mark => 1);
         if ($res->{ok}) {
+            $class->mark_sent($user->{user_id}, $date, schema => $schema) unless $opts{test};
             push @sent, $res;
-            eval {
-                require Comserv::Util::Logging;
-                Comserv::Util::Logging->instance->log_with_details(
-                    $c, 'info', __FILE__, __LINE__, 'daily_agenda',
-                    "Sent daily agenda to $res->{to} subject=$res->{subject}"
-                );
-            };
+            $class->_log($c, 'info', "Sent daily agenda to $res->{to} subject=$res->{subject}");
         } else {
+            $class->release_claim($user->{user_id}, $date, schema => $schema) unless $opts{test};
             push @skipped, { username => $user->{username}, reason => $res->{error} };
+            $class->_log($c, 'error', "Daily agenda send FAILED for $user->{username} to " . ($res->{to} // '?') . ": " . ($res->{error} // 'unknown') . " (will retry on the next tick inside the window)");
         }
     }
     return { skipped => (@sent ? 0 : 1), sent => \@sent, not_sent => \@skipped, date => $date };

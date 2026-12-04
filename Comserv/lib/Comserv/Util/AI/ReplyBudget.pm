@@ -59,7 +59,10 @@ sub is_coding_call {
 
     my $purpose = $args{purpose};
     $purpose = '' unless defined $purpose && !ref $purpose;
-    return 1 if lc($purpose) eq 'coding' && $phase ne '' && $phase ne 'clarify';
+    # purpose => 'coding' counts even when no phase was given (Git commit-message
+    # suggest sets none, 2026-12-02 / todo #2883); only the read-only clarify
+    # phase is excluded.
+    return 1 if lc($purpose) eq 'coding' && $phase ne 'clarify';
 
     return 0;
 }
@@ -82,6 +85,58 @@ sub reply_max_tokens {
         return $mt > CODING_MAX_TOKENS ? $mt : CODING_MAX_TOKENS;
     }
     return $mt;
+}
+
+# --------------------------------------------------------------------------
+# Reasoning cap (todo #2883). A reasoning model counts its thinking against
+# max_tokens, so a short job (a commit message) can spend the whole output
+# cap thinking and return content="" with finish_reason=length. OpenRouter's
+# unified `reasoning` parameter caps the thinking part separately:
+#   "reasoning": { "max_tokens": N }   (effort-only models derive an effort
+#                                       level from N as a share of max_tokens)
+# It is sent ONLY for models in @REASONING_MODEL_RE (models that think by
+# default). It is never sent to others, because on e.g. Anthropic models
+# reasoning.max_tokens would TURN ON extended thinking for a call that did not
+# ask for it. Add a pattern here when a new always-thinking model joins a chain.
+# --------------------------------------------------------------------------
+our @REASONING_MODEL_RE = (
+    qr/nemotron/i, qr/deepseek[^\/]*\/[^\/]*(?:r1|reason)/i, qr/\bqwq\b/i,
+    qr/(?:^|\/)hy3/i, qr/gpt-oss/i, qr/[-:\/]thinking\b/i, qr/reasoning/i,
+);
+
+# OpenRouter / Anthropic need at least 1024 reasoning tokens.
+use constant MIN_REASONING_TOKENS => 1024;
+# Default ceiling for the thinking share of one reply.
+use constant MAX_REASONING_TOKENS => 8192;
+
+sub is_reasoning_model {
+    my ($class, $model) = @_;
+    return 0 unless defined $model && !ref $model && length $model;
+    $model =~ s/^[^|]+\|//;
+    return (grep { $model =~ $_ } @REASONING_MODEL_RE) ? 1 : 0;
+}
+
+# reasoning_param($class, $c, %args) -> { max_tokens => N } | undef
+#   %args: model, max_tokens, purpose, phase, reasoning_max_tokens (explicit
+#   cap from the caller, e.g. 2048 for a short commit message).
+# The cap is never more than half of the reply budget, so at least half is left
+# for the answer. Returns undef (send nothing) for non-reasoning models or when
+# the budget is too small to cap safely.
+sub reasoning_param {
+    my ($class, $c, %args) = @_;
+    return undef unless $class->is_reasoning_model($args{model});
+
+    my $total = $class->reply_max_tokens($c, %args);
+    my $half  = int($total / 2);
+    return undef if $half < MIN_REASONING_TOKENS;
+
+    my $want = $args{reasoning_max_tokens};
+    $want = MAX_REASONING_TOKENS
+        unless defined $want && !ref $want && $want =~ /^\d+$/ && $want > 0;
+    $want = int $want;
+    $want = $half if $want > $half;
+    $want = MIN_REASONING_TOKENS if $want < MIN_REASONING_TOKENS;
+    return { max_tokens => $want };
 }
 
 # --------------------------------------------------------------------------

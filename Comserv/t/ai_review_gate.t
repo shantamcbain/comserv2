@@ -269,31 +269,31 @@ is_deeply(
 }
 
 # ---------------------------------------------------------------------------
-# 8) cap hit goes to free reviewer
+# 8) high spend still uses the primary reviewer
 # ---------------------------------------------------------------------------
 {
     my $q = T::Q->new($GOOD);
     my ($rv, $r) = run_review(fresh_root(spent => 0.499), $q);
 
-    ok($r->{ok}, 'cap hit: reviewed by free model');
-    is($r->{model}, 'cohere/north-mini-code:free', 'cap hit: model is free coder');
-    is($r->{pick}, 'free', 'cap hit: pick free');
-    is($r->{cap_hit}, 1, 'cap hit: flag set');
-    is(scalar @{ $q->calls }, 1, 'cap hit: exactly one call');
-    is($q->calls->[0]{model}, 'cohere/north-mini-code:free', 'cap hit: the call was the free model');
-    is($q->calls->[0]{max_tokens}, 12000, 'cap hit: free model got 12000 tokens');
+    ok($r->{ok}, 'high spend: reviewed');
+    is($r->{model}, 'anthropic/claude-sonnet-5.5', 'high spend: model is primary');
+    is($r->{pick}, 'primary', 'high spend: pick primary');
+    ok(!$r->{cap_hit}, 'high spend: no cap flag');
+    is(scalar @{ $q->calls }, 1, 'high spend: exactly one call');
+    is($q->calls->[0]{model}, 'anthropic/claude-sonnet-5.5', 'high spend: the call was Sonnet');
 }
 
 # ---------------------------------------------------------------------------
-# 9) cap hit, no free model
+# 9) high spend, no free model, still uses the primary
 # ---------------------------------------------------------------------------
 {
     my $q = T::Q->new($GOOD);
     my ($rv, $r) = run_review(fresh_root(spent => 0.499, no_chains => 1), $q);
 
-    is(scalar @{ $q->calls }, 0, 'cap, no free: no calls');
-    like($r->{reason}, qr/^daily cap reached and no free reviewer model/, 'cap, no free: reason');
-    assert_blocked($rv, $r, 'cap, no free');
+    ok($r->{ok}, 'high spend, no free: reviewed');
+    is($r->{model}, 'anthropic/claude-sonnet-5.5', 'high spend, no free: model is primary');
+    is(scalar @{ $q->calls }, 1, 'high spend, no free: primary was called');
+    ok(!$rv->should_block($r), 'high spend, no free: not blocked');
 }
 
 # ---------------------------------------------------------------------------
