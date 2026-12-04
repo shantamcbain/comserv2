@@ -120,6 +120,18 @@ sub owner_map {
     return \%map;
 }
 
+# Where documentation findings are filed: the Documentation branch's project,
+# not the project id stamped on the page. Unset when that branch has no
+# project_id, so the caller keeps the old routing instead of inventing an owner.
+sub docs_owner {
+    my ($class) = @_;
+    require Comserv::Util::Git;
+    my $cfg = eval { Comserv::Util::Git->_worktree_config() } || {};
+    my $b = $cfg->{branches}{Documentation} || {};
+    return undef unless defined $b->{project_id} && $b->{project_id} =~ /^\d+$/;
+    return { branch => 'Documentation', project_id => 0 + $b->{project_id} };
+}
+
 # Where findings with no owning branch go: main, under Release Engineering.
 sub routing_fallback {
     my ($class) = @_;
@@ -225,9 +237,23 @@ sub build {
     my $owners = $class->owner_map();
     $report->{owners}   = $owners;
     $report->{fallback} = $class->routing_fallback();
+    $report->{docs_owner} = $class->docs_owner();
     $report->{drift}    = [ map { { project_id => $_, branch => $owners->{$_}{branch},
                                     also => $owners->{$_}{also} } }
                             grep { @{ $owners->{$_}{also} || [] } } keys %$owners ];
+
+    my $div = Comserv::Util::FreshnessAudit->db_page_divergence(
+        index_rows => $class->_index_hashes($c, $app_root),
+    );
+    if (($div->{counts}{findings} // 0) > 0) {
+        $report->{docs}{rows} ||= [];
+        push @{ $report->{docs}{rows} }, @{ $div->{rows} };
+        $report->{docs}{counts}{findings} = ($report->{docs}{counts}{findings} // 0)
+            + $div->{counts}{findings};
+        $report->{docs}{counts}{db_diverged} = $div->{counts}{db_diverged};
+        $report->{counts}{findings} = ($report->{counts}{findings} // 0) + $div->{counts}{findings};
+        $report->{totals}{findings} = ($report->{totals}{findings} // 0) + $div->{counts}{findings};
+    }
 
     $_cache = { at => $now, report => $report };
     return $report;
@@ -247,6 +273,75 @@ sub _today {
     return $t->{today} if $t && $t->{today};
     my @lt = localtime;
     return sprintf('%04d-%02d-%02d', $lt[5] + 1900, $lt[4] + 1, $lt[3]);
+}
+
+# Stored catalog hashes compared with the file on disk. A missing table is not
+# a finding: the .tt is still the page until a row exists. A failed read is logged.
+sub _index_hashes {
+    my ($class, $c, $app_root) = @_;
+    my $schema = eval { $c && $c->model('DBEncy') };
+    return [] unless $schema;
+    my $rs = eval { $schema->resultset('DocumentationMetadataIndex') };
+    if ($@ || !$rs) {
+        _log_index($c, $@ || 'DocumentationMetadataIndex unavailable');
+        return [];
+    }
+    my $it = eval { $rs->search({}, { columns => [qw(file_path content_hash)] }) };
+    if ($@ || !$it) {
+        _log_index($c, $@ || 'DocumentationMetadataIndex search failed');
+        return [];
+    }
+    require Digest::SHA;
+    my @rows;
+    my $n = 0;
+    eval {
+        while (my $r = $it->next) {
+            last if ++$n > 2000;
+            my $rel = $r->file_path // '';
+            next if $rel eq '';
+            my $stored = $r->content_hash // '';
+            next if $stored eq '';
+            my $abs = _index_file($app_root, $rel);
+            my $file_hash = 'MISSING';
+            if ($abs && -f $abs) {
+                open my $fh, '<', $abs or die "open $abs: $!";
+                local $/;
+                $file_hash = Digest::SHA::sha256_hex(scalar <$fh>);
+                close $fh;
+            }
+            push @rows, { file_path => $rel, content_hash => $stored, file_hash => $file_hash };
+        }
+        1;
+    } or do {
+        _log_index($c, $@);
+        return \@rows;
+    };
+    return \@rows;
+}
+
+sub _index_file {
+    my ($app_root, $rel) = @_;
+    return $rel if $rel =~ m{^/} && -f $rel;
+    for my $cand (
+        "$app_root/$rel",
+        "$app_root/root/Documentation/$rel",
+        "$app_root/" . ($rel =~ s{^Comserv/}{}r),
+    ) {
+        return $cand if -f $cand;
+    }
+    return "$app_root/$rel";
+}
+
+sub _log_index {
+    my ($c, $err) = @_;
+    $err //= 'documentation index read failed';
+    $err =~ s/\s+at\s+.*//s;
+    eval {
+        require Comserv::Util::Logging;
+        Comserv::Util::Logging->log_with_details(
+            $c, 'error', __FILE__, __LINE__, '_index_hashes', $err);
+        1;
+    };
 }
 
 1;

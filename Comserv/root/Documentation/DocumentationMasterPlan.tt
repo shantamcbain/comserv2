@@ -4,13 +4,13 @@
     roles = "admin,developer"
     TemplateType = "Documentation"
     category = "system"
-    page_version = "1.0"
-    last_updated = "2026-08-25"
+    page_version = "1.1"
+    last_updated = "2026-11-26"
     site_specific = "false"
-    project_id = "138"
-    project_code = "DOCMASTER"
+    project_id = "47"
+    project_code = "Doc"
 %]
-[% PageVersion = 'Documentation/DocumentationMasterPlan.tt,v 1.0 2026/08/25 shanta Exp - Coordinator for all documentation plans; links existing doc plans, audit, work items' %]
+[% PageVersion = 'Documentation/DocumentationMasterPlan.tt,v 1.1 2026/11/26 shanta Exp - #47 Doc is the documentation master; end-of-day audit files out-of-sync pages there' %]
 [% IF c.session.debug_mode == 1 %][% PageVersion %][% END %]
 
 <div class="container masterplan">
@@ -18,8 +18,8 @@
 <h1 id="top">Documentation Master Plan</h1>
 
 <div class="last-updated doc-muted">
-    Created: 2026-08-25 &nbsp;|&nbsp; Version: 1.0 &nbsp;|&nbsp; Status: COORDINATOR
-    &nbsp;|&nbsp; Parent project: <a href="/project/details?project_id=138" class="doc-link">#138 PLANNING</a>
+    Created: 2026-08-25 &nbsp;|&nbsp; Version: 1.1 &nbsp;|&nbsp; Status: COORDINATOR
+    &nbsp;|&nbsp; Parent project: <a href="/project/details?project_id=47" class="doc-link">#47 Doc</a>
 </div>
 
 <p>This is the <strong>single entry point for documentation work</strong>. It does not replace any
@@ -42,6 +42,29 @@ PROJECT = PLAN, PHASE = sub-project, STEP = todo. No abstract "Phase N".</p>
     <a href="[% c.uri_for('/Documentation/STANDARD') %]" class="doc-link">Documentation System Standard</a>
     — human-readable / navigable pages that match the code, SQL catalog, JSON abandoned.
     This coordinator stays the audit + work-item list. Do not start a third “docs system” plan.
+</div>
+
+<div class="doc-info">
+    <strong>Now (2026-11-26).</strong> The documentation master is existing project
+    <a href="/project/details?project_id=47" class="doc-link">#47 Doc</a>.
+    Its self-parent is cleared. <a href="/project/details?project_id=92" class="doc-link">#92 Comserv Documentation</a>
+    is a child of #47. #37 stays under #47. #93, #94 and #95 stay under #92, so they sit in the one tree.
+    #138 is PLANNING, not a documentation master. <code>DOCMASTER</code> was a label on the wrong project.
+</div>
+
+<div class="doc-info">
+    <strong>Keeping pages current.</strong> <code>script/workday_standard.pl --end-of-day</code> files the
+    freshness audit before it stops servers. Documentation findings — stale plans, pages that do not
+    parse, a database hash that does not match the file, and code with no page — go to #47, not to the
+    feature project stamped on the page. The 22:00 crontab runs the main checkout, so this branch's
+    script is what that job runs after the next merge to main.
+</div>
+
+<div class="doc-info">
+    <strong>Database pages.</strong> The <code>.tt</code> is the page until a
+    <code>documentationmetadataindex</code> row's <code>content_hash</code> matches the file.
+    A parse error means the rendered page is not the <code>.tt</code>. Do not delete the file first.
+    A row with no hash yet is not a finding.
 </div>
 
 <h2 id="summary">Summary (read this first)</h2>
@@ -102,8 +125,8 @@ PROJECT = PLAN, PHASE = sub-project, STEP = todo. No abstract "Phase N".</p>
 
 <h2 id="workitems">Work items (each = a STEP/todo under this plan)</h2>
 
-<p>These are the concrete jobs. Track them as todos under project <strong>#138 DOCMASTER</strong>
-(child of #138 PLANNING). No "Phase N" labels — each item names what it is.</p>
+<p>These are the concrete jobs. Track them as todos under project <strong>#47 Doc</strong>.
+No "Phase N" labels — each item names what it is.</p>
 
 <table class="doc-table">
     <tr><th class="doc-th">Work item</th><th class="doc-th">Why</th><th class="doc-th">Size</th></tr>
