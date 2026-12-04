@@ -180,4 +180,30 @@ for my $f (qw(lib/Comserv/Util/Opnsense.pm lib/Comserv/Controller/Admin/Infrastr
 }
 my $tt = do { local $/; open my $s, '<', "$root/root/admin/infrastructure/opnsense.tt" or die; <$s> };
 unlike($tt, qr/opnsense_config\.(key|secret)/, 'template never renders the key or secret');
+
+# --- host change must not keep a stored key (todo #2934) -------------
+my $H = \&Comserv::Util::Opnsense::host_change_needs_reentry;
+ok(!$H->({ host => '10.0.0.1' }, { host => '10.0.0.1', key => '', secret => '' }),
+   'same host, blank key: keeping the stored key is allowed');
+ok($H->({ host => '10.0.0.1' }, { host => '10.0.0.2', key => '', secret => '' }),
+   'host change, blank key and secret: refuse');
+ok($H->({ host => '10.0.0.1' }, { host => '10.0.0.2', key => 'NEWKEY', secret => '' }),
+   'host change, blank secret: refuse');
+ok($H->({ host => '10.0.0.1' }, { host => '10.0.0.2', key => '', secret => 'NEWSECRET' }),
+   'host change, blank key: refuse');
+ok(!$H->({ host => '10.0.0.1' }, { host => '10.0.0.2', key => 'NEWKEY', secret => 'NEWSECRET' }),
+   'host change with key and secret re-entered: allowed');
+ok(!$H->({ host => '' }, { host => '10.0.0.2', key => '', secret => '' }),
+   'first save, no stored host: not a host change');
+ok(!$H->({ host => ' 10.0.0.1 ' }, { host => '10.0.0.1', key => '', secret => '' }),
+   'trimmed same host is not a change');
+
+my $infra = do { local $/; open my $ih, '<', "$root/lib/Comserv/Controller/Admin/Infrastructure.pm" or die; <$ih> };
+ok($infra =~ /sub opnsense_save_config.*?return unless \$self->_opn_key_post_ok\(\$c\)/s,
+   'save uses the same CSRF/admin POST check as rotate');
+ok($infra =~ /host_change_needs_reentry/, 'save refuses a host change with a blank key');
+my ($save_form) = $tt =~ m{<form method="POST" action="\[% c\.uri_for\('/admin/infrastructure/opnsense/save'\) %\]"[^>]*>(.*?)</form>}s;
+ok($save_form && $save_form =~ /name="csrf"/, 'save form includes the csrf token');
+ok($save_form && $save_form =~ /opnsense_is_admin/, 'save button is admin-only');
+
 done_testing;

@@ -538,11 +538,8 @@ sub opnsense_index :Path('/admin/infrastructure/opnsense') :Args(0) {
 
 sub opnsense_save_config :Path('/admin/infrastructure/opnsense/save') :Args(0) {
     my ($self, $c) = @_;
-
-    unless ($c->req->method eq 'POST') {
-        $c->response->redirect($c->uri_for('/admin/infrastructure/opnsense'));
-        return;
-    }
+    # Same CSRF + POST + admin-only check as import / rotate / delete (todo #2934).
+    return unless $self->_opn_key_post_ok($c);
 
     my $params  = $c->req->body_parameters;
     my $config  = {
@@ -552,6 +549,15 @@ sub opnsense_save_config :Path('/admin/infrastructure/opnsense/save') :Args(0) {
         secret  => $params->{secret} || '',
         verify_ssl => ($params->{verify_ssl} ? 1 : 0),
     };
+
+    # Blank key/secret keep the stored values. That must not follow a host
+    # change, or the stored key would be sent to the new host on the next use.
+    my $current = $self->_load_opnsense_config($c);
+    if (Comserv::Util::Opnsense::host_change_needs_reentry($current, $config)) {
+        $c->flash->{error_msg} = 'The host was changed. Paste the API key and secret again so the stored key is not sent to the new host. Nothing was saved.';
+        $c->response->redirect($c->uri_for('/admin/infrastructure/opnsense'));
+        return;
+    }
 
     if ($self->_save_opnsense_config($c, $config)) {
         $c->flash->{success_msg} = 'OPNsense configuration saved. The API key and secret are stored encrypted.';

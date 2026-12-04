@@ -75,10 +75,31 @@ sub secret_status {
     return \%out;
 }
 
+# True when a save would reuse a stored key against a different host
+# (todo #2934): the posted host differs from the stored host, and the
+# key or secret field is blank (blank keeps the stored credential).
+# The controller must refuse and ask for both to be entered again.
+# Leading/trailing space is ignored so a typo-trim is not a "change".
+sub host_change_needs_reentry {
+    my ($stored, $posted) = @_;
+    $stored ||= {};
+    $posted ||= {};
+    my $old = defined $stored->{host} ? $stored->{host} : '';
+    my $new = defined $posted->{host} ? $posted->{host} : '';
+    $old =~ s/^\s+|\s+$//g;
+    $new =~ s/^\s+|\s+$//g;
+    return 0 unless length $old && $new ne $old;
+    my $key    = defined $posted->{key}    ? $posted->{key}    : '';
+    my $secret = defined $posted->{secret} ? $posted->{secret} : '';
+    return (!length $key || !length $secret) ? 1 : 0;
+}
+
 # Upserts the config into app_secrets. Key and secret are encrypted.
 # Blank key/secret leave the stored values alone (a blank password field
 # must not wipe the credential). Dies when no DB handle is available or
 # encryption fails; never writes a file.
+# A host change with a blank key or secret must be refused by the
+# caller (see host_change_needs_reentry) before this is invoked.
 sub save_config {
     my ($h, $config, $who) = @_;
     my $dbh = _dbh($h) or die "No database handle for app_secrets; OPNsense config not saved\n";

@@ -659,6 +659,7 @@ secret=anotherLongRandomString...</pre>
         </div>
         <div id="opn-section-config" class="panel-body collapsible-content">
             <form method="POST" action="[% c.uri_for('/admin/infrastructure/opnsense/save') %]" class="config-form">
+                <input type="hidden" name="csrf" value="[% opnsense_csrf | html %]">
                 <div style="display:grid; grid-template-columns: 1fr 1fr; gap: 16px;">
                     <div>
                         <label for="host">OPNsense Host / IP
@@ -691,7 +692,11 @@ secret=anotherLongRandomString...</pre>
                         </label>
                     </div>
                 </div>
+                [% IF opnsense_is_admin %]
                 <button type="submit" class="btn btn-primary" style="margin-top:10px;">Save Configuration</button>
+                [% ELSE %]
+                <p style="margin-top:10px;">Only an admin can save the OPNsense host, key, or secret.</p>
+                [% END %]
             </form>
             [%# ── Key management (todo #2856) ── %]
             [% lf = opnsense_legacy_file %]
