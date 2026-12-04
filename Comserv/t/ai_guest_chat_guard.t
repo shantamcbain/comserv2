@@ -114,7 +114,9 @@ for my $t ('What are your opening hours?', 'How do I contact the admin of the si
 
 # --- controller wiring (static: guests cannot reach tools) -------------------
 open my $fh, '<', 'lib/Comserv/Controller/AI2.pm' or die; my $src = do { local $/; <$fh> }; close $fh;
-for my $needle ('!$is_guest_chat && !$skip_role_prompt && !$editor_skip_writes) && eval { require Comserv::Model::AI2::HelpDeskTicketCreate',
+# HelpDesk tickets are the one write guests may start (public-form parity, SpamGuard); todo/photo/etc. stay logged-in only.
+for my $needle ('(!$skip_role_prompt && !$editor_skip_writes) && eval { require Comserv::Model::AI2::HelpDeskTicketCreate',
+                '!$is_guest_chat && !$skip_role_prompt && !$editor_skip_writes_early->())',
                 'my $gitfix_hit = $is_guest_chat ? undef', '(!$is_guest_chat) && (!$editor_prog)',
                 '!$is_guest_chat && (lc($agent_id)', '($editor_skip_writes || $is_guest_chat) ? 1 : 0', "scrub_request(\$json_data)") {
     (my $n = $needle) =~ s/\s+/\\s*/g; $n = quotemeta($needle); $n =~ s/\\\s+/\\s+/g;

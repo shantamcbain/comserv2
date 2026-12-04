@@ -13,7 +13,7 @@
     const config = {
         apiEndpoints: {
             generateResponse: '/ai2/chat',
-            agentsConfig: '/static/config/agents.json'
+            agentsConfig: '/ai2/agents'
         },
         maxRetries: 3,      // Max retries for failed API calls
     };
@@ -216,7 +216,7 @@
         return fetch(config.apiEndpoints.agentsConfig)
             .then(response => {
                 if (!response.ok) {
-                    console.error('Failed to load agents.json:', response.status);
+                    console.error('Failed to load /ai2/agents:', response.status);
                     return null;
                 }
                 return response.json();
@@ -448,6 +448,11 @@
     // ── _getTemplatePathForPage ────────────────────────────────────────────────
     // Maps the current page URL to its TT2 template file path (relative to project root).
     function _getTemplatePathForPage(pathname) {
+        var cleanPath = (pathname || '').replace(/\/$/, '') || '/';
+        // AF-10: staff-only template paths stay off the public map.
+        var isStaff = !!(typeof state !== 'undefined' && state && (state.isAdmin || state.roleRank >= 2))
+            || !!(window.ComservConfig && window.ComservConfig.isAdmin);
+        if (/^\/(admin|ai2|api)\b/i.test(cleanPath) && !isStaff) return null;
         var map = {
             '/':              'root/CSC/CSC.tt',
             '/CSC':           'root/CSC/CSC.tt',
@@ -461,8 +466,10 @@
             '/shop':          'root/shop/index.tt',
             '/Documentation': 'root/Documentation/index.tt',
             '/ai':            'root/ai/index.tt',
-            '/admin':         'root/admin/index.tt',
         };
+        if (isStaff) {
+            map['/admin'] = 'root/admin/index.tt';
+        }
         var clean = pathname.replace(/\/$/, '') || '/';
         if (map[clean]) return map[clean];
         for (var key in map) {
@@ -3586,11 +3593,8 @@
         { url: '/ENCY/symptoms',         concepts: ['signs', 'hive symptoms', 'bee symptoms', 'warning signs', 'colony symptoms'] },
         { url: '/ENCY/Constituent',      concepts: ['active compounds', 'chemical constituents', 'phytochemicals', 'active ingredients'] },
         { url: '/ENCY/formula',          concepts: ['remedy', 'remedies', 'preparation', 'preparations', 'compound formula', 'herbal recipe'] },
-        { url: '/Inventory/invoice/new', concepts: ['new invoice', 'add invoice', 'create invoice', 'log bill', 'record bill', 'enter bill', 'new bill'] },
-        { url: '/Apiary/voice_recordings', concepts: ['voice recordings', 'voice recording library', 'voice notes', 'all voice recordings', 'transcripts', 'voice transcripts', 'recorded inspections'] },
         { url: '/HelpDesk',              concepts: ['get help', 'support system', 'contact support', 'tech support', 'it support'] },
         { url: '/BMaster',              concepts: ['beekeeping home', 'bee management', 'beemaster', 'bee master home'] },
-        { url: '/Apiary/HiveManagement', concepts: ['manage hives', 'my hives', 'hive list', 'hive overview'] },
     ];
 
     // Static nav entries always available regardless of current page links.
@@ -3603,76 +3607,21 @@
         { label: 'chat history',               url: '/ai/conversations' },
         { label: 'ai chat',                    url: '/ai' },
         { label: 'ai',                         url: '/ai' },
-        { label: 'manage api keys',            url: '/ai/manage_api_keys' },
-        { label: 'api keys',                   url: '/ai/manage_api_keys' },
-        { label: 'manage ai models',           url: '/ai/models' },
-        { label: 'ai models',                  url: '/ai/models' },
-        { label: 'models',                     url: '/ai/models' },
         { label: 'helpdesk',                   url: '/HelpDesk' },
         { label: 'help desk',                  url: '/HelpDesk' },
         { label: 'submit a ticket',            url: '/HelpDesk/ticket/new' },
-        { label: 'todo list',                  url: '/todo' },
-        { label: 'todos',                      url: '/todo' },
-        { label: 'projects',                   url: '/project' },
-        { label: 'daily plan',                 url: '/planning/daily' },
         { label: 'documentation',              url: '/Documentation' },
         { label: 'encyclopedia',               url: '/ENCY' },
         { label: 'ency',                       url: '/ENCY' },
-        { label: 'admin',                      url: '/admin' },
-        { label: 'admin dashboard',            url: '/admin' },
-        { label: 'schema compare',             url: '/admin/schema_compare' },
-        { label: 'schema comparison',          url: '/admin/schema_compare' },
-        { label: 'schema_compare',             url: '/admin/schema_compare' },
-        { label: 'compare schema',             url: '/admin/schema_compare' },
-        { label: 'admin users',                url: '/admin/users' },
-        { label: 'users',                      url: '/admin/users' },
-        { label: 'admin logs',                 url: '/admin/logs' },
-        { label: 'logs',                       url: '/admin/logs' },
-        { label: 'system info',                url: '/admin/system_info' },
-        { label: 'admin settings',             url: '/admin/settings' },
-        { label: 'settings',                   url: '/admin/settings' },
-        { label: 'docker containers',          url: '/admin/docker-containers' },
-        { label: 'docker',                     url: '/admin/docker-containers' },
-        { label: 'security scan',              url: '/admin/security-scan' },
-        { label: 'link crawler',               url: '/admin/security-scan' },
-        { label: 'crawler',                    url: '/admin/security-scan' },
-        { label: 'link checker',               url: '/admin/security-scan' },
-        { label: 'check links',                url: '/admin/security-scan' },
-        { label: 'broken links',               url: '/admin/security-scan' },
-        { label: 'git',                        url: '/admin/git' },
-        { label: 'git dashboard',              url: '/admin/git' },
-        { label: 'git pull',                   url: '/admin/git' },
-        { label: 'git push',                   url: '/admin/git' },
-        { label: 'git commit',                 url: '/admin/git' },
-        { label: 'git status',                 url: '/admin/git' },
-        { label: 'git stash',                  url: '/admin/git' },
-        { label: 'branches',                   url: '/admin/git' },
-        { label: 'branch management',          url: '/admin/git' },
-        { label: 'source control',             url: '/admin/git' },
-        { label: 'planning admin',             url: '/admin/planning' },
         { label: 'workshops',                  url: '/workshop' },
         { label: 'membership',                 url: '/membership' },
-        { label: 'navigation',                 url: '/navigation/manage_links' },
-        { label: 'manage navigation',          url: '/navigation/manage_links' },
-        { label: 'manage links',               url: '/navigation/manage_links' },
         { label: 'home',                       url: '/' },
         { label: 'main menu',                  url: '/' },
         { label: 'bmaster',                    url: '/BMaster' },
         { label: 'beemaster',                  url: '/BMaster' },
         { label: 'bee master',                 url: '/BMaster' },
         { label: 'beekeeping',                 url: '/BMaster' },
-        { label: 'apiary',                     url: '/Apiary' },
-        { label: 'apiary overview',            url: '/Apiary' },
-        { label: 'hive management',            url: '/Apiary/HiveManagement' },
-        { label: 'hives',                      url: '/Apiary/HiveManagement' },
-        { label: 'queen rearing',              url: '/Apiary/QueenRearing' },
-        { label: 'queens',                     url: '/Apiary/QueenRearing' },
-        { label: 'bee health',                 url: '/Apiary/BeeHealth' },
         { label: 'bee forage',                 url: '/ENCY/BeePastureView' },
-        { label: 'voice recordings',            url: '/Apiary/voice_recordings' },
-        { label: 'voice recording library',     url: '/Apiary/voice_recordings' },
-        { label: 'voice notes',                url: '/Apiary/voice_recordings' },
-        { label: 'transcripts',                url: '/Apiary/voice_recordings' },
         { label: 'bee pasture',                url: '/ENCY/BeePastureView' },
         { label: 'forage plants',              url: '/ENCY/BeePastureView' },
         { label: 'forage',                     url: '/ENCY/BeePastureView' },
@@ -3874,6 +3823,39 @@
             persistMessages();
         }
         return true;
+    }
+
+    // AF-10: the server decides which pages may be opened. The browser only
+    // proposes (its own matches and page links); nothing is navigated to, linked
+    // or announced unless /ai2/nav_resolve returns it. On any failure the answer
+    // is "no page", never a client-side guess.
+    function _serverNavApprove(query, candidates, strict) {
+        var cands = (candidates || []).slice(0, 12).map(function(c) {
+            return { label: String(c.label || '').slice(0, 80), url: String(c.url || '') };
+        });
+        return fetch('/ai2/nav_resolve', {
+            method: 'POST', credentials: 'include',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ query: String(query || '').slice(0, 300), candidates: cands, strict: strict ? 1 : 0 })
+        })
+        .then(function(r) { return r.ok ? r.json() : null; })
+        .then(function(d) {
+            if (!d || !d.success || !Array.isArray(d.matches)) return [];
+            return d.matches.map(function(m) { return { label: String(m.label || m.url), url: String(m.url) }; })
+                .filter(function(m) { return m.url.charAt(0) === '/' || /^https?:\/\//i.test(m.url); });
+        })
+        .catch(function() { return []; });
+    }
+
+    // A bare 1-3 word message only counts as navigation on a strong label match
+    // (same rule as before); the server then has to approve it too.
+    function _strongBareCandidates(message) {
+        var bare = resolveNavIntent(message);
+        if (!bare || bare.length !== 1) return [];
+        var normalised = message.replace(/[^\w\s]/g, ' ').replace(/\s+/g, ' ').trim().toLowerCase();
+        var lbl = bare[0].label;
+        if (lbl === normalised || lbl.startsWith(normalised) || normalised.startsWith(lbl.split(/\s+/).slice(0, 2).join(' '))) return bare;
+        return [];
     }
 
     // ── Support Chat ──────────────────────────────────────────────────────────
@@ -4150,30 +4132,22 @@
         // Client-side navigation interception — no AI round-trip needed (skip if image-only)
         // 1. Explicit nav keyword: "open X", "go to X", "switch to X", etc.
         const navMatch = !_isEncyNav && message && message.match(NAV_RE);
-        if (navMatch) {
-            const matches = resolveNavIntent(message);
-            if (matches && matches.length >= 1) {
-                _executeNavMatch(message, messageInput, matches);
-                return;
-            }
-            // No local match — fall through to AI
-        }
-
-        // 2. Bare page-name navigation (voice-control ready): short message (≤5 words)
-        //    that resolves to EXACTLY ONE navigation entry with high confidence.
-        //    Prevents accidental interception of regular questions.
-        const wordCount = message ? message.trim().split(/\s+/).length : 0;
-        if (message && wordCount <= 5) {
-            const bareMatches = resolveNavIntent(message);
-            if (bareMatches && bareMatches.length === 1) {
-                // Only auto-navigate on an exact or strong label match — not a loose partial
-                const normalised = message.replace(/[^\w\s]/g, ' ').replace(/\s+/g, ' ').trim().toLowerCase();
-                const lbl = bareMatches[0].label;
-                if (lbl === normalised || lbl.startsWith(normalised) || normalised.startsWith(lbl.split(/\s+/).slice(0, 2).join(' '))) {
-                    _executeNavMatch(message, messageInput, bareMatches);
-                    return;
+        const _navWords = message ? message.trim().split(/\s+/).length : 0;
+        if (state.navVerifiedFor === message) {
+            state.navVerifiedFor = null;   // the server already found no page for this text: go on to the AI
+        } else if (!_isEncyNav && message && !state.pendingImage && (navMatch || _navWords <= 3)) {
+            // 1. Explicit nav keyword ("open X", "go to X") or 2. a short bare page name.
+            // Matching, links and access are decided by the server (AF-10).
+            const _navCands = navMatch ? (resolveNavIntent(message) || []) : _strongBareCandidates(message);
+            _serverNavApprove(message, _navCands, !navMatch).then(function(approved) {
+                if (navMatch ? approved.length >= 1 : approved.length === 1) {
+                    _executeNavMatch(message, messageInput, approved);
+                } else {
+                    state.navVerifiedFor = message;
+                    sendMessage();
                 }
-            }
+            });
+            return;
         }
 
         // Direct live-chat trigger — user explicitly wants a human, skip AI entirely.
@@ -5066,7 +5040,25 @@
     }
 
     // POST an action object to /ai/action and show a confirmation bubble.
+    // AF-10: a model reply can carry [ACTION: {"action":"navigate", ...}]. The browser
+    // never follows it on its own: the server must approve the target for this
+    // user first. A refused target gets the same neutral line as any unknown page.
     function executeAIAction(actionObj) {
+        if (actionObj && (actionObj.action === 'navigate' || actionObj.action === 'navigate_and_fill')) {
+            var _aUrl = String(actionObj.url || (actionObj.params && actionObj.params.url) || '');
+            _serverNavApprove('', [{ label: _aUrl, url: _aUrl }], false).then(function(ok) {
+                if (ok.length) {
+                    _executeAIActionApproved(actionObj);
+                } else {
+                    addMessage("I can't find a page by that name.", 'ai-message');
+                }
+            });
+            return;
+        }
+        return _executeAIActionApproved(actionObj);
+    }
+
+    function _executeAIActionApproved(actionObj) {
         const chatMessages = document.getElementById('chat-messages');
 
         // Shared todo brain (widget + editor): sitename match / ask-to-create-project.
@@ -5386,49 +5378,54 @@
             const _pmIsEncyNav = (_pmAgentId === 'ency' || (state.pageContext && (state.pageContext.page_path || '').startsWith('/ENCY')))
                 && /\b(HERB|HERBS|PLANT|PLANTS|BOTANICAL|CONSTIT|GLOSSARY|DISEASE|SYMPTOM|FORMULA|RECIPE|INSECT|ANIMAL|POLLINATOR|FORAGE|BEE)\b/i.test(prompt);
             const navMatch = !_pmIsEncyNav && prompt.match(NAV_RE);
-            if (navMatch) {
-                const matches = resolveNavIntent(prompt);
-                if (matches && matches.length === 1) {
-                    addMessage(prompt, 'user-message');
-                    input.value = '';
-                    persistMessages();
-                    addMessage('Navigating to [' + matches[0].label + '](' + matches[0].url + ')', 'ai-message');
-                    persistMessages();
-                    setTimeout(function() {
-                        if (window.AI_WIDGET_POPUP && window.opener && !window.opener.closed) {
-                            window.opener.location.href = matches[0].url;
-                        } else {
-                            window.location.href = matches[0].url;
-                        }
-                    }, 600);
-                    return;
-                } else if (matches && matches.length > 1) {
-                    addMessage(prompt, 'user-message');
-                    input.value = '';
-                    persistMessages();
-                    const listMsg = 'Multiple pages match — which did you mean?\n'
-                        + matches.slice(0, 8).map(function(m) { return '- [' + m.label + '](' + m.url + ')'; }).join('\n');
-                    addMessage(listMsg, 'ai-message');
-                    persistMessages();
-                    return;
+            function _proceedToAI() {
+                addMessage(prompt, 'user-message');
+                input.value = '';
+                input.style.height = 'auto';
+                persistMessages();
+
+                // Show send button loading state
+                if (sendBtn) {
+                    sendBtn.disabled = true;
+                    const sp = sendBtn.querySelector('.button-spinner');
+                    const tx = sendBtn.querySelector('.button-text');
+                    if (sp) sp.style.display = 'inline';
+                    if (tx) tx.style.display = 'none';
                 }
+
+                queryAI(prompt);
             }
-
-            addMessage(prompt, 'user-message');
-            input.value = '';
-            input.style.height = 'auto';
-            persistMessages();
-
-            // Show send button loading state
-            if (sendBtn) {
-                sendBtn.disabled = true;
-                const sp = sendBtn.querySelector('.button-spinner');
-                const tx = sendBtn.querySelector('.button-text');
-                if (sp) sp.style.display = 'inline';
-                if (tx) tx.style.display = 'none';
+            if (navMatch) {
+                // AF-10: the server approves every page before anything is opened or listed.
+                _serverNavApprove(prompt, resolveNavIntent(prompt) || [], false).then(function(matches) {
+                    if (matches.length === 1) {
+                        addMessage(prompt, 'user-message');
+                        input.value = '';
+                        persistMessages();
+                        addMessage('Navigating to [' + matches[0].label + '](' + matches[0].url + ')', 'ai-message');
+                        persistMessages();
+                        setTimeout(function() {
+                            if (window.AI_WIDGET_POPUP && window.opener && !window.opener.closed) {
+                                window.opener.location.href = matches[0].url;
+                            } else {
+                                window.location.href = matches[0].url;
+                            }
+                        }, 600);
+                    } else if (matches.length > 1) {
+                        addMessage(prompt, 'user-message');
+                        input.value = '';
+                        persistMessages();
+                        const listMsg = 'Multiple pages match — which did you mean?\n'
+                            + matches.slice(0, 8).map(function(m) { return '- [' + m.label + '](' + m.url + ')'; }).join('\n');
+                        addMessage(listMsg, 'ai-message');
+                        persistMessages();
+                    } else {
+                        _proceedToAI();
+                    }
+                });
+                return;
             }
-
-            queryAI(prompt);
+            _proceedToAI();
 
             // Reset button after a short delay (queryAI is async, no promise returned)
             // The actual reset is done inside sendAIRequest's finally-equivalent

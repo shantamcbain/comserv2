@@ -332,8 +332,12 @@ sub _chat_http {
             usage   => $data->{usage} || {},
         };
     }
+    # finish_reason=length with partial content: the answer was cut off. The
+    # editor must not offer a cut-off code block for Approve (todo #2924, E4).
+    my $finish = eval { lc($data->{choices}[0]{finish_reason} // '') } // '';
     return { http_sent => 1, id => $data->{id}, upstream => $data->{provider},
-             success => 1, response => $text, model => $data->{model} || $model, usage => $data->{usage} || {} };
+             success => 1, response => $text, model => $data->{model} || $model, usage => $data->{usage} || {},
+             finish_reason => $finish, ($finish eq 'length' ? (reply_cut => 1) : ()) };
 }
 
 # Admin-only sync: returns the live catalog (UI stores it in metadata if desired).

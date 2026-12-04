@@ -8685,14 +8685,10 @@ sub get_page_doc :Local :Args(0) {
     my ($self, $c) = @_;
     $c->response->content_type('application/json');
 
-    # Callers: floating chat / page-context.js for any logged-in user.
-    # Guests must not read documentation files (todo #2896).
-    unless (_ai_is_logged_in($c)) {
-        $c->response->status(401);
-        $c->response->body(encode_json({ success => JSON::false, error => 'Login required' }));
-        return;
-    }
-
+    # Callers: floating chat / page-context.js. Guests are allowed, but only
+    # for docs whose Documentation metadata lists a role they hold (AF-10,
+    # Shanta Dec 4). A doc the requester may not read gets the exact same
+    # reply as a doc that does not exist. Traversal stays refused (todo #2896).
     my $page = $c->request->params->{page} || '';
     $page =~ s{^\s+|\s+$}{}g;
 
@@ -8707,24 +8703,7 @@ sub get_page_doc :Local :Args(0) {
         return;
     }
 
-    # Resolve page name → candidate file paths (relative to root/)
-    my @candidates = _doc_candidates($page);
-
-    my $root = $c->path_to('root');
-    $root = "$root" if ref $root;
-    my ($found_file, $content);
-
-    for my $rel (@candidates) {
-        next unless _page_doc_rel_ok($rel);
-        my $real = _page_doc_resolve($root, $rel);
-        next unless $real && -f $real;
-        local $/;
-        open my $fh, '<:encoding(UTF-8)', $real or next;
-        $content = <$fh>;
-        close $fh;
-        $found_file = $rel;
-        last;
-    }
+    my ($found_file, $content) = _page_doc_lookup($c, $page);
 
     unless ($found_file) {
         # Return a guidance string rather than an error so the widget can still
@@ -8740,27 +8719,7 @@ sub get_page_doc :Local :Args(0) {
         return;
     }
 
-    # Strip TT directives [% ... %] (including multi-line META blocks)
-    $content =~ s/\[%-?.*?-?%\]//gs;
-
-    # Strip HTML tags
-    $content =~ s/<[^>]+>//gs;
-
-    # Decode common HTML entities
-    $content =~ s/&amp;/&/g;
-    $content =~ s/&lt;/</g;
-    $content =~ s/&gt;/>/g;
-    $content =~ s/&quot;/"/g;
-    $content =~ s/&#39;/'/g;
-    $content =~ s/&nbsp;/ /g;
-
-    # Collapse whitespace
-    $content =~ s/[ \t]+/ /g;
-    $content =~ s/(\n[ \t]*){3,}/\n\n/g;
-    $content =~ s/^\s+|\s+$//g;
-
-    # Cap at 6000 chars to keep system prompt reasonable
-    $content = substr($content, 0, 6000) . '…' if length($content) > 6000;
+    $content = _page_doc_clean($content);
 
     $self->logging->log_with_details($c, 'debug', __FILE__, __LINE__,
         'get_page_doc', "Served doc for '$page' from $found_file (" . length($content) . " chars)");
@@ -8771,6 +8730,48 @@ sub get_page_doc :Local :Args(0) {
         file    => $found_file,
         content => $content,
     }));
+}
+
+# Find the first documentation file for $page that exists, stays under the
+# Documentation roots (realpath confined) AND that this requester may read.
+# Returns ($rel, $raw_content) or an empty list. "Not allowed" and "not there"
+# are the same outcome on purpose (AF-10).
+sub _page_doc_lookup {
+    my ($c, $page) = @_;
+    require Comserv::Util::AI::PageAccess;
+    my $root = $c->path_to('root');
+    $root = "$root" if ref $root;
+    for my $rel (_doc_candidates($page)) {
+        next unless _page_doc_rel_ok($rel);
+        my $real = _page_doc_resolve($root, $rel);
+        next unless $real && -f $real;
+        next unless Comserv::Util::AI::PageAccess->doc_allowed($c, $rel);
+        local $/;
+        open my $fh, '<:encoding(UTF-8)', $real or next;
+        my $content = <$fh>;
+        close $fh;
+        return ($rel, $content);
+    }
+    return;
+}
+
+# Plain-text, size-capped doc body for the prompt (TT directives and HTML stripped).
+sub _page_doc_clean {
+    my ($content) = @_;
+    return '' unless defined $content;
+    $content =~ s/\[%-?.*?-?%\]//gs;
+    $content =~ s/<[^>]+>//gs;
+    $content =~ s/&amp;/&/g;
+    $content =~ s/&lt;/</g;
+    $content =~ s/&gt;/>/g;
+    $content =~ s/&quot;/"/g;
+    $content =~ s/&#39;/'/g;
+    $content =~ s/&nbsp;/ /g;
+    $content =~ s/[ \t]+/ /g;
+    $content =~ s/(\n[ \t]*){3,}/\n\n/g;
+    $content =~ s/^\s+|\s+$//g;
+    $content = substr($content, 0, 6000) . '…' if length($content) > 6000;
+    return $content;
 }
 
 # Build candidate file paths for a given page name or URL path.
@@ -11493,7 +11494,7 @@ DIRECTORY LAYOUT:
   lib/Comserv/Model/Schema/Ency/Result — DBIx::Class result classes
   root/                                — TT2 templates
   root/static/js/                      — JavaScript (local-chat.js, etc.)
-  root/static/config/agents.json       — agent definitions
+  config/agents.json                   — agent definitions (private; served via GET /ai2/agents)
   (Schema changes go through Schema Compare from Result files — do not add migration SQL)
 
 CONVENTIONS (follow exactly):

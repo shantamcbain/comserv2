@@ -108,7 +108,7 @@ my $dev      = { username => 'dev',      roles => 'developer' };
 }
 
 # --- file endpoints refuse before any read/write ---
-for my $meth (qw(load_file file_checksum save_file right_dock_panel)) {
+for my $meth (qw(load_file file_checksum save_file create_file apply_edits right_dock_panel)) {
     my ($st, $j) = call($meth, session => {}, req => { params => { path => 'lib/Comserv.pm' }, body => '{}' });
     is($st, 403, "$meth: anonymous is 403");
     ok(!$j->{success}, "$meth: success false for anonymous");
