@@ -1,0 +1,226 @@
+[% META
+   title = 'Nextcloud'
+   description = 'Manage the CSC Nextcloud server: status, users, groups, quotas and enabled apps.'
+   roles = 'admin,developer,devops'
+   TemplateType = 'Application'
+   category = 'admin,infrastructure'
+   page_version = '1.02'
+   last_updated = '2026-12-04'
+%]
+[% PageVersion = 'admin/infrastructure/nextcloud.tt,v 1.02 2026/12/04 shanta Exp shanta - Admin-only writes, CSRF, group allow-list' %]
+[% IF c.session.debug_mode == 1 %][% PageVersion %][% END %]
+
+<div class="app-container">
+    <div class="page-header">
+        <h1 style="color: var(--text-color);">Nextcloud</h1>
+        <p class="page-subtitle" style="color: var(--text-muted-color);">
+            [% admin_user | html %] on
+            <a href="[% base_url | html %]">[% base_url | html %]</a>.
+            VM 100 at 192.168.1.16. This page talks to the provisioning API. It does not run occ or Docker.
+        </p>
+    </div>
+
+    <div class="content-container">
+        <div class="action-bar" style="margin-bottom: var(--spacing-medium);">
+            <a href="[% c.uri_for('/admin/infrastructure') %]" class="btn btn-secondary">Infrastructure</a>
+            <a href="[% base_url | html %]" class="btn btn-secondary">Open Nextcloud</a>
+            <a href="[% c.uri_for('/membership/addons') %]" class="btn btn-secondary">Features</a>
+            <a href="[% c.uri_for('/Documentation/NextcloudSetup') %]" class="btn btn-secondary">Setup runbook</a>
+        </div>
+
+        [% IF notice.level == 'ok' %]
+        <div class="alert" style="background-color: rgba(255,255,255,0.15); border-left: 4px solid var(--success-color); padding: var(--spacing-medium); margin: var(--spacing-small) 0;">
+            <p style="color: var(--text-color);">[% notice.text | html %]</p>
+        </div>
+        [% ELSIF notice.text %]
+        <div class="alert" style="background-color: rgba(255,255,255,0.15); border-left: 4px solid var(--error-color); padding: var(--spacing-medium); margin: var(--spacing-small) 0;">
+            <p style="color: var(--text-color);">[% notice.text | html %]</p>
+        </div>
+        [% END %]
+
+        <h2 style="color: var(--text-color);">Server</h2>
+        [% IF status.ok %]
+        <table class="data-table">
+            <tbody>
+                <tr>
+                    <th style="color: var(--text-color);">Product</th>
+                    <td style="color: var(--text-color);">[% status.product | html %] [% status.version | html %]</td>
+                </tr>
+                <tr>
+                    <th style="color: var(--text-color);">Installed</th>
+                    <td style="color: var(--text-color);">[% IF status.installed %]yes[% ELSE %]no[% END %]</td>
+                </tr>
+                <tr>
+                    <th style="color: var(--text-color);">Maintenance</th>
+                    <td style="color: var(--text-color);">[% IF status.maintenance %]on[% ELSE %]off[% END %]</td>
+                </tr>
+                <tr>
+                    <th style="color: var(--text-color);">Needs upgrade</th>
+                    <td style="color: var(--text-color);">[% IF status.needs_upgrade %]yes[% ELSE %]no[% END %]</td>
+                </tr>
+            </tbody>
+        </table>
+        [% ELSE %]
+        <p style="color: var(--error-color);">[% status.error | html %]</p>
+        [% END %]
+
+        <h2 style="color: var(--text-color);">App password</h2>
+        <p style="color: var(--text-muted-color);">
+            [% IF credentials == 'ready' %]
+            An encrypted app password is stored for [% admin_user | html %]. It is not shown here.
+            [% ELSIF credentials == 'unreadable' %]
+            A password row exists but could not be read. Store a new app password.
+            [% ELSE %]
+            No app password is stored. Create one in Nextcloud under Settings, Security, Devices and sessions, then store it here. Do not put it in git or chat.
+            [% END %]
+        </p>
+        [% IF nc_can_write %]
+        <form method="post" action="[% c.uri_for('/admin/infrastructure/nextcloud/credentials') %]" autocomplete="off">
+            <input type="hidden" name="csrf" value="[% nc_csrf | html %]">
+            <p>
+                <label style="color: var(--text-color);">Admin user
+                    <input type="text" name="admin_user" value="[% admin_user | html %]" maxlength="64" autocomplete="off">
+                </label>
+            </p>
+            <p>
+                <label style="color: var(--text-color);">App password
+                    <input type="password" name="app_password" maxlength="200" autocomplete="new-password">
+                </label>
+            </p>
+            <p>
+                <label style="color: var(--text-color);">
+                    <input type="checkbox" name="confirm" value="yes">
+                    Replace the stored app password
+                </label>
+            </p>
+            <button type="submit" class="btn btn-primary">Store app password</button>
+        </form>
+        [% ELSE %]
+        <p style="color: var(--text-muted-color);">Only an admin can store or replace the app password.</p>
+        [% END %]
+
+        [% IF ocs_error %]
+        <p style="color: var(--error-color);">[% ocs_error | html %]</p>
+        [% END %]
+
+        [% IF credentials == 'ready' %]
+        <h2 style="color: var(--text-color);">Users ([% user_count | html %])</h2>
+        [% IF users_truncated %]
+        <p style="color: var(--text-muted-color);">Showing the first 200.</p>
+        [% END %]
+        [% IF users.size %]
+        <ul>
+            [% FOREACH id IN users %]
+            <li><a href="[% c.uri_for('/admin/infrastructure/nextcloud', { user => id }) %]">[% id | html %]</a></li>
+            [% END %]
+        </ul>
+        [% ELSE %]
+        <p style="color: var(--text-muted-color);">No users returned.</p>
+        [% END %]
+
+        [% IF user.id %]
+        <h2 style="color: var(--text-color);">[% user.id | html %]</h2>
+        [% IF user.ok %]
+        <table class="data-table">
+            <tbody>
+                <tr>
+                    <th style="color: var(--text-color);">Enabled</th>
+                    <td style="color: var(--text-color);">[% IF user.enabled %]yes[% ELSE %]no[% END %]</td>
+                </tr>
+                <tr>
+                    <th style="color: var(--text-color);">Display name</th>
+                    <td style="color: var(--text-color);">[% user.displayname | html %]</td>
+                </tr>
+                <tr>
+                    <th style="color: var(--text-color);">Email</th>
+                    <td style="color: var(--text-color);">[% user.email | html %]</td>
+                </tr>
+                <tr>
+                    <th style="color: var(--text-color);">Quota</th>
+                    <td style="color: var(--text-color);">[% user.quota | html %][% IF user.used %] (used [% user.used | html %])[% END %]</td>
+                </tr>
+                <tr>
+                    <th style="color: var(--text-color);">Groups</th>
+                    <td style="color: var(--text-color);">[% IF user.groups.size %][% user.groups.join(', ') | html %][% ELSE %]none[% END %]</td>
+                </tr>
+            </tbody>
+        </table>
+        [% IF nc_can_write %]
+        <form method="post" action="[% c.uri_for('/admin/infrastructure/nextcloud/user') %]">
+            <input type="hidden" name="csrf" value="[% nc_csrf | html %]">
+            <input type="hidden" name="action" value="[% IF user.enabled %]disable[% ELSE %]enable[% END %]">
+            <input type="hidden" name="userid" value="[% user.id | html %]">
+            <p>
+                <label style="color: var(--text-color);">
+                    <input type="checkbox" name="confirm" value="yes">
+                    [% IF user.enabled %]Disable[% ELSE %]Enable[% END %] this user
+                </label>
+            </p>
+            <button type="submit" class="btn btn-secondary">[% IF user.enabled %]Disable[% ELSE %]Enable[% END %]</button>
+        </form>
+        <form method="post" action="[% c.uri_for('/admin/infrastructure/nextcloud/user') %]">
+            <input type="hidden" name="csrf" value="[% nc_csrf | html %]">
+            <input type="hidden" name="action" value="quota">
+            <input type="hidden" name="userid" value="[% user.id | html %]">
+            <p>
+                <label style="color: var(--text-color);">Quota
+                    <input type="text" name="quota" value="[% user.quota | html %]" maxlength="32" placeholder="5 GB, none, or default">
+                </label>
+            </p>
+            <p>
+                <label style="color: var(--text-color);">
+                    <input type="checkbox" name="confirm" value="yes">
+                    Change this quota
+                </label>
+            </p>
+            <button type="submit" class="btn btn-secondary">Set quota</button>
+        </form>
+        [% ELSE %]
+        <p style="color: var(--text-muted-color);">Only an admin can enable, disable, or change quota for this user.</p>
+        [% END %]
+        [% ELSE %]
+        <p style="color: var(--error-color);">[% user.error | html %]</p>
+        [% END %]
+        [% END %]
+
+        [% IF nc_can_write %]
+        <h2 style="color: var(--text-color);">Create user</h2>
+        <form method="post" action="[% c.uri_for('/admin/infrastructure/nextcloud/user') %]" autocomplete="off">
+            <input type="hidden" name="csrf" value="[% nc_csrf | html %]">
+            <input type="hidden" name="action" value="create">
+            <p><label style="color: var(--text-color);">User id <input type="text" name="userid" maxlength="64" required></label></p>
+            <p><label style="color: var(--text-color);">Password <input type="password" name="password" maxlength="128" autocomplete="new-password" required></label></p>
+            <p><label style="color: var(--text-color);">Display name <input type="text" name="displayname" maxlength="128"></label></p>
+            <p><label style="color: var(--text-color);">Email <input type="text" name="email" maxlength="200"></label></p>
+            <p><label style="color: var(--text-color);">Quota <input type="text" name="quota" maxlength="32" placeholder="5 GB, none, or default"></label></p>
+            <p><label style="color: var(--text-color);">Groups <input type="text" name="groups" maxlength="200" placeholder="comma-separated, allow-listed groups only"></label></p>
+            <p style="color: var(--text-muted-color);">
+                Allowed groups (the admin group cannot be assigned):
+                [% IF assignable_groups.size %][% assignable_groups.join(', ') | html %][% ELSE %]none available[% END %].
+            </p>
+            <p>
+                <label style="color: var(--text-color);">
+                    <input type="checkbox" name="confirm" value="yes">
+                    Create this user
+                </label>
+            </p>
+            <button type="submit" class="btn btn-primary">Create user</button>
+        </form>
+        [% END %]
+
+        <h2 style="color: var(--text-color);">Groups ([% group_count | html %])</h2>
+        [% IF groups.size %]
+        <p style="color: var(--text-color);">[% groups.join(', ') | html %]</p>
+        [% ELSE %]
+        <p style="color: var(--text-muted-color);">No groups returned.</p>
+        [% END %]
+
+        <h2 style="color: var(--text-color);">Enabled apps ([% app_count | html %])</h2>
+        [% IF apps.size %]
+        <p style="color: var(--text-color);">[% apps.join(', ') | html %]</p>
+        [% ELSE %]
+        <p style="color: var(--text-muted-color);">No enabled apps returned. Installing or removing apps is not on this page.</p>
+        [% END %]
+        [% END %]
+    </div>
+</div>
