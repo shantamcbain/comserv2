@@ -1,5 +1,7 @@
 #!/usr/bin/env perl
-# GET /ai/get_page_doc (todo #2896): login required; path confined to Documentation roots.
+# GET /ai/get_page_doc (todo #2896, AF-10): path confined to Documentation roots;
+# guests may read only docs whose Documentation metadata lists a role they hold;
+# a doc the requester may not read looks exactly like a doc that does not exist.
 use strict;
 use warnings;
 use Test::More;
@@ -9,7 +11,7 @@ use File::Temp qw(tempdir);
 use File::Path qw(make_path);
 use File::Spec;
 use Cwd qw(abs_path);
-use JSON qw(decode_json);
+use JSON qw(decode_json encode_json);
 
 use Comserv::Util::Logging;
 {
@@ -28,6 +30,28 @@ my $good = File::Spec->catfile($doc_dir, 'AIAuthTestPage.tt');
 {
     open my $fh, '>:encoding(UTF-8)', $good or die $!;
     print $fh "[% META title='Auth Test' %]\n<p>Safe documentation for the auth test.</p>\n";
+    close $fh;
+}
+my $guest_doc = File::Spec->catfile($doc_dir, 'GuestVisibleDoc.tt');
+{
+    open my $fh, '>:encoding(UTF-8)', $guest_doc or die $!;
+    print $fh "<p>Guest visible documentation.</p>\n";
+    close $fh;
+}
+my $admin_doc = File::Spec->catfile($doc_dir, 'AdminOnlyDoc.tt');
+{
+    open my $fh, '>:encoding(UTF-8)', $admin_doc or die $!;
+    print $fh "<p>Admin only documentation about the git page.</p>\n";
+    close $fh;
+}
+make_path(File::Spec->catdir($doc_dir, 'config'));
+{
+    open my $fh, '>:encoding(UTF-8)', File::Spec->catfile($doc_dir, 'config', 'DocumentationConfig.json') or die $!;
+    print $fh encode_json({ pages => {
+        AIAuthTestPage   => { path => 'Documentation/AIAuthTestPage.tt',   roles => ['normal', 'admin'],          site => 'all' },
+        GuestVisibleDoc  => { path => 'Documentation/GuestVisibleDoc.tt',  roles => ['guest', 'normal', 'admin'], site => 'all' },
+        AdminOnlyDoc     => { path => 'Documentation/AdminOnlyDoc.tt',     roles => ['admin'],                    site => 'all' },
+    } });
     close $fh;
 }
 # A file outside the documentation roots, plus a symlink escape inside them.
@@ -90,19 +114,38 @@ sub call {
 
 my $member = { username => 'bob', user_id => 50, roles => ['user'] };
 
-my ($st, $j) = call(session => {}, params => { page => 'AIAuthTestPage' });
-is($st, 401, 'anonymous request is denied') or diag explain $j;
-ok(!$j->{success}, 'anonymous: success false');
-unlike($j->{content} || '', qr/Safe documentation/, 'anonymous: no doc body');
+# --- guests (AF-10): only guest-visible docs; the rest looks like "not there" ---
+my ($st, $j) = call(session => {}, params => { page => 'GuestVisibleDoc' });
+is($st, 200, 'anonymous: guest-visible doc answers 200') or diag explain $j;
+like($j->{content} || '', qr/Guest visible documentation/, 'anonymous: guest-visible doc text returned');
 
 ($st, $j) = call(session => { username => 'Guest-abcd', user_id => 199, roles => [] },
-    params => { page => 'AIAuthTestPage' });
-is($st, 401, 'guest session is denied') or diag explain $j;
+    params => { page => 'GuestVisibleDoc' });
+like($j->{content} || '', qr/Guest visible documentation/, 'guest session: guest-visible doc text returned');
+
+($st, $j) = call(session => {}, params => { page => 'AIAuthTestPage' });
+unlike($j->{content} || '', qr/Safe documentation/, 'anonymous: member-only doc is not served');
+is($j->{file}, '', 'anonymous: member-only doc reports no file');
+
+my ($st_r, $j_r) = call(session => {}, params => { page => 'AdminOnlyDoc' });
+my ($st_n, $j_n) = call(session => {}, params => { page => 'NoSuchDocAnywhere' });
+is($st_r, $st_n, 'anonymous: restricted and missing docs have the same status');
+(my $r_body = encode_json($j_r)) =~ s/AdminOnlyDoc/NAME/g;
+(my $n_body = encode_json($j_n)) =~ s/NoSuchDocAnywhere/NAME/g;
+is_deeply(decode_json($r_body), decode_json($n_body), 'anonymous: restricted and missing docs have the same body');
+unlike(encode_json($j_r), qr/git page/, 'anonymous: admin doc text not leaked');
+
+($st, $j) = call(session => {}, params => { page => 'Documentation/../../../etc/passwd' });
+is($st, 400, 'anonymous: ../ traversal is rejected') or diag explain $j;
+unlike(($j->{content} // '') . ($j->{file} // ''), qr{etc/passwd}, 'anonymous: no escaped path');
 
 ($st, $j) = call(session => $member, params => { page => 'Documentation/../../../etc/passwd' });
 is($st, 400, '../ traversal in page is rejected') or diag explain $j;
 ok(!$j->{success}, '../: success false');
 unlike(($j->{content} // '') . ($j->{file} // ''), qr{etc/passwd}, '../: no escaped path');
+
+($st, $j) = call(session => {}, params => { page => '/etc/passwd' });
+is($st, 400, 'anonymous: absolute filesystem path is rejected');
 
 ($st, $j) = call(session => $member, params => { page => '/etc/passwd' });
 is($st, 400, 'absolute filesystem path is rejected') or diag explain $j;
@@ -117,11 +160,20 @@ ok($j->{success}, 'valid doc: success');
 like($j->{content} || '', qr/Safe documentation for the auth test/, 'valid doc: content returned');
 unlike($j->{content} || '', qr/META title/, 'valid doc: TT directives stripped');
 
+($st, $j) = call(session => {}, params => { page => 'Documentation/EscapeLink' });
+unlike(encode_json($j), qr/super-secret-contents/, 'anonymous: symlink escape: secret not in body');
+
 ($st, $j) = call(session => $member, params => { page => 'Documentation/EscapeLink' });
 # Symlink resolves outside the Documentation root and must not be served.
 ok(!$j->{success} || ($j->{content} || '') !~ /super-secret-contents/,
     'symlink escape is not served') or diag explain $j;
 unlike($j->{content} || '', qr/super-secret-contents/, 'symlink escape: secret not in body');
+
+($st, $j) = call(session => $member, params => { page => 'AdminOnlyDoc' });
+unlike(encode_json($j), qr/git page/, 'member: admin-only doc is not served');
+is($j->{file}, '', 'member: admin-only doc looks missing');
+($st, $j) = call(session => { username => 'shanta', user_id => 1, roles => ['admin'] }, params => { page => 'AdminOnlyDoc' });
+like($j->{content} || '', qr/Admin only documentation/, 'admin: admin-only doc is served');
 
 ok(Comserv::Controller::AI::_page_doc_rel_ok('Documentation/My Page.tt'),
     'doc path with a space is allowed');

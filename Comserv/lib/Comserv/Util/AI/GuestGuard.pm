@@ -64,6 +64,10 @@ sub scrub_request {
     # Any other client-controlled string param is also checked (page_path etc.).
     unless ($reason) {
         my %dropped = map { $_ => 1 } @STRIP;   # dropped anyway; not scanned
+        # AF-10: the visible page text/title are DATA for page help (cleaned and
+        # labelled in Util::AI::PageAccess), not request parameters. Ordinary page
+        # text ("Loading...", "see ../docs") must not refuse the whole chat.
+        $dropped{$_} = 1 for qw(page_content page_title);
         for my $k (grep { !ref $in->{$_} && defined $in->{$_} && $_ ne 'prompt' && !$dropped{$_} } keys %$in) {
             my $v = $in->{$k};
             next unless $v =~ /\.\.|%2e|%00|\x00|\[%|\{\{|<%|\bunion\b.*\bselect\b/i

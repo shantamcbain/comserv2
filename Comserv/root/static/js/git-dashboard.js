@@ -19,6 +19,34 @@
         else { document.addEventListener('DOMContentLoaded', fn); }
     }
 
+    // Porcelain prints a rename as "old -> new". That label is not a path.
+    // The server indexes only the destination, and a server started without
+    // -r still rejects the label. Rewrite the posted value here so a refresh
+    // is enough.
+    function gitDestPath(value) {
+        if (!value || value.indexOf(' -> ') === -1) { return value; }
+        var dest = value.slice(value.lastIndexOf(' -> ') + 4);
+        if (dest.charAt(0) === '"' && dest.charAt(dest.length - 1) === '"') {
+            dest = dest.slice(1, -1);
+        }
+        return dest;
+    }
+
+    function rewriteRenamePaths(root) {
+        var scope = root || document;
+        var nodes = scope.querySelectorAll('[name="paths"], [data-git-view-diff]');
+        for (var i = 0; i < nodes.length; i++) {
+            var el = nodes[i];
+            if (el.name === 'paths' && el.value) {
+                el.value = gitDestPath(el.value);
+            }
+            var diff = el.getAttribute && el.getAttribute('data-git-view-diff');
+            if (diff && diff.indexOf(' -> ') !== -1) {
+                el.setAttribute('data-git-view-diff', gitDestPath(diff));
+            }
+        }
+    }
+
     ready(function () {
         /* ---- Card open-state memory (every card starts CLOSED) --------------
            Each card on /admin/git is a <details> that starts closed. Actions on
@@ -108,6 +136,7 @@
         }
 
         var form = document.querySelector('[data-git-file-form]');
+        rewriteRenamePaths(document);
 
         // "Select all" toggle (only present when the working tree has changes).
         var checkAll = document.querySelector('[data-git-check-all]');
@@ -919,6 +948,7 @@
                 }
 
                 if (opField) { opField.value = op; }
+                rewriteRenamePaths(form || document);
                 appendTarget(form);
                 form.submit();
             });

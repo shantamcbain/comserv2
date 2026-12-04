@@ -954,6 +954,7 @@ sub get_git_status {
         staged_files    => [],
         modified_files  => [],
         untracked_files => [],
+        file_label      => {},
         output          => '',
     };
 
@@ -965,13 +966,21 @@ sub get_git_status {
     for my $line (split /\n/, $r->{output}) {
         if ($line =~ /^(.)(.) (.+)$/) {
             my ($staged, $modified, $file) = ($1, $2, $3);
+            # A rename is "old -> new". The checkbox and every later git
+            # pathspec need the destination. Keep the arrow string as a label.
+            my $path = $file;
+            if ($file =~ / -> /) {
+                $path = (split / -> /, $file)[-1];
+                $path =~ s/^"(.*)"\z/$1/;
+                $status->{file_label}{$path} = $file;
+            }
             # Untracked ("??") is its own bucket — don't also count it as staged/modified.
             if ($staged eq '?' && $modified eq '?') {
-                push @{ $status->{untracked_files} }, $file;
+                push @{ $status->{untracked_files} }, $path;
                 next;
             }
-            push @{ $status->{staged_files} },   $file if $staged   ne ' ';
-            push @{ $status->{modified_files} }, $file if $modified ne ' ';
+            push @{ $status->{staged_files} },   $path if $staged   ne ' ';
+            push @{ $status->{modified_files} }, $path if $modified ne ' ';
         }
     }
     return $status;
