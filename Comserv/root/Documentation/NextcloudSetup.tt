@@ -4,13 +4,13 @@
    roles = "admin,developer,devops"
    TemplateType = "Documentation"
    category = "infrastructure,nextcloud,docker"
-   page_version = "1.00"
+   page_version = "1.01"
    last_updated = "2026-12-03"
    site_specific = "false"
    project_id = "315"
    project_code = "NEXTCLOUD"
 %]
-[% PageVersion = 'Documentation/NextcloudSetup.tt,v 1.00 2026/12/03 Cloud-server Exp shanta - Initial setup runbook after cloud.computersystemconsulting.ca went live' %]
+[% PageVersion = 'Documentation/NextcloudSetup.tt,v 1.01 2026/12/03 Cloud-server Exp shanta - Link the Nextcloud admin dashboard' %]
 [% IF c.session.debug_mode == 1 %]
     [% PageVersion %]
 [% END %]
@@ -338,7 +338,7 @@ docker compose exec -u www-data app php occ status</pre></div>
                 <tr class="doc-tr-alt">
                     <td class="doc-td">#2891</td>
                     <td class="doc-td">Nextcloud admin dashboard in Comserv</td>
-                    <td class="doc-td">Open, not started. Build only in the nextcloud worktree, uncommitted, credentials in <code>app_secrets</code>.</td>
+                    <td class="doc-td">Dashboard is at <a href="http://workstation.local:4017/admin/infrastructure/nextcloud" class="doc-link">workstation.local:4017/admin/infrastructure/nextcloud</a>. It reads status, users, groups and apps. User create, disable and quota changes require a confirmation checkbox. The app password is encrypted in <code>app_secrets</code>.</td>
                 </tr>
             </table>
             <p class="doc-backtop"><a href="#toc">&#8593; Back to Top</a></p>
@@ -349,6 +349,7 @@ docker compose exec -u www-data app php occ status</pre></div>
         <div class="col-100">
             <h2 id="see-also" class="doc-h2">11. See also</h2>
             <ul class="doc-body">
+                <li><a href="http://workstation.local:4017/admin/infrastructure/nextcloud" class="doc-link">Nextcloud admin dashboard</a></li>
                 <li><a href="[% c.uri_for('/Documentation/Cloudflare') %]" class="doc-link">Cloudflare DNS Management</a> -  Comserv's DNS-only Cloudflare page</li>
                 <li><a href="[% c.uri_for('/Documentation/CloudflareApiAuthentication') %]" class="doc-link">Cloudflare API Authentication</a></li>
                 <li><a href="[% c.uri_for('/Documentation/Proxmox') %]" class="doc-link">Proxmox Documentation</a></li>

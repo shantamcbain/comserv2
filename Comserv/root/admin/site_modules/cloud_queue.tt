@@ -1,0 +1,71 @@
+[%
+   title = "Cloud work queue"
+   roles = "admin"
+   PageVersion = 'admin/site_modules/cloud_queue.tt,v 0.02 2026/12/04 shanta Exp shanta '
+%]
+[% IF c.session.debug_mode == 1 %][% PageVersion %][% END %]
+
+<style>
+.sm-header { display:flex; justify-content:space-between; align-items:center; margin-bottom:20px; padding-bottom:10px; border-bottom:2px solid var(--primary-color); }
+.sm-header h1 { margin:0; font-size:1.4em; color: var(--text-color); }
+.sm-table { width:100%; border-collapse:collapse; font-size:0.9em; }
+.tab-bar { display:flex; gap:8px; margin-bottom:16px; flex-wrap:wrap; }
+.tab-bar a { padding:6px 16px; border-radius:4px; text-decoration:none; background:var(--bg-secondary); color:var(--text-color); border:1px solid var(--border-color); font-size:0.9em; }
+.tab-bar a.active { background:var(--primary-color); color:#fff; border-color:var(--primary-color); }
+.cloud-card { border:1px solid var(--border-color); border-radius:6px; padding:16px; margin-bottom:16px; background:var(--bg-secondary); }
+.cloud-card.focus { border-color: var(--primary-color); }
+.cloud-card h2 { margin:0 0 8px; font-size:1.1em; color: var(--text-color); }
+.done { color: var(--text-color); }
+.needed { color: var(--text-color); }
+</style>
+
+<div class="container">
+<div class="sm-header">
+    <h1>Cloud work queue</h1>
+    <span>CSC admin. This is the place approval sends you.</span>
+</div>
+
+<div class="tab-bar">
+    <a href="[% c.uri_for('/admin/site_modules') %]">Site Modules</a>
+    <a href="[% c.uri_for('/admin/site_modules/approval_queue') %]">Approval Queue</a>
+    <a href="[% c.uri_for('/admin/site_modules/cloud_queue') %]" class="active">Cloud work queue</a>
+    <a href="[% c.uri_for('/admin/users') %]">App users</a>
+</div>
+
+[% IF error_msg %]<div class="error">[% error_msg | html %]</div>[% END %]
+[% IF c.flash.error_msg %]<div class="error">[% c.flash.error_msg | html %]</div>[% END %]
+[% IF c.flash.success_msg %]<div class="success">[% c.flash.success_msg | html %]</div>[% END %]
+
+<p>Approval does not invent a login. The cloud user has to be the sitename owner: the same email, username, and password. This page shows that owner, and what the cloud accepted through this app's admin client.</p>
+
+[% IF rows.size %]
+[% FOREACH row IN rows %]
+<div class="cloud-card[% IF row.focus %] focus[% END %]">
+    <h2>[% row.sitename | html %]</h2>
+    [% IF row.username %]
+    <p>Site owner: [% row.username | html %] — [% row.email | html %] — <a href="[% c.uri_for('/admin/users') %]">user #[% row.user_id | html %]</a></p>
+    [% ELSIF row.email %]
+    <p>Owner email [% row.email | html %] has no login. Approval did not invent a username or password.</p>
+    [% ELSIF row.account_id %]
+    <p>No owner email yet. <a href="[% c.uri_for('/membership/admin/hosting_account_edit', row.account_id) %]">Add the sitename owner's email on the hosting account</a>. Approval will not invent a login.</p>
+    [% ELSE %]
+    <p>No hosting account for this site, so no owner login was used.</p>
+    [% END %]
+    <p class="done"><strong>Done</strong></p>
+    <ul>
+    [% FOREACH item IN row.done %]
+        <li>[% item | html %]</li>
+    [% END %]
+    </ul>
+    <p class="needed"><strong>Still needs doing</strong></p>
+    <ul>
+    [% FOREACH item IN row.needed %]
+        <li>[% item | html %]</li>
+    [% END %]
+    </ul>
+</div>
+[% END %]
+[% ELSE %]
+<p>No cloud app is enabled yet. Approve one from the <a href="[% c.uri_for('/admin/site_modules/approval_queue') %]">approval queue</a>. That approve opens this page.</p>
+[% END %]
+</div>
