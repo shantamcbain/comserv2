@@ -1180,10 +1180,11 @@ sub available_ips :Path('available_ips') :Args(0) {
         };
     }
 
-    my $opnsense_cfg_file = Catalyst::Utils::home('Comserv') . '/config/infrastructure/opnsense.json';
-    if (-f $opnsense_cfg_file) {
+    require Comserv::Util::Opnsense;
+    # Config comes from app_secrets via DBEncy (todo #2856), no file gate.
+    {
         try {
-            my $cfg = decode_json(read_file($opnsense_cfg_file));
+            my $cfg = Comserv::Util::Opnsense::load_config($c);
             if ($cfg->{host} && $cfg->{key} && $cfg->{secret}) {
                 my $base = "https://$cfg->{host}:${\($cfg->{port}||443)}/api";
                 my $auth = 'Basic ' . encode_base64("$cfg->{key}:$cfg->{secret}", '');

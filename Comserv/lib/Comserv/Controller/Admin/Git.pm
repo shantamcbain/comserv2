@@ -227,9 +227,11 @@ sub _validate_paths {
         # format: XY <path>   (XY = two status chars, then a space)
         next unless $line =~ /^(..)\s(.+)$/;
         my ($xy, $file) = ($1, $2);
-        # porcelain may quote paths with odd chars or show "old -> new" on renames
-        $file =~ s/^"(.*)"$/$1/;
+        # porcelain may quote paths with odd chars or show "old -> new" on renames.
+        # Index the destination: that is the path git add/commit can take.
+        $file =~ s/^"(.*)"\z/$1/;
         $file = (split / -> /, $file)[-1] if $file =~ / -> /;
+        $file =~ s/^"(.*)"\z/$1/;
         $known{$file} = ($xy eq '??') ? 'untracked' : 'tracked';
     }
 
@@ -267,6 +269,23 @@ sub _validate_paths {
                 $self->logging->log_with_details($c, 'info', __FILE__, __LINE__, '_validate_paths',
                     "resolved app-relative path '$p' to repo-relative '$aliased'");
                 $p = $aliased;   # canonical form, also what git gets below
+            }
+        }
+        # The working-tree row used to submit the porcelain display
+        # "old -> new". That string is not a path. Accept it and hand git
+        # the destination, which is what the change set is indexed by.
+        if ($p =~ / -> /) {
+            my $dest = (split / -> /, $p)[-1];
+            $dest =~ s/^"(.*)"\z/$1/;
+            if (!exists $known{$dest} && length $alias_prefix
+                && index($dest, $alias_prefix) != 0
+                && exists $known{$alias_prefix . $dest}) {
+                $dest = $alias_prefix . $dest;
+            }
+            if (exists $known{$dest}) {
+                $self->logging->log_with_details($c, 'info', __FILE__, __LINE__, '_validate_paths',
+                    "resolved rename path to '$dest'");
+                $p = $dest;
             }
         }
         unless (exists $known{$p}) {
@@ -1052,7 +1071,13 @@ sub suggest_commit_message :Path('/admin/git/suggest_message') :Args(0) {
     my $reason = '';
     if ($resp && $resp->{success} && length($resp->{response} // '')) {
         my $acc = Comserv::Util::CommitMessage::accept_draft($resp->{response});
-        if ($acc->{ok}) {
+        if ($acc->{ok} && Comserv::Util::CommitMessage::echoes_example($acc->{message}, $context)) {
+            $reason = 'draft repeated the prompt example instead of describing this diff';
+            $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__,
+                'suggest_commit_message', "AI draft rejected: $reason");
+            $message = undef;
+        }
+        elsif ($acc->{ok}) {
             $message = $acc->{message};
             $used_model = $resp->{model} // $requested_model // 'unknown';
             if ($acc->{repaired}) {
@@ -1083,7 +1108,13 @@ sub suggest_commit_message :Path('/admin/git/suggest_message') :Args(0) {
         my $resp2 = $dispatch->('', $strict);
         if ($resp2 && $resp2->{success} && length($resp2->{response} // '')) {
             my $acc2 = Comserv::Util::CommitMessage::accept_draft($resp2->{response});
-            if ($acc2->{ok}) {
+            if ($acc2->{ok} && Comserv::Util::CommitMessage::echoes_example($acc2->{message}, $context)) {
+                $reason = 'second draft repeated the prompt example instead of describing this diff';
+                $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__,
+                    'suggest_commit_message', "AI retry rejected: $reason");
+                $message = undef;
+            }
+            elsif ($acc2->{ok}) {
                 $message = $acc2->{message};
                 $used_model = $resp2->{model} // 'unknown';
                 $notice = "First AI draft was rejected ($reason); second attempt used.";

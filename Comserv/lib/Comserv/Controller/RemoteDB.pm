@@ -9,6 +9,7 @@ use Comserv::Util::Logging;
 use Comserv::Util::AdminAuth;
 use Comserv::Util::DbConfigPassword;
 use Catalyst::Utils;  # For path_to
+use Digest::SHA qw(sha256_hex);
 
 BEGIN { extends 'Catalyst::Controller'; }
 
@@ -239,7 +240,46 @@ sub detail :Path('detail') :Args(1) {
     );
 }
 
-# Change stored (and optionally server) password for one connection slot
+
+# CSRF, same pattern as Admin::CloudflareCache. Tokens are compared in
+# constant time and never logged.
+sub _csrf_token {
+    my ($self, $c) = @_;
+    my $t = $c->session->{remotedb_pw_csrf};
+    unless ($t) {
+        my $rand = '';
+        if (open(my $fh, '<:raw', '/dev/urandom')) { read($fh, $rand, 32); close $fh }
+        $t = sha256_hex($rand . time . $$ . rand());
+        $c->session->{remotedb_pw_csrf} = $t;
+    }
+    return $t;
+}
+
+sub csrf_tokens_match {
+    my ($self, $want, $got) = @_;
+    return 0 unless defined $want && length $want && defined $got && length($got) == length($want);
+    my $diff = 0;
+    $diff |= ord(substr($want, $_, 1)) ^ ord(substr($got, $_, 1)) for 0 .. length($want) - 1;
+    return $diff == 0 ? 1 : 0;
+}
+
+sub _csrf_ok {
+    my ($self, $c) = @_;
+    return 0 unless $c->req->method eq 'POST';
+    return $self->csrf_tokens_match($c->session->{remotedb_pw_csrf}, $c->req->params->{csrf});
+}
+
+sub post_csrf_error {
+    my ($self, $c) = @_;
+    return unless $c->req->method eq 'POST';
+    return 'Invalid or missing form token. Please reload the page and try again.'
+        unless $self->_csrf_ok($c);
+    return;
+}
+
+# Change stored (and optionally live) password for one connection slot.
+# Live ALTER USER runs only on a production install, only against
+# 192.168.1.20:3307, and authenticates as comserv_admin.
 sub change_password :Path('change_password') :Args(1) {
     my ($self, $c, $conn_name) = @_;
     return unless $self->admin_auth->require_admin_access($c, 'remotedb_change_password');
@@ -259,101 +299,120 @@ sub change_password :Path('change_password') :Args(1) {
     }
     my $cfg = $all->{$conn_name}{config} || {};
 
+    # Secret files only — never write repo-tree db_config.json.
     my $home = $ENV{HOME} || '/tmp';
-    my @paths = $self->db_pw->collect_sources(
-        db_config_path => $c->path_to('db_config.json') . '',
-        secrets_dir    => "$home/.comserv/secrets/dbi",
-    );
+    my $secrets_dir = "$home/.comserv/secrets/dbi";
+    my @paths = $self->db_pw->collect_sources(secrets_dir => $secrets_dir);
+
+    my $is_prod_slot   = $self->db_pw->is_production_slot($cfg);
+    my $live_allowed   = $self->db_pw->live_alter_allowed;
+    my $target_user    = $cfg->{username} // '';
+    my $is_live_user   = $self->db_pw->is_allowed_live_user($target_user);
+    my $can_live_change = $live_allowed && $is_prod_slot && $is_live_user;
+    my $can_file_edit   = $is_prod_slot ? 0 : 1;
 
     my @siblings;
     for my $path (@paths) {
         try {
-            push @siblings, $self->db_pw->sibling_slot_names(
+            push @siblings, $self->db_pw->same_target_slot_names(
                 $self->db_pw->load_json_file($path), $conn_name
             );
         } catch {
             $self->logging->log_with_details($c, 'warning', __FILE__, __LINE__, 'change_password',
-                "Could not inspect $path for sibling slots: $_");
+                "Could not inspect a secret file for sibling slots: $_");
         };
     }
     my %seen;
     @siblings = grep { !$seen{$_}++ } @siblings;
 
     if ($c->req->method eq 'POST') {
+        my $form_error = $self->post_csrf_error($c);
         my $current = $c->req->param('current_password') // '';
         my $new     = $c->req->param('new_password') // '';
         my $confirm = $c->req->param('new_password_confirm') // '';
         my $rotate  = $c->req->param('rotate_server') ? 1 : 0;
         my $sibs    = $c->req->param('apply_siblings') ? 1 : 0;
 
-        my $form_error;
-        if (!length $current) {
-            $form_error = 'Current password is required';
-        } elsif (length $new < 12) {
-            $form_error = 'New password must be at least 12 characters';
-        } elsif ($new ne $confirm) {
-            $form_error = 'New password and confirmation do not match';
-        } elsif ($new eq $current) {
-            $form_error = 'New password must be different from the current password';
+        if (!$form_error) {
+            if (!length $current) {
+                $form_error = $rotate
+                    ? 'Current comserv_admin password is required'
+                    : 'Current password is required';
+            } elsif (length $new < 12) {
+                $form_error = 'New password must be at least 12 characters';
+            } elsif ($new ne $confirm) {
+                $form_error = 'New password and confirmation do not match';
+            } elsif ($new eq $current) {
+                $form_error = 'New password must be different from the current password';
+            }
         }
 
-        # The stored JSON value is only a cache; the LIVE database server is the source of
-        # truth. If the user is rotating the live server, the only thing that matters is that
-        # $current actually authenticates against MariaDB. We no longer reject a mismatch
-        # between $current and the stored JSON, because that JSON can be stale (e.g. after a
-        # prior .env-only change) and would otherwise block a legitimate unlock. If a live
-        # login is requested and fails, the catch block reports the real cause.
-        if (!$form_error && $rotate) {
-            my $probe = eval { $self->db_pw->test_login($cfg, $current) };
-            if (!$probe || !$probe->{ok}) {
-                my $err = $@ || ($probe && $probe->{error}) || 'login failed';
-                $form_error = "Could not log in to the database server with the current password you entered ($err). This must be the password the server currently has. The stored/cached value is not used for authentication.";
+        if (!$form_error && $rotate && !$can_live_change) {
+            if (!$live_allowed) {
+                $form_error = 'Live database password changes can only be done on the production server. This install is not marked production (CATALYST_ENV or ENVIRONMENT must be "production"). Do the live change there so a local or dev edit cannot lock out production.';
+            } elsif (!$is_prod_slot) {
+                $form_error = 'Live ALTER is only allowed for the production MariaDB at 192.168.1.20:3307.';
+            } else {
+                $form_error = 'Live ALTER is only allowed for comserv_app, comserv_admin, or shanta_forager.';
             }
+        }
+
+        if (!$form_error && !$rotate && $is_prod_slot) {
+            $form_error = $live_allowed
+                ? 'Production slots must be changed with a live ALTER USER so the database and the secret files stay in sync. Leave the live-change box checked, or cancel.'
+                : 'This slot is the production database (192.168.1.20:3307). It cannot be changed from a non-production install. Sign in on production to rotate it.';
         }
 
         if ($form_error) {
             $c->stash(error_msg => $form_error);
         } else {
-            my $ok = 1;
             try {
                 if ($rotate) {
-                    my $probe = $self->db_pw->test_login($cfg, $current);
-                    $self->db_pw->alter_current_user_password($probe->{dbh}, $new);
-                    $probe->{dbh}->disconnect if $probe->{dbh};
-                    my $verify = $self->db_pw->test_login($cfg, $new);
-                    $verify->{dbh}->disconnect if $verify->{dbh};
+                    my $actor = $c->session->{username} || 'unknown';
+                    my $result = $self->db_pw->rotate_live(
+                        slot           => $conn_name,
+                        target_user    => $target_user,
+                        host           => $cfg->{host},
+                        port           => $cfg->{port},
+                        admin_password => $current,
+                        new_password   => $new,
+                        apply_siblings => $sibs,
+                        paths          => \@paths,
+                        reconnect      => sub {
+                            my ($user, $pass) = @_;
+                            return $self->_reconnect_if_current($c, $user, $pass);
+                        },
+                    );
+                    unless ($result && $result->{ok}) {
+                        die($result && $result->{error} ? $result->{error} : 'Password rotation failed');
+                    }
+                    $self->_refresh_memory($remote_db, $result->{updated}, $new);
+                    my $nfiles = scalar @{ $result->{updated} || [] };
+                    $self->logging->log_with_details($c, 'info', __FILE__, __LINE__, 'change_password',
+                        "Live password rotation for user $target_user on 192.168.1.20:3307 by $actor (files=$nfiles reconnect=$result->{reconnect} siblings=$sibs) — value not logged");
+                    $c->flash->{success_msg} = "Password changed on the production database for $target_user and stored in the secret files. "
+                        . ($result->{restart_hint} || '');
+                    $c->response->redirect($c->uri_for($self->action_for('detail'), [$conn_name]));
+                    return;
                 }
+
                 my $updated = $self->db_pw->apply_password(
-                    slot            => $conn_name,
-                    new_password    => $new,
-                    apply_siblings  => $sibs,
-                    paths           => \@paths,
+                    slot                   => $conn_name,
+                    new_password           => $new,
+                    apply_siblings         => $sibs,
+                    sibling_by             => 'host_user',
+                    allow_production_slots => 0,
+                    paths                  => \@paths,
                 );
-                # Refresh in-memory RemoteDB so this worker does not keep the old pw
-                try {
-                    my $live = $remote_db->config;
-                    if (ref $live eq 'HASH' && ref $live->{$conn_name} eq 'HASH') {
-                        $live->{$conn_name}{password} = $new;
-                    }
-                    if ($sibs) {
-                        for my $s (@siblings) {
-                            $live->{$s}{password} = $new if ref $live eq 'HASH' && ref $live->{$s} eq 'HASH';
-                        }
-                    }
-                } catch {
-                    $self->logging->log_with_details($c, 'warning', __FILE__, __LINE__, 'change_password',
-                        "Config files written but in-memory cache refresh failed: $_");
-                };
+                $self->_refresh_memory($remote_db, $updated, $new);
                 my $nfiles = scalar @$updated;
+                my $actor = $c->session->{username} || 'unknown';
                 $self->logging->log_with_details($c, 'info', __FILE__, __LINE__, 'change_password',
-                    "Password updated for slot $conn_name (files=$nfiles rotate_server=$rotate siblings=$sibs) — value not logged");
-                $c->flash->{success_msg} = $rotate
-                    ? "Password changed on the database server and stored for $conn_name."
-                    : "Stored password updated for $conn_name. Server user was not changed.";
+                    "Stored password updated for slot $conn_name by $actor (files=$nfiles siblings=$sibs) — value not logged");
+                $c->flash->{success_msg} = "Stored password updated for $conn_name. The database server user was not changed.";
                 $c->response->redirect($c->uri_for($self->action_for('detail'), [$conn_name]));
                 return;
             } catch {
-                $ok = 0;
                 my $err = $_;
                 $err =~ s/\s+at \S+ line \d+.*//s;
                 $self->logging->log_with_details($c, 'error', __FILE__, __LINE__, 'change_password',
@@ -364,11 +423,55 @@ sub change_password :Path('change_password') :Args(1) {
     }
 
     $c->stash(
-        template       => 'remotedb/change_password.tt',
-        conn_name      => $conn_name,
-        conn           => $all->{$conn_name},
-        sibling_slots  => \@siblings,
+        template        => 'remotedb/change_password.tt',
+        conn_name       => $conn_name,
+        conn            => $all->{$conn_name},
+        sibling_slots   => \@siblings,
+        csrf            => $self->_csrf_token($c),
+        live_allowed    => $live_allowed,
+        is_prod_slot    => $is_prod_slot,
+        is_live_user    => $is_live_user,
+        target_user     => $target_user,
+        can_live_change => $can_live_change,
+        can_file_edit   => $can_file_edit,
     );
+}
+
+sub _refresh_memory {
+    my ($self, $remote_db, $updated, $new) = @_;
+    return unless $remote_db && $updated;
+    try {
+        my $live = $remote_db->config;
+        return unless ref $live eq 'HASH';
+        for my $item (@$updated) {
+            for my $s (@{ $item->{slots} || [] }) {
+                $live->{$s}{password} = $new if ref $live->{$s} eq 'HASH';
+            }
+        }
+    } catch {
+        $self->logging->log_with_details(undef, 'warning', __FILE__, __LINE__, 'change_password',
+            "Secret files written but in-memory cache refresh failed: $_");
+    };
+}
+
+# Reconnect this process only when it is already using the target user.
+# Never auto-restart other servers.
+sub _reconnect_if_current {
+    my ($self, $c, $user, $pass) = @_;
+    return 0 unless $c && $user && $pass;
+    my $ency = eval { $c->model('DBEncy') };
+    return 0 unless $ency && $ency->can('reconnect_as');
+    my $current = '';
+    if ($ency->can('get_startup_connection_info')) {
+        my $info = eval { $ency->get_startup_connection_info } || {};
+        $current = $info->{username} // '';
+    }
+    if (!$current && $ency->can('get_connection_info')) {
+        my $info = eval { $ency->get_connection_info } || {};
+        $current = $info->{username} // '';
+    }
+    return 0 unless $current && $current eq $user;
+    return $ency->reconnect_as($c, $user, $pass) ? 1 : 0;
 }
 
 # Remove a remote database connection

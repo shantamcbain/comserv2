@@ -173,14 +173,38 @@ sub _display_rank_for {
     return 0;
 }
 
-# Load root/static/config/agents.json once per process.
+# Load private config/agents.json once per process (AF-10: no longer served
+# under /static/config). path_to is preferred; a filesystem fallback keeps
+# tests and CLI callers working when $c is missing or its path_to is a stub.
 {
     my $_AGENTS;
+    my $_AGENTS_MTIME = -1;
+    sub agents_file_path {
+        my ($class, $c) = @_;
+        my @cands;
+        if ($c && $c->can('path_to')) {
+            my $p = eval { $c->path_to('config', 'agents.json') };
+            push @cands, $p if defined $p && length $p;
+        }
+        # lib/Comserv/Util/ModelCatalog.pm -> <app>/config/agents.json
+        my $here = __FILE__;
+        $here =~ s{/lib/Comserv/Util/ModelCatalog\.pm$}{/config/agents.json};
+        push @cands, $here if $here ne __FILE__;
+        for my $f (@cands) {
+            return $f if defined $f && -f $f;
+        }
+        return;
+    }
+
     sub _agents_config {
         my ($class, $c) = @_;
-        return $_AGENTS if $_AGENTS;
-        my $path = eval { $c->path_to('root', 'static', 'config', 'agents.json') };
+        my $path = $class->agents_file_path($c);
         return {} unless $path && -f $path;
+        # config/ is outside the -r lib/ watch. A process cache with no mtime
+        # check would keep serving a replaced agents.json until restart.
+        my $mtime = (stat(_))[9];
+        $mtime = -1 unless defined $mtime;
+        return $_AGENTS if $_AGENTS && $mtime == $_AGENTS_MTIME;
         my $raw = do {
             open my $fh, '<:encoding(UTF-8)', $path or return {};
             local $/;
@@ -197,8 +221,54 @@ sub _display_rank_for {
             return {};
         }
         $_AGENTS = (ref($data) eq 'HASH' && $data->{agents}) ? $data->{agents} : {};
+        $_AGENTS_MTIME = $mtime;
         return $_AGENTS;
     }
+}
+
+# Full system prompt for one agent, read from private config/agents.json.
+# Never taken from the client. Unknown ids return ''.
+sub agent_system_prompt {
+    my ($class, $c, $agent_id) = @_;
+    $agent_id = lc($agent_id // '');
+    return '' unless length $agent_id;
+    my $agent = $class->_agents_config($c)->{$agent_id};
+    return '' unless $agent && ref($agent) eq 'HASH';
+    my $p = $agent->{system_prompt};
+    return (defined $p && !ref $p) ? $p : '';
+}
+
+# Role-filtered agent catalog for GET /ai2/agents (AF-10).
+# Guests and members: only agents they may use, with no system_prompt or
+# directives, and with url_patterns limited to pages their tier may open.
+# Admins/developers: the full list, including prompts. The private file keeps
+# the full text; this sub is what the client is allowed to see.
+sub agents_for_role {
+    my ($class, $c) = @_;
+    require Comserv::Util::AI::PageAccess;
+    my $tier = Comserv::Util::AI::PageAccess->tier($c);
+    my $all  = $class->_agents_config($c) || {};
+    my %out;
+    for my $id (keys %$all) {
+        next unless $class->agent_allowed($c, $id);
+        my $src = $all->{$id};
+        next unless $src && ref($src) eq 'HASH';
+        my %a = %$src;
+        if ($tier ne 'admin') {
+            delete $a{system_prompt};
+            delete $a{directives};
+            if (ref $a{url_patterns} eq 'ARRAY') {
+                $a{url_patterns} = [
+                    grep {
+                        $_ eq '*'
+                        || Comserv::Util::AI::PageAccess->path_allowed($tier, $_)
+                    } @{ $a{url_patterns} }
+                ];
+            }
+        }
+        $out{$id} = \%a;
+    }
+    return { agents => \%out };
 }
 
 # True when this session may use $agent_id. Unknown ids are treated as
@@ -404,7 +474,8 @@ sub shortlist {
         };
         return $all;
     }
-    return $router->shortlist_models($all, page => $page);
+    my $coding = $router->can('coding_chain_slugs') ? $router->coding_chain_slugs($c) : {};
+    return $router->shortlist_models($all, page => $page, coding_slugs => $coding);
 }
 
 =head2 prime($c, $catalog)

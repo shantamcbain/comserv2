@@ -8567,6 +8567,107 @@ This library is part of the Comserv application.
 =cut
 
 
+
+# Login check shared by get_page_doc and transcribe_status.
+# Guests (no username, "guest", or Guest-*) are not logged in.
+sub _ai_is_logged_in {
+    my ($c) = @_;
+    return 0 unless $c;
+    # Fully qualified: namespace::autoclean strips imported names, and a
+    # diff-only read cannot see the use line at the top of this file.
+    return 0 if Comserv::Model::AI::ConversationScope::is_guest_session($c);
+    my $username = eval { $c->session->{username} } // '';
+    return 0 unless length $username;
+    my $user_id = eval { $c->session->{user_id} } // 0;
+    return 0 if $user_id && $user_id == 199;
+    return 1;
+}
+
+sub _ai_is_admin {
+    my ($c) = @_;
+    return 0 unless $c;
+    my $roles = eval { $c->session->{roles} } || [];
+    $roles = [ split(/[\s,;|]+/, $roles) ] unless ref $roles eq 'ARRAY';
+    return scalar grep { defined && /^admin$/i } @$roles;
+}
+
+# Reject path-escape and absolute-filesystem page params. Site URL paths
+# such as /Documentation/AI or /admin/documentation/Planning are allowed
+# through to _doc_candidates; /etc/passwd and .. are not.
+sub _page_doc_param_ok {
+    my ($page) = @_;
+    return 0 unless defined $page && !ref($page);
+    return 0 if $page eq '' || length($page) > 500;
+    return 0 if $page =~ /[\0\r\n]/;
+    return 0 if $page =~ /\.\./;
+    return 0 if $page =~ m{^[A-Za-z]:[\\/]} || $page =~ m{^\\\\};
+    if ($page =~ m{^/} && $page =~ m{^/(etc|tmp|var|usr|home|root|proc|sys|dev|boot|opt|data|private|mnt|media|Volumes)(/|$)}i) {
+        return 0;
+    }
+    return 1;
+}
+
+# Candidate paths must stay relative and under the two documentation roots.
+sub _page_doc_rel_ok {
+    my ($rel) = @_;
+    return 0 unless defined $rel && !ref($rel) && length $rel;
+    return 0 if $rel =~ m{^/} || $rel =~ /[\0\r\n]/ || $rel =~ /\.\./;
+    # \z, not $: $ matches before a trailing newline. Spaces and other
+    # filename characters are allowed. .. / NUL / newline are not.
+    # stays_under still confines the resolved path.
+    return 1 if $rel =~ m{\A(Documentation|admin/documentation)/[A-Za-z0-9][A-Za-z0-9_./+() ',&@-]*\z}i;
+    return 0;
+}
+
+# Resolve a relative candidate under root/ and confine with Handoffs::stays_under
+# against Documentation and admin/documentation (symlink escapes refused).
+sub _page_doc_resolve {
+    my ($root, $rel) = @_;
+    return unless $root && _page_doc_rel_ok($rel);
+    require Comserv::Util::Handoffs;
+    my $full = "$root/$rel";
+    return unless -e $full || -l $full;
+    my $doc_root   = "$root/Documentation";
+    my $admin_root = "$root/admin/documentation";
+    return Comserv::Util::Handoffs::stays_under($full, $doc_root, $admin_root);
+}
+
+# Owner fields recorded on a whisper status/result JSON (no schema change).
+sub _whisper_owner_hash {
+    my ($username, $user_id, $extra) = @_;
+    $extra ||= {};
+    my %h = %$extra;
+    $h{username} = $username if defined $username && length $username;
+    if (defined $user_id && $user_id =~ /^\d+$/ && $user_id > 0 && $user_id != 199) {
+        $h{user_id} = 0 + $user_id;
+    }
+    return \%h;
+}
+
+sub _whisper_status_json {
+    my ($username, $user_id, %fields) = @_;
+    return encode_json(_whisper_owner_hash($username, $user_id, \%fields));
+}
+
+# Owner or admin may see a job. Jobs with no recorded owner fail closed
+# except for admins (todo #2899).
+sub _whisper_owner_allowed {
+    my ($c, $job) = @_;
+    $job ||= {};
+    return 0 unless _ai_is_logged_in($c);
+    return 1 if _ai_is_admin($c);
+    my $owner_id   = $job->{user_id};
+    my $owner_name = defined $job->{username} ? $job->{username} : '';
+    my $has_id     = defined $owner_id && $owner_id =~ /^\d+$/ && $owner_id > 0 && $owner_id != 199;
+    my $has_name   = length($owner_name) && lc($owner_name) ne 'guest' && $owner_name !~ /^Guest-/i;
+    return 0 unless $has_id || $has_name;
+    my $uid  = eval { $c->session->{user_id} } || 0;
+    my $name = eval { $c->session->{username} } || '';
+    return 1 if $has_id && $uid && $uid == $owner_id;
+    return 1 if $has_name && length($name) && $name eq $owner_name;
+    return 0;
+}
+
 =head2 get_page_doc
 
 Fetch plain-text content from a Documentation file so the AI can advise
@@ -8584,6 +8685,10 @@ sub get_page_doc :Local :Args(0) {
     my ($self, $c) = @_;
     $c->response->content_type('application/json');
 
+    # Callers: floating chat / page-context.js. Guests are allowed, but only
+    # for docs whose Documentation metadata lists a role they hold (AF-10,
+    # Shanta Dec 4). A doc the requester may not read gets the exact same
+    # reply as a doc that does not exist. Traversal stays refused (todo #2896).
     my $page = $c->request->params->{page} || '';
     $page =~ s{^\s+|\s+$}{}g;
 
@@ -8592,22 +8697,13 @@ sub get_page_doc :Local :Args(0) {
         return;
     }
 
-    # Resolve page name → candidate file paths (relative to root/)
-    my @candidates = _doc_candidates($page);
-
-    my $root = $c->path_to('root');
-    my ($found_file, $content);
-
-    for my $rel (@candidates) {
-        my $full = "$root/$rel";
-        next unless -f $full;
-        local $/;
-        open my $fh, '<:encoding(UTF-8)', $full or next;
-        $content = <$fh>;
-        close $fh;
-        $found_file = $rel;
-        last;
+    unless (_page_doc_param_ok($page)) {
+        $c->response->status(400);
+        $c->response->body(encode_json({ success => JSON::false, error => 'Invalid page' }));
+        return;
     }
+
+    my ($found_file, $content) = _page_doc_lookup($c, $page);
 
     unless ($found_file) {
         # Return a guidance string rather than an error so the widget can still
@@ -8623,27 +8719,7 @@ sub get_page_doc :Local :Args(0) {
         return;
     }
 
-    # Strip TT directives [% ... %] (including multi-line META blocks)
-    $content =~ s/\[%-?.*?-?%\]//gs;
-
-    # Strip HTML tags
-    $content =~ s/<[^>]+>//gs;
-
-    # Decode common HTML entities
-    $content =~ s/&amp;/&/g;
-    $content =~ s/&lt;/</g;
-    $content =~ s/&gt;/>/g;
-    $content =~ s/&quot;/"/g;
-    $content =~ s/&#39;/'/g;
-    $content =~ s/&nbsp;/ /g;
-
-    # Collapse whitespace
-    $content =~ s/[ \t]+/ /g;
-    $content =~ s/(\n[ \t]*){3,}/\n\n/g;
-    $content =~ s/^\s+|\s+$//g;
-
-    # Cap at 6000 chars to keep system prompt reasonable
-    $content = substr($content, 0, 6000) . '…' if length($content) > 6000;
+    $content = _page_doc_clean($content);
 
     $self->logging->log_with_details($c, 'debug', __FILE__, __LINE__,
         'get_page_doc', "Served doc for '$page' from $found_file (" . length($content) . " chars)");
@@ -8654,6 +8730,48 @@ sub get_page_doc :Local :Args(0) {
         file    => $found_file,
         content => $content,
     }));
+}
+
+# Find the first documentation file for $page that exists, stays under the
+# Documentation roots (realpath confined) AND that this requester may read.
+# Returns ($rel, $raw_content) or an empty list. "Not allowed" and "not there"
+# are the same outcome on purpose (AF-10).
+sub _page_doc_lookup {
+    my ($c, $page) = @_;
+    require Comserv::Util::AI::PageAccess;
+    my $root = $c->path_to('root');
+    $root = "$root" if ref $root;
+    for my $rel (_doc_candidates($page)) {
+        next unless _page_doc_rel_ok($rel);
+        my $real = _page_doc_resolve($root, $rel);
+        next unless $real && -f $real;
+        next unless Comserv::Util::AI::PageAccess->doc_allowed($c, $rel);
+        local $/;
+        open my $fh, '<:encoding(UTF-8)', $real or next;
+        my $content = <$fh>;
+        close $fh;
+        return ($rel, $content);
+    }
+    return;
+}
+
+# Plain-text, size-capped doc body for the prompt (TT directives and HTML stripped).
+sub _page_doc_clean {
+    my ($content) = @_;
+    return '' unless defined $content;
+    $content =~ s/\[%-?.*?-?%\]//gs;
+    $content =~ s/<[^>]+>//gs;
+    $content =~ s/&amp;/&/g;
+    $content =~ s/&lt;/</g;
+    $content =~ s/&gt;/>/g;
+    $content =~ s/&quot;/"/g;
+    $content =~ s/&#39;/'/g;
+    $content =~ s/&nbsp;/ /g;
+    $content =~ s/[ \t]+/ /g;
+    $content =~ s/(\n[ \t]*){3,}/\n\n/g;
+    $content =~ s/^\s+|\s+$//g;
+    $content = substr($content, 0, 6000) . '…' if length($content) > 6000;
+    return $content;
 }
 
 # Build candidate file paths for a given page name or URL path.
@@ -11376,7 +11494,7 @@ DIRECTORY LAYOUT:
   lib/Comserv/Model/Schema/Ency/Result — DBIx::Class result classes
   root/                                — TT2 templates
   root/static/js/                      — JavaScript (local-chat.js, etc.)
-  root/static/config/agents.json       — agent definitions
+  config/agents.json                   — agent definitions (private; served via GET /ai2/agents)
   (Schema changes go through Schema Compare from Result files — do not add migration SQL)
 
 CONVENTIONS (follow exactly):
@@ -12252,6 +12370,7 @@ sub transcribe :Local :Args(0) {
 
     my $username = $c->session->{username} || '';
     my $is_guest = !$username || lc($username) eq 'guest';
+    my $transcribe_user_id = $c->session->{user_id} || 0;
     if ($is_guest) {
         $c->response->status(403);
         $c->response->body(encode_json({ success => JSON::false, error => 'Login required to use voice transcription' }));
@@ -12478,12 +12597,12 @@ sub transcribe :Local :Args(0) {
                 unlink $tmp_file;
                 my $status_file_r = "$tmp_dir/whisper_job_${job_id}.status";
                 open(my $sf, '>', $status_file_r);
-                print $sf encode_json({
+                print $sf _whisper_status_json($username, $transcribe_user_id,
                     status     => 'processing',
                     remote     => 1,
                     nfs_result => $nfs_result_file,
                     started    => time(),
-                });
+                );
                 close $sf;
                 $self->logging->log_with_details($c, 'info', __FILE__, __LINE__, 'transcribe',
                     "No local whisper - dispatched job $job_id to NFS worker queue ($nfs_job_file)");
@@ -12597,7 +12716,8 @@ PYSCRIPT
 
     {
         open(my $sf, '>', $status_file) or do { };
-        print $sf encode_json({ status => 'processing', started => $timestamp });
+        print $sf _whisper_status_json($username, $transcribe_user_id,
+            status => 'processing', started => $timestamp);
         close $sf;
     }
 
@@ -12646,14 +12766,14 @@ PYSCRIPT
 
             if ($@ || !$json_out) {
                 unlink $tmp_file;
-                open(my $sf, '>', $status_file); print $sf encode_json({ status => 'error', error => "Whisper failed: $@" }); close $sf;
+                open(my $sf, '>', $status_file); print $sf _whisper_status_json($username, $transcribe_user_id, status => 'error', error => "Whisper failed: $@"); close $sf;
                 POSIX::_exit(0);
             }
 
             my $result = eval { decode_json($json_out) };
             unless ($result && $result->{transcript}) {
                 unlink $tmp_file;
-                open(my $sf, '>', $status_file); print $sf encode_json({ status => 'error', error => 'Empty transcript' }); close $sf;
+                open(my $sf, '>', $status_file); print $sf _whisper_status_json($username, $transcribe_user_id, status => 'error', error => 'Empty transcript'); close $sf;
                 POSIX::_exit(0);
             }
 
@@ -12704,13 +12824,14 @@ PYSCRIPT
                 file_size          => $upload_size,
                 sitename           => $sitename,
                 username           => $username,
+                user_id            => ($transcribe_user_id && $transcribe_user_id != 199) ? 0+$transcribe_user_id : undef,
                 ext                => $ext,
                 source_type        => $source_type,
             });
             close $rf;
 
             open(my $sf, '>', $status_file);
-            print $sf encode_json({ status => 'done' });
+            print $sf _whisper_status_json($username, $transcribe_user_id, status => 'done');
             close $sf;
 
             POSIX::_exit(0);
@@ -12738,6 +12859,12 @@ sub transcribe_status :Local :Args(0) {
     my ($self, $c) = @_;
     $c->response->content_type('application/json; charset=utf-8');
 
+    unless (_ai_is_logged_in($c)) {
+        $c->response->status(401);
+        $c->response->body(encode_json({ success => JSON::false, error => 'Login required' }));
+        return;
+    }
+
     my $job_id = $c->request->param('job_id') // '';
     unless ($job_id =~ /^\d+_\d+$/) {
         $c->response->body(encode_json({ success => JSON::false, error => 'Invalid job_id' }));
@@ -12752,6 +12879,29 @@ sub transcribe_status :Local :Args(0) {
 
     my $status_json = do { local $/; open(my $f, '<', $status_file) or return; <$f> };
     my $status = eval { decode_json($status_json) } || { status => 'processing' };
+
+    # Ownership: status file first, then result JSON if the status predates
+    # owner fields. Fail closed when neither records an owner, except admins.
+    my $owner_job = { %$status };
+    if (!$owner_job->{username} && !($owner_job->{user_id} && $owner_job->{user_id} > 0)) {
+        my $result_probe = "/tmp/whisper_job_${job_id}_result.json";
+        if (-f $result_probe) {
+            my $rj = do { local $/; open(my $rf, '<', $result_probe) or undef; $rf ? <$rf> : undef };
+            my $parsed = $rj ? eval { decode_json($rj) } : undef;
+            if ($parsed && ref $parsed eq 'HASH') {
+                $owner_job->{username} = $parsed->{username} if $parsed->{username};
+                $owner_job->{user_id}  = $parsed->{user_id}  if $parsed->{user_id};
+            }
+        }
+    }
+    unless (_whisper_owner_allowed($c, $owner_job)) {
+        $c->response->status(403);
+        $c->response->body(encode_json({ success => JSON::false, error => 'Forbidden' }));
+        return;
+    }
+    # Keep owner fields on later status rewrites (NFS promotion / timeout).
+    my $owner_user = $owner_job->{username};
+    my $owner_uid  = $owner_job->{user_id};
 
     # ── Remote (NFS worker) job promotion (2026-07) ─────────────────────────
     # For jobs dispatched to the workstation whisper worker, the result JSON
@@ -12768,17 +12918,23 @@ sub transcribe_status :Local :Args(0) {
                 print $lf $rj;
                 close $lf;
                 open(my $sf, '>', $status_file);
-                print $sf encode_json({ status => ($parsed->{success} ? 'done' : 'error'), error => $parsed->{error} });
+                print $sf _whisper_status_json($owner_user, $owner_uid,
+                    status => ($parsed->{success} ? 'done' : 'error'), error => $parsed->{error});
                 close $sf;
                 unlink $nfs_result;
-                $status = { status => ($parsed->{success} ? 'done' : 'error'), error => $parsed->{error} };
+                $status = _whisper_owner_hash($owner_user, $owner_uid, {
+                    status => ($parsed->{success} ? 'done' : 'error'), error => $parsed->{error},
+                });
             }
         } elsif (($status->{started} || 0) && time() - $status->{started} > 900) {
             # Worker never picked it up / crashed — give up after 15 min
             open(my $sf, '>', $status_file);
-            print $sf encode_json({ status => 'error', error => 'Remote transcription timed out (worker offline?)' });
+            print $sf _whisper_status_json($owner_user, $owner_uid,
+                status => 'error', error => 'Remote transcription timed out (worker offline?)');
             close $sf;
-            $status = { status => 'error', error => 'Remote transcription timed out (worker offline?)' };
+            $status = _whisper_owner_hash($owner_user, $owner_uid, {
+                status => 'error', error => 'Remote transcription timed out (worker offline?)',
+            });
         }
     }
 

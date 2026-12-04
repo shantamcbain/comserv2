@@ -16,7 +16,7 @@
     <h2>Code reviewer <small>(warn only; runs at commit time)</small></h2>
     [% r = reviewer %]
     <p>Primary <b>[% r.cfg.primary | html %]</b>, alternate <b>[% r.cfg.alternate | html %]</b>.
-      Never reviews its own vendor's code. Today (PT): <b>$[% r.spent_today | format('%.4f') %]</b> of $[% r.cfg.cap_usd_per_day | format('%.2f') %] cap,
+      Never reviews its own vendor's code. Today (PT): <b>$[% r.spent_today | format('%.4f') %]</b>,
       [% r.calls_today %] call(s). [% UNLESS r.cfg.enabled %]<b>Disabled</b> (data/ai_reviewer.json).[% END %]
       Config: data/ai_reviewer.json.</p>
     <form method="post" action="[% c.uri_for('/ai/tasks/review_test') %]" style="display:inline">

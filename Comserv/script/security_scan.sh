@@ -5,6 +5,8 @@
 #   1. Secrets      -> gitleaks  (scans git-tracked source only)
 #   2. Perl deps    -> cpan-audit (advisory DB for installed CPAN modules)
 #   3. Container    -> trivy     (image vuln scan; optional, needs an image)
+#   4. Auth guards  -> script/git/auth_guard_check.pl (controller actions missing
+#                      the auth/role guard their siblings use; WARN-ONLY for now)
 #
 # Designed to slot into deploy.sh and CI. Does NOT fail the build by itself
 # (set STRICT=1 to make findings exit non-zero). Always prints a summary.
@@ -36,7 +38,7 @@ echo "================================================================"
 
 # ---------------------------------------------------------------- 1. SECRETS
 echo ""
-echo ">>> [1/3] Secrets — gitleaks"
+echo ">>> [1/4] Secrets — gitleaks"
 if [ -x "$GITLEAKS_BIN" ]; then
     if git ls-files -z | "$GITLEAKS_BIN" detect --no-banner \
             --config "$GITLEAKS_CFG" --redact --pipe 2>/tmp/gitleaks_run.txt; then
@@ -52,7 +54,7 @@ fi
 
 # ---------------------------------------------------------- 2. PERL DEPENDENCIES
 echo ""
-echo ">>> [2/3] Perl dependencies — cpan-audit"
+echo ">>> [2/4] Perl dependencies — cpan-audit"
 if [ -x "$CPAN_AUDIT_BIN" ]; then
     # cpan-audit installed: scans the perl install's module tree for advisories.
     if "$CPAN_AUDIT_BIN" installed 2>/tmp/cpanaudit_run.txt; then
@@ -68,7 +70,7 @@ fi
 
 # ------------------------------------------------------------ 3. CONTAINER (opt)
 echo ""
-echo ">>> [3/3] Container image — trivy"
+echo ">>> [3/4] Container image — trivy"
 if [ -x "$TRIVY_BIN" ]; then
     if [ -n "$SCAN_IMAGE" ]; then
         echo "    Scanning image: $SCAN_IMAGE"
@@ -85,6 +87,21 @@ if [ -x "$TRIVY_BIN" ]; then
     fi
 else
     echo "    ⚠️  trivy not installed at $TRIVY_BIN (skipped)."
+fi
+
+# --------------------------------------------------- 4. AUTH GUARDS (warn-only)
+echo ""
+echo ">>> [4/4] Controller auth/role guards — auth_guard_check.pl"
+AUTH_GUARD="$REPO_ROOT/Comserv/script/git/auth_guard_check.pl"
+[ -f "$AUTH_GUARD" ] || AUTH_GUARD="$REPO_ROOT/script/git/auth_guard_check.pl"
+if [ -f "$AUTH_GUARD" ] && command -v perl >/dev/null 2>&1; then
+    # WARN-ONLY: findings are printed but never change the exit code, even with
+    # STRICT=1. To make it blocking later, add --fail-on=critical here and
+    # `[ $? -ne 0 ] && rc=1` (needs Shanta's OK).
+    perl "$AUTH_GUARD" --all --root "$REPO_ROOT" --min=high 2>&1 | sed 's/^/    /' | head -80
+    echo "    ℹ️  warn-only: findings above do not fail the scan."
+else
+    echo "    ⚠️  auth_guard_check.pl not found (skipped)."
 fi
 
 echo ""
