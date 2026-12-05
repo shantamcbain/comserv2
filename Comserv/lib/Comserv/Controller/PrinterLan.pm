@@ -51,6 +51,23 @@ sub _lan_cn_from_notes {
     return '';
 }
 
+# ACE colour is an RGB array, or sometimes a #RRGGBB string. The template and
+# job_info both need a hex, not the raw array.
+sub _ace_color_hex {
+    my ($color) = @_;
+    return '' unless defined $color;
+    if (ref $color eq 'ARRAY') {
+        my ($r, $g, $b) = map {
+            defined $_ && $_ =~ /\A\d+\z/ ? 0 + $_ : 0
+        } @{$color}[0 .. 2];
+        return sprintf('#%02X%02X%02X', $r, $g, $b);
+    }
+    return '' if ref $color;
+    my $s = "$color";
+    return '#' . uc($1) if $s =~ /\A#?([0-9A-Fa-f]{6})\z/;
+    return '';
+}
+
 sub _set_lan_host_notes {
     my ($notes, $ip, $serial) = @_;
     $notes = '' unless defined $notes;
@@ -253,6 +270,11 @@ sub control :Path('/3d/printer_lan/control') :Args(0) {
     }
     my $adapter = Comserv::Util::Printing3d::Adapter::Anycubic->new;
     my $state = $adapter->fetch_state($c, $host, 18910, { ace => 1 });
+    for my $s (@{ $state->{ace_slots} || [] }) {
+        next unless $s && ref $s eq 'HASH';
+        my $hex = _ace_color_hex($s->{color});
+        $s->{color_hex} = $hex if $hex;
+    }
     my $storage = lc($c->req->params->{storage} || 'local');
     $storage = 'local' unless $storage eq 'udisk';
     my $path = $c->req->params->{path} || '/';
@@ -323,12 +345,40 @@ sub control :Path('/3d/printer_lan/control') :Args(0) {
         on_hand => $_->{on_hand},
     } } @fils ];
 
+    my $print_job;
+    my $print_model;
+    my $library_files = [];
+    my $job_param = $c->req->params->{job_id};
+    if (defined $job_param && $job_param =~ /^\d+$/) {
+        $print_job = eval { $c->model('DBEncy')->resultset('Printing3dJob')->find($job_param) };
+        if ($@) {
+            $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__, 'control',
+                "job_id=$job_param lookup failed: $@");
+            $print_job = undef;
+        }
+        if ($print_job && ($print_job->sitename // '') ne $sitename) {
+            $print_job = undef;
+        }
+        if ($print_job && $print_job->model_id) {
+            $print_model = eval { $c->model('DBEncy')->resultset('Printing3dModel')->find($print_job->model_id) };
+            if ($@) {
+                $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__, 'control',
+                    "model_id=" . $print_job->model_id . " lookup failed: $@");
+                $print_model = undef;
+            }
+            $print_model = undef if $print_model && $print_model->sitename && $print_model->sitename ne $sitename;
+            $library_files = $self->_library_candidates($print_model) if $print_model;
+        }
+    }
+
     $self->logging->log_with_details($c, 'info', __FILE__, __LINE__, 'control',
         "printer_id=" . $row->id . " mqtt_ok=" . ($state->{mqtt_ok} ? 1 : 0)
         . " print_state=" . ($state->{print_state} || '')
         . " ace=" . ($state->{ace_ok} ? 1 : 0)
         . " files=" . scalar(@{ $state->{file_rows} || [] })
-        . " storage=$storage" . " filaments=" . scalar(@{ $state->{filaments} || [] }));
+        . " storage=$storage" . " filaments=" . scalar(@{ $state->{filaments} || [] })
+        . " job_id=" . ($print_job ? $print_job->id : '')
+        . " library=" . scalar(@$library_files));
     if (($c->req->params->{format} || '') eq 'json'
         || ($c->req->header('Accept') || '') =~ /json/) {
         $c->res->content_type('application/json');
@@ -336,10 +386,13 @@ sub control :Path('/3d/printer_lan/control') :Args(0) {
         $c->detach;
     }
     $c->stash(
-        printer  => $row,
-        lan_host => $host,
-        state    => $state,
-        template => '3d/printer_control.tt',
+        printer        => $row,
+        lan_host       => $host,
+        state          => $state,
+        print_job      => $print_job,
+        print_model    => $print_model,
+        library_files  => $library_files,
+        template       => '3d/printer_control.tt',
     );
 }
 
@@ -992,7 +1045,7 @@ sub job_info :Path('/3d/printer_lan/job_info') :Args(0) {
             $row->{printing_file} = $st->{filename};
             $row->{progress} = $st->{progress};
             $row->{ace_slots} = [ map { { index => $_->{index}, type => $_->{type},
-                hex => (ref $_->{color} eq 'ARRAY' ? sprintf('#%02X%02X%02X', map { $_ // 0 } @{ $_->{color} }[0..2]) : undef) } }
+                hex => (_ace_color_hex($_->{color}) || undef) } }
                 @{ $st->{ace_slots} || [] } ];
         } elsif ($host) {
             $row->{state} = 'select to check';

@@ -1,0 +1,98 @@
+[% META
+    title = "ACE Pro — open the case for a deep clean"
+    description = "Bench steps to open the Anycubic ACE Pro, get the drive wheel out, and put it back. Side panels come off before the case will lift. Pictures are on this page."
+    roles = "admin"
+    TemplateType = "Documentation"
+    category = "3d-printing"
+    last_updated = "2026-12-04"
+    page_version = "0.1"
+    site_specific = "false"
+    project_id = "206"
+    project_code = "3DPRINT"
+%]
+[% PageVersion = 'Documentation/3d/ace_pro_deep_clean.tt,v 0.1 2026/12/04 shanta Exp shanta ' %]
+[% IF c.session.debug_mode == 1 %][% PageVersion %][% END %]
+
+<div class="container">
+    [% INCLUDE 'admin/documentation/_doc_header.tt'
+        page_title   = 'ACE Pro — open the case for a deep clean'
+        site_name    = site_name
+        user_role    = user_role
+        last_updated = last_updated
+        page_name    = page_name
+        doc_project_id   = project_id
+        doc_project_code = project_code %]
+
+    <div class="row">
+        <div class="col-100">
+            <p class="doc-body">Printer off. Cord out. Keys: S2.0 and S2.5. Do not unscrew the motherboard. The part you want is the drive wheel the belt turns. Pictures are Anycubic's. The side-panel step is from this bench — their guide skips it.</p>
+        </div>
+    </div>
+
+    <div class="row">
+        <div class="col-100">
+            <h2 class="doc-h2">Open it</h2>
+            <p class="doc-body"><strong>1.</strong> Unplug the ACE signal cable, the ACE power cable, and the PTFE tube.</p>
+            <p class="doc-body"><img src="https://wiki.anycubic.com/image_25fb9af2930d83df.png" alt="ACE cables and PTFE tube"></p>
+
+            <p class="doc-body"><strong>2.</strong> S2.0. Four screws. Signal input board and the buffer.</p>
+            <p class="doc-body"><img src="https://wiki.anycubic.com/image_ed987f5dddea60cb.png" alt="Four screws on the signal board and buffer"></p>
+
+            <p class="doc-body"><strong>3.</strong> S2.0. Two screws. Cover plate off.</p>
+            <p class="doc-body"><img src="https://wdcdn.qpic.cn/MTY4ODg1NTQxOTU3MjE3Mw_214183_6SVTdxcyYpOSyL03_1730253675" alt="Cover plate, two screws"></p>
+
+            <p class="doc-body"><strong>4.</strong> Peel the foot pads. S2.5. Six screws under the pads.</p>
+            <p class="doc-body"><img src="https://wiki.anycubic.com/image_b9a96c11425d5245.png" alt="Six screws under the foot pads"></p>
+
+            <p class="doc-body"><strong>5.</strong> S2.5. Two screws on the colored front panel, at the top corners above slots 1 and 4.</p>
+            <p class="doc-body"><img src="https://wiki.anycubic.com/image_be2e4bbe98329d51.png" alt="Two screws on the colored front panel"></p>
+
+            <p class="doc-body"><strong>6.</strong> Both side panels come off before the case will lift. Anycubic's pictures skip this. If the case will not come up, a side panel is still on. Do not pry the case to force it.</p>
+
+            <p class="doc-body"><strong>7.</strong> Hold both sides and lift the shell straight up. It is stiff. Do not pry.</p>
+            <p class="doc-body"><img src="https://wdcdn.qpic.cn/MTY4ODg1NjI4OTU0NzU2Mw_534058_ZKEb65IuJmUSEqKp_1746598656" alt="Lift the shell with both hands"></p>
+        </div>
+    </div>
+
+    <div class="row">
+        <div class="col-100">
+            <h2 class="doc-h2">Drive wheel</h2>
+            <p class="doc-body"><strong>8.</strong> S2.5. Two screws. Filament detector off. Do not pull the wires.</p>
+            <p class="doc-body"><img src="https://wdcdn.qpic.cn/MTY4ODg1NjI4OTU0NzU2Mw_330332_G29YMisHKF7mi91m_1794645648" alt="Filament detector screws"></p>
+
+            <p class="doc-body"><strong>9.</strong> S2.0. Two screws. Feed adapter plate off. Keep those screws with the plate.</p>
+            <p class="doc-body"><img src="https://wdcdn.qpic.cn/MTY4ODg1NjI4OTU0NzU2Mw_725982_09oK4Sc5S1PraJL__1794645663" alt="Feed adapter plate"></p>
+
+            <p class="doc-body"><strong>10.</strong> S2.5. Eight screws. Four bearing plates. Note which bearing is in which slot.</p>
+            <p class="doc-body"><img src="https://wdcdn.qpic.cn/MTY4ODg1NjI4OTU0NzU2Mw_374473_2o5XDSZ6UB9d0k2V_1794645712" alt="Four bearing plates"></p>
+
+            <p class="doc-body"><strong>11.</strong> Unplug the motor by the plug, not the wires. S2.5. Four motor screws.</p>
+            <p class="doc-body"><img src="https://wdcdn.qpic.cn/MTY4ODg1NjI4OTU0NzU2Mw_858364_H_kaCCKADYufJj30_1794645729" alt="Motor screws and cable"></p>
+
+            <p class="doc-body"><strong>12.</strong> Belt off the motor and off the drive wheel. Lift the wheel out. Keep all four bearings.</p>
+            <p class="doc-body"><img src="https://wdcdn.qpic.cn/MTY4ODg1NjI4OTU0NzU2Mw_274209_usoYobn427jwGbky_1794645820" alt="Belt and drive wheel out"></p>
+
+            <p class="doc-body"><strong>13.</strong> Wipe filament dust off the gears, belt, and bearings with a dry cloth. No oil on the belt. If a tooth is missing, stop.</p>
+        </div>
+    </div>
+
+    <div class="row">
+        <div class="col-100">
+            <h2 class="doc-h2">Back together</h2>
+            <p class="doc-body"><strong>14.</strong> Belt through the wheel. Wheel in its slot. Four bearings back in the slots they came from.</p>
+            <p class="doc-body"><img src="https://wdcdn.qpic.cn/MTY4ODg1NjI4OTU0NzU2Mw_684731_8JgOwlpxC8JcxoLt_1745830290" alt="Drive wheel and bearings back in"></p>
+
+            <p class="doc-body"><strong>15.</strong> Bearing plates back. S2.5, eight screws. Do not clamp a bearing that has popped out.</p>
+
+            <p class="doc-body"><strong>16.</strong> Belt on the motor. No twist. Slide the motor until the belt is tight, then the four screws. Plug the motor back in.</p>
+            <p class="doc-body"><img src="https://wdcdn.qpic.cn/MTY4ODg1NjI4OTU0NzU2Mw_375722_HUaDvsJOLcuZe1uh_1794645959" alt="Belt on the motor"></p>
+            <p class="doc-body"><img src="https://wdcdn.qpic.cn/MTY4ODg1NjI4OTU0NzU2Mw_99672_XZhiJjXOTuMqdGU8_1794645976" alt="Motor slid to tension the belt"></p>
+
+            <p class="doc-body"><strong>17.</strong> Feed adapter plate back. S2.0, two screws. Detector back. S2.5, two screws.</p>
+            <p class="doc-body"><img src="https://wdcdn.qpic.cn/MTY4ODg1NjI4OTU0NzU2Mw_693715_icCcOiXhR_S6DXrn_1794646040" alt="Detector back on"></p>
+
+            <p class="doc-body"><strong>18.</strong> Both side panels back on, then the shell. Colored front panel, two S2.5. Six S2.5 under the pads. Cover plate, two S2.0. Signal board, four S2.0. PTFE, signal, and power back on. One filament load before any hot nozzle work.</p>
+            <p class="doc-body"><img src="https://wdcdn.qpic.cn/MTY4ODg1NjI4OTU0NzU2Mw_477288_0088dn5N2aUhljpS_1794645570" alt="Cables and PTFE back on"></p>
+        </div>
+    </div>
+</div>
