@@ -168,11 +168,22 @@
         return p > 5;
     }
 
+    // The pinned coding default (free nemotron-3.5-lightning). Always kept in
+    // the list: its name matched no coding regex, so the editor list hid it (E9).
+    var CODING_PINNED_DEFAULT = 'openrouter|nvidia/nemotron-3.5-lightning:free';
+
     function isCodingModel(m) {
         var v = String((m && m.value) || '');
         var svc = (m && m.provider) || v.split('|')[0] || '';
-        if (svc === 'supergrok' || m.prepaid) return true;
-        return /coder|code|hy3|north-mini|starcoder|deepseek-v|qwen3-coder|qwen2\.5-coder|grok-build|grok-code/i.test(v);
+        if (svc === 'supergrok' || (m && m.prepaid)) return true;
+        // Server flag: the model is in chain_coding of data/ai_model_chains.json.
+        if (m && m.coding_chain) return true;
+        return /coder|code|hy3|north-mini|starcoder|deepseek-v|qwen3-coder|qwen2\.5-coder|grok-build|grok-code|nemotron/i.test(v);
+    }
+
+    function isKeptAlways(m) {
+        if (!m) return false;
+        return m.value === CODING_PINNED_DEFAULT || (_pinnedValue && m.value === _pinnedValue) || !!m.coding_chain;
     }
 
     // AIMPS #2024/#2025: collapse premium; cap chat list; free/cheap first already
@@ -182,6 +193,7 @@
         if (_showAll) return models;
         var coding = (context === 'code' || context === 'editor' || context === 'git');
         var kept = models.filter(function (m) {
+            if (coding && isKeptAlways(m)) return true;   // pinned default / coding chain: never hidden
             if (isPremiumModel(m)) return false;
             if (coding) return isCodingModel(m);
             return true;
@@ -190,7 +202,12 @@
             kept = models.filter(function (m) { return !isPremiumModel(m); });
         }
         var max = coding ? 40 : 24;
-        if (kept.length > max) kept = kept.slice(0, max);
+        if (kept.length > max) {
+            var must = kept.filter(function (m) { return coding && isKeptAlways(m); });
+            var head = kept.slice(0, max);
+            must.forEach(function (m) { if (head.indexOf(m) === -1) head.push(m); });
+            kept = head;
+        }
         return kept;
     }
 
@@ -256,7 +273,8 @@
                     price_tier: m.price_tier || null,
                     price_known: (m.price_known != null) ? !!m.price_known : null,
                     free: !!m.free,
-                    local: !!m.local
+                    local: !!m.local,
+                    coding_chain: !!m.coding_chain
                 };
             });
     }
@@ -289,7 +307,8 @@
                     price_known: (m.price_known != null) ? !!m.price_known : null,
                     price_tier: m.price_tier || null,
                     free: !!m.free,
-                    local: !!m.local
+                    local: !!m.local,
+                    coding_chain: !!m.coding_chain
                 });
             });
         });
@@ -575,6 +594,8 @@
         modelSizeScore: modelSizeScore,
         describeModel: describeModel,
         // test/debug helpers
-        _setCatalog: function (c) { _catalogCache = c; }
+        _setCatalog: function (c) { _catalogCache = c; },
+        _applyShortlist: applyShortlist,
+        _isCodingModel: isCodingModel
     };
 })();

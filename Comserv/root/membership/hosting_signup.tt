@@ -188,6 +188,24 @@
           </div>
         </div>
 
+        <div class="content-section" id="cloud-access">
+          <h2>Cloud access</h2>
+          <p style="color: var(--text-muted-color, #666);font-size:0.9rem;">Prices are per site per month, not per person. CSC sets them on Edit Addon. A commercial Nextcloud seat that bundles files, calendar, and contacts is about 15 EUR per user per month. Talk is installed and is the heavy one (CPU and RAM). Library is not installed. Checking a box is a request. It does not create cloud.yourdomain.</p>
+          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:0.75rem;">
+            [% FOREACH addon IN cloud_apps %]
+            <label style="display:flex;gap:0.5rem;align-items:flex-start;border:1px solid var(--border-color, #ddd);border-radius:6px;padding:0.75rem;cursor:pointer;background: var(--bg-secondary, #fafafa);">
+              <input type="checkbox" name="addon_[% addon.key %]" value="1"
+                [% IF saved_addons.grep('^' _ addon.key _ '$').size %]checked[% END %]
+                style="margin-top:0.2rem;flex-shrink:0;">
+              <div>
+                <strong>[% addon.label %]</strong> <span style="color: var(--text-muted-color, #666);">$[% addon.price %]/month</span><br>
+                <small style="color: var(--text-muted-color, #666);">[% addon.hint %]</small>
+              </div>
+            </label>
+            [% END %]
+          </div>
+        </div>
+
         <div class="content-section">
           <h2>Site Migration</h2>
           <div class="form-field">

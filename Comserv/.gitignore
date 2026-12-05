@@ -4,11 +4,26 @@ workspace.xml
 .idea/workspace.xml
 .idea/vcs.xml
 /db_config.json
-# Timestamped dumps of db_config.json. Already-tracked backups stay in the
-# index as credential-free templates; this stops NEW live dumps being added.
-db_config.json.backup.*
+# Credential-file backups and editor leftovers (AI/dev dumps). Never commit.
+# Covers .backup.N, .bak, .orig, .old, and any other suffix.
+db_config.json.*
+db_config.json~
+credentials.json.*
+credentials.json~
+auth.json
+auth.json.*
+auth.json~
+# OPNsense API key/secret live in ~/.comserv/secrets/opnsense.json (todo #2856).
+/config/infrastructure/opnsense.json
+opnsense.json
+opnsense.json.*
+!opnsense.json.example
+opnsense.json~
+*.json.bak
 .env
 .env.*
+.env~
+!.env.example
 *.log
 /local/
 /blib/

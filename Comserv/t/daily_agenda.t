@@ -163,4 +163,100 @@ like($A->subject_for('2026-12-01'), qr/Your Comserv agenda — Tuesday, December
 like($A->subject_for('2026-12-01', test => 1), qr/^\[TEST\] Your Comserv agenda/,
     'test subject is prefixed');
 
+
+# --- sent-today marker, claim and retry (no real DB, no SMTP) ----------------
+{
+    package MockRow;
+    sub new { my ($c, $s, %a) = @_; bless { %a, store => $s }, $c }
+    sub decoded_value { $_[0]{store}{value} }
+    sub set_encoded_value { $_[0]{store}{value} = $_[1] }
+    sub update { 1 }
+    sub delete { delete $_[0]{store}{value}; delete $_[0]{store}{row}; 1 }
+    package MockRS;
+    sub new { bless { store => {} }, shift }
+    sub search { my $s = shift; MockRS::One->new($s->{store}) }
+    sub create {
+        my ($s, $cols) = @_;
+        die "duplicate user_preferences\n" if $s->{store}{row};
+        $s->{store}{row} = 1;
+        if (defined $cols->{pref_value}) {
+            require JSON::PP;
+            $s->{store}{value} = JSON::PP::decode_json($cols->{pref_value});
+        }
+        return MockRow->new($s->{store});
+    }
+    sub find_or_create { my $s = shift; $s->{store}{row} ||= 1; MockRow->new($s->{store}) }
+    package MockRS::One;
+    sub new { bless { store => $_[1] }, $_[0] }
+    sub first { my $s = shift; exists $s->{store}{value} ? MockRow->new($s->{store}) : undef }
+    package MockSchema;
+    sub new { bless { rs => MockRS->new }, shift }
+    sub resultset { $_[0]{rs} }
+}
+
+require File::Temp;
+my $tmp = File::Temp::tempdir(CLEANUP => 1);
+local $ENV{COMSERV_STATE_DIR} = $tmp;   # file store goes to a temp dir, never ~/.comserv
+{
+    my $schema = MockSchema->new;
+    ok(!$A->already_sent(7, '2026-12-02', schema => $schema), 'nothing sent yet');
+    ok($A->claim_send(7, '2026-12-02', schema => $schema) >= 2, 'claim written to DB and file stores');
+    ok(!$A->claim_send(7, '2026-12-02', schema => $schema), 'a second claim loses; it does not overwrite');
+    ok($A->already_sent(7, '2026-12-02', schema => $schema), 'a fresh claim blocks a second tick');
+    $A->release_claim(7, '2026-12-02', schema => $schema);
+    ok(!$A->already_sent(7, '2026-12-02', schema => $schema), 'released claim lets the next tick retry');
+    $A->mark_sent(7, '2026-12-02', schema => $schema);
+    ok($A->already_sent(7, '2026-12-02', schema => $schema), 'sent marker blocks the rest of the day');
+    ok($A->already_sent(7, '2026-12-02'), 'file marker alone also blocks (no schema)');
+    ok(!$A->already_sent(7, '2026-12-03', schema => $schema), 'next day is a new day');
+    $schema->resultset->{store}{value} = { date => '2026-12-02', state => 'claimed', ts => time - 3600 };
+    ok(!$A->already_sent(9, '2026-12-02', schema => $schema), 'a stale claim (crashed send) is ignored');
+}
+
+# --- maybe_run end to end with a fake send ----------------------------------
+{
+    package MockC;
+    sub new { bless { schema => $_[1] }, $_[0] }
+    sub model { $_[0]{schema} }
+    package main;
+    my $schema = MockSchema->new;
+    my $c = MockC->new($schema);
+    my $user  = { user_id => 21, username => 'shanta', email => 'shanta@example.invalid' };
+    my $in    = DateTime->new(year => 2026, month => 12, day => 2, hour => 5, minute => 20, time_zone => 'America/Vancouver');
+    my $late  = DateTime->new(year => 2026, month => 12, day => 2, hour => 8, minute => 0,  time_zone => 'America/Vancouver');
+    my @calls;
+    my $ok = 1;
+    no warnings qw(redefine once);
+    local *Comserv::Util::DailyAgenda::send_agenda = sub {
+        my ($class, $cc, %o) = @_;
+        push @calls, \%o;
+        return $ok ? { ok => 1, to => 'x@example.invalid', subject => 's' }
+                   : { ok => 0, error => 'smtp down', to => 'x@example.invalid' };
+    };
+    local *Comserv::Util::DailyAgenda::_log = sub { 1 };
+    my %run = (force_primary => 1, users => [$user], now => $in);
+
+    $ok = 0;
+    my $r = $A->maybe_run($c, %run);
+    is(scalar @calls, 1, 'in window: tried to send');
+    ok(!@{ $r->{sent} }, 'SMTP failure: nothing sent');
+    $r = $A->maybe_run($c, %run);
+    is(scalar @calls, 2, 'failure released the claim, so the next tick retries');
+
+    $ok = 1;
+    $r = $A->maybe_run($c, %run);
+    is(scalar @calls, 3, 'retry sends');
+    is(scalar @{ $r->{sent} }, 1, 'sent once');
+    ok($calls[2]{no_mark}, 'maybe_run owns the marker, not send_agenda');
+    $r = $A->maybe_run($c, %run);
+    is(scalar @calls, 3, 'already sent today: no second email');
+    like($r->{not_sent}[0]{reason}, qr/already sent/, 'reason reported');
+
+    my $s2 = MockSchema->new;
+    my $c2 = MockC->new($s2);
+    my $n = @calls;
+    $A->maybe_run($c2, %run, now => $late, users => [{ %$user, user_id => 22 }]);
+    is(scalar @calls, $n, 'outside the 05:15-06:45 window: not sent');
+}
+
 done_testing;

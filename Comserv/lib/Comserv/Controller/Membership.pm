@@ -151,6 +151,46 @@ sub _get_modules_data {
             description => 'Order 3D prints, upload design models, and track build queues.',
             route       => '/3d',
         },
+        {
+            key          => 'cloud_files',
+            name         => 'Cloud files',
+            owner        => 'CSC',
+            description  => 'Shared Nextcloud files for this site. $8/month. Request only — CSC approval does not create the hostname.',
+            route        => '/membership/hosting_signup',
+            monthly_cost => 8.00,
+        },
+        {
+            key          => 'cloud_calendar',
+            name         => 'Cloud calendar',
+            owner        => 'CSC',
+            description  => 'Nextcloud calendar for this site. $3/month. Already installed. Request only.',
+            route        => '/membership/hosting_signup',
+            monthly_cost => 3.00,
+        },
+        {
+            key          => 'cloud_contacts',
+            name         => 'Cloud contacts',
+            owner        => 'CSC',
+            description  => 'Nextcloud contacts for this site. $3/month. Already installed. Request only.',
+            route        => '/membership/hosting_signup',
+            monthly_cost => 3.00,
+        },
+        {
+            key          => 'cloud_talk',
+            name         => 'Cloud talk',
+            owner        => 'CSC',
+            description  => 'Nextcloud Talk. Installed. Heavy on CPU and RAM. $15/month until you change it on Edit Addon.',
+            route        => '/membership/hosting_signup',
+            monthly_cost => 15.00,
+        },
+        {
+            key          => 'cloud_library',
+            name         => 'Cloud library',
+            owner        => 'CSC',
+            description  => 'Shared document library. $5/month. No Library app is installed. Approval opens a manual todo.',
+            route        => '/membership/hosting_signup',
+            monthly_cost => 5.00,
+        },
     );
 
     my %site_status;
@@ -588,7 +628,7 @@ sub hosting_signup :Local :Args(0) {
 
     if ($c->req->method eq 'POST') {
         my $p = $c->req->body_parameters;
-        my @addon_keys = qw(beekeeping planning ai workshops helpdesk foraging ency healthkitchen ecommerce membership accounting printing_3d brew);
+        my @addon_keys = qw(beekeeping planning ai workshops helpdesk foraging ency healthkitchen ecommerce membership accounting printing_3d brew cloud_files cloud_calendar cloud_contacts cloud_talk cloud_library);
         my $addons_str = join(',', grep { $p->{"addon_$_"} } @addon_keys);
         
         my $base_price = $plan_price{ $p->{plan_slug} } // 0;
@@ -622,6 +662,14 @@ sub hosting_signup :Local :Args(0) {
             foraging   => 5.00,
             membership => 0.00,
             '3d'       => 10.00,
+            # Per site per month, not per user. A commercial Nextcloud One
+            # seat (files + calendar + contacts) is about 15 EUR per user
+            # per month. Talk is about 42 EUR per user per year at 100 users.
+            cloud_files    => 8.00,
+            cloud_calendar => 3.00,
+            cloud_contacts => 3.00,
+            cloud_talk     => 15.00,
+            cloud_library  => 5.00,
         );
 
         eval {
@@ -696,7 +744,11 @@ sub hosting_signup :Local :Args(0) {
                 { sitename => $site_name }, { rows => 1 }
             )->single;
             if ($hosting_account) {
-                $c->flash->{success_msg} = "Hosting registration for $site_name has been updated. CSC will be notified of any changes.";
+                if ($addons_str =~ /cloud_/) {
+                    $c->flash->{success_msg} = "Cloud request saved for $site_name. It is in the CSC approval queue. Approval opens a todo for the manual steps. This form does not create the hostname.";
+                } else {
+                    $c->flash->{success_msg} = "Hosting registration for $site_name has been updated. CSC will be notified of any changes.";
+                }
             } else {
                 $c->flash->{success_msg} = "$site_name has been submitted for CSC hosting registration. Status: pending.";
             }
@@ -758,6 +810,7 @@ sub hosting_signup :Local :Args(0) {
         domains           => $domains,
         csc_hosting_plans => $csc_hosting_plans,
         hosting_account   => $hosting_account,
+        cloud_apps        => $c->controller('Admin::SiteModules')->_cloud_offers($c),
         selected_plan     => $c->req->query_parameters->{plan}
                             || ($hosting_account ? $hosting_account->plan_slug : '')
                             || '',

@@ -396,9 +396,10 @@ sub route_findings {
         return ($fallback->{branch}, $fallback->{project_id});
     };
     my $add = sub {
-        my ($group, $rows, $pid_of) = @_;
+        my ($group, $rows, $pid_of, $owner_fn) = @_;
+        $owner_fn ||= $owner_of;
         for my $r (@{ $rows || [] }) {
-            my ($b, $p) = $owner_of->($pid_of->($r));
+            my ($b, $p) = $owner_fn->($pid_of->($r));
             my $k = "$b\0$group";
             push @{ $bucket{$k}{rows} }, $r;
             $bucket{$k}{branch}     = $b;
@@ -406,11 +407,21 @@ sub route_findings {
             $bucket{$k}{project_id} = $p if defined $p;
         }
     };
+    # Docs are one queue. A page that mentions another project's id still gets
+    # fixed on the documentation branch, then merged to main. Unset keeps the
+    # old per-page routing so a caller that has not named an owner is unchanged.
+    my $docs_owner_fn = $owner_of;
+    if (my $docs_owner = $o{docs_owner}) {
+        if (defined $docs_owner->{project_id} && $docs_owner->{project_id} =~ /^\d+$/) {
+            my $b = $docs_owner->{branch} || 'Documentation';
+            my $p = 0 + $docs_owner->{project_id};
+            $docs_owner_fn = sub { return ($b, $p) };
+        }
+    }
     $add->('todos',    ($report->{todos}    || {})->{rows}, sub { $_[0]{project_id} });
     $add->('projects', ($report->{projects} || {})->{rows}, sub { $_[0]{project_id} });
-    $add->('docs',     ($report->{docs}     || {})->{rows}, sub { $_[0]{project_id} });
-    # A code surface nobody documents has no project of its own; the trunk owns it.
-    $add->('docs',     ($report->{undocumented} || {})->{rows}, sub { undef });
+    $add->('docs',     ($report->{docs}     || {})->{rows}, sub { $_[0]{project_id} }, $docs_owner_fn);
+    $add->('docs',     ($report->{undocumented} || {})->{rows}, sub { undef }, $docs_owner_fn);
 
     my @plan;
     for my $k (sort keys %bucket) {
@@ -428,7 +439,10 @@ sub route_findings {
             $head = "A project whose todos are all done should be closed; a quiet one should be revived or closed.\n";
         } else {
             $subject = "Stale documentation on $b->{branch}";
-            $head = "Plans must match the code and their project rows; META last_updated fixes are mechanical.\n";
+            $head = "The .tt is the page until a database row hash matches the file. "
+                  . "parse_error: the file does not parse, so the rendered page is not the .tt. "
+                  . "db_diverged: the stored hash does not match the file. "
+                  . "Plans must match the code and their project rows.\n";
         }
         @r = @r[0 .. 24] if @r > 25;
         my $body = join '', map {
@@ -454,6 +468,78 @@ sub route_findings {
 sub audit_todo_plan {
     my ($class, $report) = @_;
     return $class->route_findings($report);
+}
+
+# A database page and its .tt are the same artifact. Flag a row only when both
+# hashes exist and differ. A missing hash means the indexer has not claimed the
+# page yet, so the file is still the page and this is not a finding.
+sub db_page_divergence {
+    my ($class, %a) = @_;
+    my @out;
+    for my $r (@{ $a{index_rows} || [] }) {
+        my $stored = $r->{content_hash} // '';
+        my $file   = $r->{file_hash} // '';
+        next unless $stored ne '' && $file ne '';
+        next if $stored eq $file;
+        push @out, {
+            doc        => $r->{file_path},
+            action     => 'db_diverged',
+            reason     => 'database content_hash does not match the .tt',
+            project_id => $r->{project_id},
+        };
+    }
+    return { rows => \@out, counts => { findings => scalar @out, db_diverged => scalar @out } };
+}
+
+# Parse every served .tt. INCLUDE is not resolved here, so a missing wrapper is
+# not a finding. A parse error means the rendered page is an error page, not the
+# file. Returns [] when the directory is missing. Returns one skipped row when
+# Template::Parser cannot be loaded, so the gap is filed instead of silent.
+sub tt_parse_findings {
+    my ($class, $dir) = @_;
+    return [] unless $dir && -d $dir;
+    my $loaded = eval { require Template::Parser; 1 };
+    unless ($loaded) {
+        return [{
+            doc        => 'Comserv/root/Documentation',
+            action     => 'parse_check_skipped',
+            reason     => 'Template::Parser not loaded',
+            project_id => undef,
+        }];
+    }
+    my $parser = Template::Parser->new();
+    my @out;
+    my @stack = ($dir);
+    while (@stack) {
+        my $d = pop @stack;
+        opendir(my $dh, $d) or next;
+        for my $e (readdir $dh) {
+            next if $e eq '.' || $e eq '..';
+            my $path = "$d/$e";
+            if (-d $path) {
+                push @stack, $path unless $e eq 'changelog';
+                next;
+            }
+            next unless -f $path && $e =~ /\.tt\z/;
+            my $text = do { local $/; open my $fh, '<', $path or next; <$fh> };
+            my $compiled = eval { $parser->parse($text) };
+            next if defined $compiled && !$@;
+            my $err = $@ || (eval { $parser->error } ) || 'parse failed';
+            $err =~ s/\s+/ /g;
+            $err = substr($err, 0, 180);
+            my $rel = $path;
+            $rel =~ s{^(?:.*?/)?root/Documentation/}{Comserv/root/Documentation/};
+            push @out, {
+                doc        => $rel,
+                action     => 'parse_error',
+                reason     => $err,
+                project_id => undef,
+            };
+        }
+        closedir $dh;
+    }
+    @out = sort { $a->{doc} cmp $b->{doc} } @out;
+    return \@out;
 }
 
 1;

@@ -107,6 +107,22 @@ sub index :Path('') :Args(0) {
         'index', "Resource tracking dashboard loaded for user: " . $c->session->{username});
 }
 
+# JSON API gate: command history, session history and handoff data are internal
+# developer telemetry. Logged-in admin or developer only; 401 anonymous, 403 others.
+sub _api_guard {
+    my ($self, $c) = @_;
+    require Comserv::Util::AdminAuth;
+    return 1 if Comserv::Util::AdminAuth->new->session_has_any_role($c, qw(admin developer));
+    my $anon = $c->session->{username} ? 0 : 1;
+    $c->response->status($anon ? 401 : 403);
+    $c->response->content_type('application/json');
+    $c->response->body(JSON::MaybeXS->new->encode({
+        success => 0,
+        error   => $anon ? 'Login required' : 'Admin or developer role required',
+    }));
+    return 0;
+}
+
 =head2 api_status - Current Status JSON API
 
 Returns current session status in real-time.
@@ -131,6 +147,7 @@ Response Format:
 
 sub api_status :Path('api/status') :Args(0) {
     my ($self, $c) = @_;
+    return unless $self->_api_guard($c);
     
     my $status = $self->_get_current_status($c);
     
@@ -153,6 +170,7 @@ Query Parameters:
 
 sub api_sessions :Path('api/sessions') :Args(0) {
     my ($self, $c) = @_;
+    return unless $self->_api_guard($c);
     
     my $limit = $c->req->param('limit') || 10;
     my $sort = $c->req->param('sort') || 'date';
@@ -183,6 +201,7 @@ Returns detailed handoff readiness analysis and recommendations.
 
 sub api_handoff :Path('api/handoff') :Args(0) {
     my ($self, $c) = @_;
+    return unless $self->_api_guard($c);
     
     my $current_status = $self->_get_current_status($c);
     my $recommendation = $self->_get_handoff_recommendation($current_status);
@@ -201,6 +220,7 @@ Returns command execution history with timestamps.
 
 sub api_commands :Path('api/commands') :Args(0) {
     my ($self, $c) = @_;
+    return unless $self->_api_guard($c);
     
     my $commands = $self->_parse_commands_log($c);
     

@@ -1,8 +1,7 @@
 {
- "_comment": "In-app code reviewer (eval #34). Shanta approved Oct 12 9:35 AM PT: review at commit with Sonnet 5.5, $0.50/day cap. mode 'warn' never blocks. Prices are USD per million tokens (openrouter.ai/api/v1/models, Oct 12 2026).",
+ "_comment": "In-app code reviewer. Primary is Sonnet 5.5. No daily spend cap. Today's cost is recorded and does not skip a paid reviewer. mode block refuses a high finding. Prices are USD per million tokens.",
  "enabled": 1,
  "mode": "block",
- "cap_usd_per_day": 0.50,
  "primary": "anthropic/claude-sonnet-5.5",
  "alternate": "openai/gpt-6-sol",
  "fixer": "nvidia/nemotron-3.5-lightning:free",

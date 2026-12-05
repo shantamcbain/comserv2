@@ -1,0 +1,51 @@
+# auth_guard_check.pl allowlist: actions that are intentionally reachable without
+# the guard their siblings use.  One per line:   Controller::action  # reason
+# Controller is the package name without "Comserv::Controller::" (Admin::Git).
+# Globs (*) are allowed.  EVERY line needs a reason; keep this to clearly public
+# actions (login, public pages, webhooks that verify their own token).
+# Do not add an action here to silence a real finding: add the guard instead.
+
+# --- login / registration flow ---
+User::login              # public login form
+User::do_login           # public login POST (credentials are the auth)
+User::logout             # logout must work for any session
+User::register           # public sign-up form
+User::forgot_password    # public password-reset request (emails a token, no account data returned)
+User::complete_profile   # registration step, gated by session verification_user_id (reviewed 2026-12-03)
+
+# --- public site pages ---
+Root::index              # public site home page
+Root::default            # public 404 / catch-all
+Media::serve             # public media under NFS bmaster/media: site allowlist + realpath containment (reviewed 2026-12-03)
+Status::memory           # public health probe: pid, time, memory only
+Ve7tit::equipment                 # public ham-radio equipment pages
+Ve7tit::direct_equipment          # public ham-radio equipment pages
+Ve7tit::mixed_case_direct_equipment  # public ham-radio equipment pages
+3d::browse               # public 3D model catalogue
+3d::model_detail         # public 3D model detail page
+Marketplace::view        # public marketplace listing page (view counter only)
+Api::api_app_version     # public Android update check: fixed file paths, no user input
+Api::api_app_download    # public APK download: fixed file path, no user input
+HostingSignup::process_signup  # public hosting sign-up form; site_name validated ^[a-zA-Z0-9_]+$ (see todo for design risk)
+
+# --- guest shop / order / chat (guests are supported by design) ---
+Cart::add_to_cart        # guest cart lives in the session
+Cart::remove_from_cart   # guest cart lives in the session
+Cart::update_cart        # guest cart lives in the session
+Cart::place_order        # guest checkout
+CustomerOrder::order_new # public customer order form (customer_email, no login)
+Chat::send_message       # guest chat (user id 199 = guest)
+Chat::user_heartbeat     # guest chat presence ping
+AI::index                # public AI chat UI; guests get a guest session id
+AI::reset_conversation   # clears only the caller's own session conversation id
+AI::chat_progress        # reads /tmp progress file named by the caller's own session id
+AI::resolve_route        # read-only route to template lookup
+
+# --- external callbacks and public tokens ---
+Payment::paypal_ipn      # PayPal server-to-server IPN: verified by postback to PayPal (_notify-validate)
+Payment::paypal_return   # PayPal return URL: activation only when custom user id equals the session user id
+Mail::newsletter_signup  # public newsletter signup
+Mail::unsubscribe        # public unsubscribe link, protected by unguessable unsubscribe_token
+WorkShop::optout         # public participant opt-out link
+Jobs::post               # anonymous job posting is supported
+Jobs::apply              # anonymous job applications are supported

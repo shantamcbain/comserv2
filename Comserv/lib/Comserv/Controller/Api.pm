@@ -17,6 +17,7 @@ use Comserv::Util::DocumentationConfig;
 use Comserv::Util::ModelCatalog;
 use Comserv::Util::TodoLog;
 use Comserv::Util::AccessCheck;
+use Comserv::Util::AI::UsageDedupe;
 use Comserv::Util::ApkDownload;
 
 # Resolve the default model for the AI Focus-Tune picker from the SAME shared
@@ -2185,6 +2186,7 @@ sub api_ai_usage :Path('ai_usage') :Args(0) {
     my $total_tokens = 0;
     my $total_cost   = 0;
     my $error_count  = 0;
+    my $deduped_pairs = 0;
 
     eval {
         my $rs = $schema->resultset('AiUsageLog')->search(
@@ -2192,12 +2194,46 @@ sub api_ai_usage :Path('ai_usage') :Args(0) {
             { order_by => { -desc => 'created_at' } }
         );
 
+        # Read every row into a plain hash first, then fold each paired
+        # openrouter_call audit row into its feature row so one request is
+        # counted once (todo #2883). ?raw=1 returns the old per-row feed.
+        my @all;
         while (my $r = $rs->next) {
-            my $prov   = $r->provider // 'unknown';
-            my $mod    = $r->model // 'unknown';
-            my $status = $r->status // 'unknown';
-            my $tok    = $r->total_tokens // 0;
-            my $cost   = $r->estimated_cost_usd // 0;
+            my $created = $r->created_at;
+            my $epoch   = Comserv::Util::AI::UsageDedupe->to_epoch($created);
+            if (defined $created && ref($created) && $created->can('iso8601')) {
+                $created = $created->iso8601();
+            } elsif (defined $created) {
+                $created = "$created";
+            }
+            push @all, {
+                created_at         => $created,
+                created_epoch      => $epoch,
+                user_id            => $r->user_id,
+                provider           => $r->provider // 'unknown',
+                model              => $r->model // 'unknown',
+                status             => $r->status // 'unknown',
+                error_message      => $r->error_message,
+                tokens             => 0 + ($r->total_tokens // 0),
+                prompt_tokens      => 0 + ($r->prompt_tokens // 0),
+                completion_tokens  => 0 + ($r->completion_tokens // 0),
+                cost               => 0 + ($r->estimated_cost_usd // 0),
+                duration_ms        => (defined $r->duration_ms ? 0 + $r->duration_ms : undef),
+                request_type       => $r->request_type,
+                site_id            => $r->site_id,
+            };
+        }
+        my $raw = $c->req->param('raw') ? 1 : 0;
+        my ($rows_c, $pairs) = $raw ? (\@all, 0)
+            : Comserv::Util::AI::UsageDedupe->collapse(\@all);
+        $deduped_pairs = $pairs;
+
+        for my $row (@$rows_c) {
+            my $prov   = $row->{provider};
+            my $mod    = $row->{model};
+            my $status = $row->{status};
+            my $tok    = $row->{tokens};
+            my $cost   = $row->{cost};
             my $is_err = ($status ne 'success') ? 1 : 0;
 
             $total_calls++;
@@ -2220,25 +2256,20 @@ sub api_ai_usage :Path('ai_usage') :Args(0) {
             $by_model{$mk}{errors}   = ($by_model{$mk}{errors} // 0) + $is_err;
 
             if (@row_list < 200) {
-                my $created = $r->created_at;
-                if (defined $created && ref($created) && $created->can('iso8601')) {
-                    $created = $created->iso8601();
-                } elsif (defined $created) {
-                    $created = "$created";
-                }
                 push @row_list, {
-                    created_at         => $created,
+                    created_at         => $row->{created_at},
                     provider           => $prov,
                     model              => $mod,
                     status             => $status,
-                    error_message      => $r->error_message,
-                    tokens             => 0 + $tok,
-                    prompt_tokens      => 0 + ($r->prompt_tokens // 0),
-                    completion_tokens  => 0 + ($r->completion_tokens // 0),
-                    cost               => 0 + $cost,
-                    duration_ms        => (defined $r->duration_ms ? 0 + $r->duration_ms : undef),
-                    request_type       => $r->request_type,
-                    site_id            => $r->site_id,
+                    error_message      => $row->{error_message},
+                    tokens             => $tok,
+                    prompt_tokens      => $row->{prompt_tokens},
+                    completion_tokens  => $row->{completion_tokens},
+                    cost               => $cost,
+                    duration_ms        => $row->{duration_ms},
+                    request_type       => $row->{request_type},
+                    site_id            => $row->{site_id},
+                    ($row->{paired_audit} ? (paired_audit => 1) : ()),
                 };
             }
         }
@@ -2265,6 +2296,7 @@ sub api_ai_usage :Path('ai_usage') :Args(0) {
         total_tokens  => $total_tokens,
         total_cost    => 0 + sprintf('%.6f', $total_cost),
         error_count   => $error_count,
+        deduped_pairs => $deduped_pairs,
         by_status     => \%by_status,
         by_provider   => \%by_provider,
         by_model      => \%by_model,

@@ -73,7 +73,7 @@
           [% END %]
         </div>
       </div>
-      <p class="text-muted">Subscribed is a request. It does not turn the add-on on. Only a CSC admin enables a named site from the approval queue.</p>
+      <p class="text-muted">Subscribed is a request. It does not turn the add-on on. Only a CSC admin enables a named site from the approval queue. Cloud prices are set on Edit Addon for each cloud row. Talk is installed and heavy. Library is not installed.</p>
 
       <style>
       .addon-row { cursor: pointer; }

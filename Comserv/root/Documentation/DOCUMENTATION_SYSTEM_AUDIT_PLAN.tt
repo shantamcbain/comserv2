@@ -15,6 +15,12 @@
 
 <div class="container">
     <h1 style="color: var(--text-color); font-family: var(--header-font); margin-bottom: var(--spacing-medium); line-height: 1.6;">Documentation System Audit & Planning</h1>
+    <div class="doc-warning">
+        <strong>Superseded as coordinator.</strong> This 2025-12-18 audit is history.
+        The live coordinator is <a href="/Documentation/DocumentationMasterPlan">Documentation Master Plan</a>.
+        The definition is <a href="/Documentation/STANDARD">Documentation System Standard</a>.
+        Do not treat the Phase N items below as the live plan. Documentation work is tracked under project #47 Doc.
+    </div>
     
     <div class="last-updated" style="color: var(--text-muted-color); font-size: var(--font-size-small); margin-bottom: var(--spacing-medium); line-height: 1.6;">
         Last Updated: 2025-12-18 | 

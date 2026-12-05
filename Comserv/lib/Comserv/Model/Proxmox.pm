@@ -1747,27 +1747,72 @@ sub create_vm {
     $logging->log_with_details(undef, 'info', __FILE__, __LINE__, 'create_vm',
         "Resolved node name: $node_name");
 
-    my $nextid_req = HTTP::Request->new(GET => $self->{api_url_base} . '/cluster/nextid');
-    $nextid_req->header(Authorization => $auth_header);
-    my $nextid_res = $ua->request($nextid_req);
-    my $vmid;
-    if ($nextid_res->is_success) {
-        my $data = eval { decode_json($nextid_res->decoded_content) };
-        $vmid = $data->{data} if $data && $data->{data};
-    }
-    $vmid ||= int(rand(900)) + 100;
+    my $requested_vmid = $params->{vmid};
+    $requested_vmid =~ s/^\s+|\s+$//g if defined $requested_vmid;
 
-    my $disk_size   = $params->{disk_size}  || 20;
-    my $memory      = $params->{memory}     || 2048;
-    my $cpu         = $params->{cpu}        || 2;
-    my $hostname    = $params->{hostname}   || "vm-$vmid";
-    my $template    = $params->{template}   || '';
+    my $vmid;
+    if (defined $requested_vmid && $requested_vmid ne '') {
+        unless ($requested_vmid =~ /^\d+$/ && $requested_vmid >= 100 && $requested_vmid <= 999999999) {
+            return { success => 0, error => 'VM ID must be an integer from 100 to 999999999' };
+        }
+        my ($in_use, $list_err) = $self->_cluster_vmids_in_use($ua, $auth_header);
+        return { success => 0, error => $list_err } if $list_err;
+        if ($in_use->{$requested_vmid}) {
+            my $info  = $in_use->{$requested_vmid};
+            my $kind  = $info->{type} || 'vm';
+            my $name  = $info->{name} || '';
+            my $label = $name ? " ($kind '$name')" : " ($kind)";
+            return {
+                success => 0,
+                error   => "VM ID $requested_vmid is already in use$label. Choose a different ID or leave the field blank.",
+            };
+        }
+        $vmid = $requested_vmid + 0;
+    }
+    else {
+        my $nextid_req = HTTP::Request->new(GET => $self->{api_url_base} . '/cluster/nextid');
+        $nextid_req->header(Authorization => $auth_header);
+        my $nextid_res = $ua->request($nextid_req);
+        if ($nextid_res->is_success) {
+            my $data = eval { decode_json($nextid_res->decoded_content) };
+            $vmid = $data->{data} if $data && $data->{data};
+        }
+        unless ($vmid) {
+            return {
+                success => 0,
+                error   => 'Could not get the next free VM ID from Proxmox. Enter a VM ID and try again.',
+            };
+        }
+    }
+
+    my $disk_size = $params->{disk_size};
+    $disk_size = 20 if !defined $disk_size || $disk_size eq '';
+    unless ($disk_size =~ /^\d+$/ && $disk_size >= 8 && $disk_size <= 2000) {
+        return { success => 0, error => 'Disk size must be an integer between 8 and 2000 GB' };
+    }
+
+    my $memory       = $params->{memory}      || 2048;
+    my $cpu          = $params->{cpu}         || 2;
+    my $hostname     = $params->{hostname}    || "vm-$vmid";
+    my $template     = $params->{template}    || '';
     my $network_type = $params->{network_type} || 'dhcp';
+
+    my $cpu_type = $params->{cpu_type};
+    $cpu_type = 'host' if !defined $cpu_type || $cpu_type eq '';
+    my %cpu_type_ok = (
+        'host'          => 1,
+        'x86-64-v2-AES' => 1,
+        'kvm64'         => 1,
+    );
+    unless ($cpu_type_ok{$cpu_type}) {
+        return { success => 0, error => 'CPU type must be host, x86-64-v2-AES, or kvm64 (legacy)' };
+    }
 
     my %post_params = (
         vmid     => $vmid,
         name     => $hostname,
         cores    => $cpu,
+        cpu      => $cpu_type,
         memory   => $memory,
         scsihw   => 'virtio-scsi-pci',
         ostype   => 'l26',
@@ -1807,7 +1852,7 @@ sub create_vm {
 
     my $create_url = $self->{api_url_base} . "/nodes/$node_name/qemu";
     $logging->log_with_details(undef, 'info', __FILE__, __LINE__, 'create_vm',
-        "POSTing VM creation to $create_url with vmid=$vmid, name=$hostname");
+        "POSTing VM creation to $create_url with vmid=$vmid, name=$hostname, cpu=$cpu_type, disk=${disk_size}G");
 
     my $create_req = HTTP::Request->new(POST => $create_url);
     $create_req->header(Authorization   => $auth_header);
@@ -1840,6 +1885,31 @@ sub create_vm {
             "VM creation failed: $err");
         return { success => 0, error => "Proxmox API error (${\$create_res->code}): $err" };
     }
+}
+
+
+# List qemu and lxc IDs from /cluster/resources?type=vm for conflict checks.
+sub _cluster_vmids_in_use {
+    my ($self, $ua, $auth_header) = @_;
+
+    my $req = HTTP::Request->new(GET => $self->{api_url_base} . '/cluster/resources?type=vm');
+    $req->header(Authorization => $auth_header);
+    my $res = $ua->request($req);
+    unless ($res->is_success) {
+        return (undef, "Could not list existing VMs to check for a VM ID conflict (" . $res->status_line . ")");
+    }
+
+    my $data = eval { decode_json($res->decoded_content) };
+    my %in_use;
+    for my $item (@{ ($data && $data->{data}) || [] }) {
+        my $id = $item->{vmid};
+        next unless defined $id;
+        $in_use{$id} = {
+            type => $item->{type} || 'vm',
+            name => $item->{name} || '',
+        };
+    }
+    return (\%in_use, undef);
 }
 
 sub get_vm_config {

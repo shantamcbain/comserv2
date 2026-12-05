@@ -14,7 +14,7 @@ code — and to give a repeatable process so the docs don't drift again.
 |---|---|---|---|
 | Rendered user/admin docs | `Comserv/root/Documentation/<Module>/*.tt`, `Documentation/<Module>/*.tt` | `.tt` + YAML META | In-app `/Documentation/...` + theme check |
 | Module landing pages | `…/<Module>/index.tt` | `.tt` + META | Manual review |
-| AI-context stubs | `Documentation/<Module>/SUMMARY.md` (<2KB) | markdown | Grep/spot check |
+| AI-context stubs | retired — zero `SUMMARY.md` files exist (see 2.4). Do not require one until a generator writes it. The `.tt` is the source for people and agents. | — | — |
 | Changelog | per-entry `.inc` fragments | `Comserv/root/Documentation/changelog/entries/` | Appended via new file; `/Documentation/CHANGELOG` is the generated reader |
 | Cross-cutting guidance | `.hermes.md` (this role) | markdown | This plan |
 | Per-session handoffs | `Comserv/root/Documentation/session_history/*.md` | markdown | N/A (archive) |
@@ -75,7 +75,7 @@ date (2024:12, 2025:68, 2026:69), present on every branch, parse-on-read, never
 merge-collide. The rendered-doc tree should adopt the same "single source + generated
 reader" discipline.
 
-> **Full analysis + phased plan:** see `.hermes/docs-improvement-plan.md`.
+> The file `.hermes/docs-improvement-plan.md` is not in the tree. The live coordinator is `Comserv/root/Documentation/DocumentationMasterPlan.tt`. `SUMMARY.md` stays retired until something generates it.
 
 ---
 

@@ -635,7 +635,7 @@ secret=anotherLongRandomString...</pre>
             </tbody>
         </table>
         <p style="margin:10px 0 0;">
-            Stored in: <code>config/infrastructure/opnsense.json</code> on the Comserv server (admin access only).
+            Stored in the database <code>app_secrets</code> table (rows <code>opnsense_api_key</code>, <code>opnsense_api_secret</code>, plus host/port/verify_ssl), shared by every server on the same database. Not in git and not in the secrets dir. Leave key/secret blank to keep the stored values.
             The API user needs permission to read/write firewall, NAT, and Unbound — typically membership in <code>admins</code>.
         </p>
     </div>
@@ -659,6 +659,7 @@ secret=anotherLongRandomString...</pre>
         </div>
         <div id="opn-section-config" class="panel-body collapsible-content">
             <form method="POST" action="[% c.uri_for('/admin/infrastructure/opnsense/save') %]" class="config-form">
+                <input type="hidden" name="csrf" value="[% opnsense_csrf | html %]">
                 <div style="display:grid; grid-template-columns: 1fr 1fr; gap: 16px;">
                     <div>
                         <label for="host">OPNsense Host / IP
@@ -673,16 +674,17 @@ secret=anotherLongRandomString...</pre>
                                value="[% opnsense_config.port || 8443 %]">
                     </div>
                     <div>
+                        [% ss = opnsense_secret_status %]
                         <label for="key">API Key
-                            <span class="field-hint">From OPNsense: user → API keys → Key (not username)</span>
+                            <span class="field-hint">From OPNsense: System &gt; Access &gt; Users, edit the user, API keys (the downloaded file's "key=" line). Leave blank to keep the stored key.</span>
                         </label>
-                        <input type="text" id="key" name="key" autocomplete="off"
-                               value="[% opnsense_config.key | html %]" placeholder="Paste the API Key string">
+                        <input type="text" id="key" name="key" autocomplete="off" value=""
+                               placeholder="[% IF ss.key.present %][% IF ss.key.encrypted %]Stored, encrypted. Blank keeps it.[% ELSE %]Stored but NOT encrypted. Paste it again to encrypt.[% END %][% ELSE %]Paste the API Key string[% END %]">
                         <label for="secret">API Secret
-                            <span class="field-hint">From the same dialog — Secret (not your login password)</span>
+                            <span class="field-hint">From the same file ("secret=" line), not your login password. Leave blank to keep the stored secret.</span>
                         </label>
-                        <input type="password" id="secret" name="secret" autocomplete="new-password"
-                               value="[% opnsense_config.secret | html %]" placeholder="Paste the API Secret string">
+                        <input type="password" id="secret" name="secret" autocomplete="new-password" value=""
+                               placeholder="[% IF ss.secret.present %][% IF ss.secret.encrypted %]Stored, encrypted. Blank keeps it.[% ELSE %]Stored but NOT encrypted.[% END %][% ELSE %]Paste the API Secret string[% END %]">
                         <label style="display:flex;align-items:center;gap:8px;font-weight:normal;margin-top:8px;">
                             <input type="checkbox" name="verify_ssl" value="1"
                                    [% IF opnsense_config.verify_ssl %]checked[% END %]>
@@ -690,8 +692,55 @@ secret=anotherLongRandomString...</pre>
                         </label>
                     </div>
                 </div>
+                [% IF opnsense_is_admin %]
                 <button type="submit" class="btn btn-primary" style="margin-top:10px;">Save Configuration</button>
+                [% ELSE %]
+                <p style="margin-top:10px;">Only an admin can save the OPNsense host, key, or secret.</p>
+                [% END %]
             </form>
+            [%# ── Key management (todo #2856) ── %]
+            [% lf = opnsense_legacy_file %]
+            <div class="opn-key-mgmt" style="margin-top:16px;padding:12px;border:1px solid var(--border-color,#ccc);border-radius:6px;">
+                <h4 style="margin-top:0;">API key storage and rotation</h4>
+                <p style="font-size:0.9em;">
+                    Database key: [% IF ss.key.present %][% IF ss.all_encrypted %]<span class="badge badge-ok">stored, encrypted</span>[% ELSE %]<span class="badge badge-err">stored, NOT encrypted</span>[% END %][% IF ss.key.updated_at %] (updated [% ss.key.updated_at | html %][% IF ss.key.updated_by %] by [% ss.key.updated_by | html %][% END %])[% END %][% ELSE %]<span class="badge badge-warn">not stored</span>[% END %]
+                    <br>Leftover file on this server: [% IF lf.exists %]<code>[% lf.path | html %]</code> (mode [% lf.mode | html %][% IF lf.same_as_db %], same key as the database[% END %])[% ELSE %]none[% END %]
+                </p>
+                <ol style="font-size:0.9em;">
+                    <li><strong>Store the key encrypted.</strong>
+                        [% IF lf.can_import %]Import the leftover file into the database (key and secret are encrypted; the file stays until step 3).[% ELSIF ss.key.present %]Done.[% ELSE %]Paste the key and secret above and Save.[% END %]</li>
+                    <li><strong>Rotate the key.</strong> The old key was public on GitHub. Rotate asks OPNsense for a new key for the same user, checks that it works, saves it encrypted, then deletes the old key in OPNsense.
+                        The OPNsense user must have the "System: User Manager" privilege. If rotate cannot delete the old key, delete it by hand: OPNsense &gt; System &gt; Access &gt; Users, edit the user, API keys, remove the older key.</li>
+                    <li><strong>Delete the leftover file.</strong> Only allowed once the database holds a different, encrypted key. Deletes only <code>opnsense.json</code>, nothing else in the secrets folder.</li>
+                </ol>
+                [% IF opnsense_is_admin %]
+                <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                    [% IF lf.can_import %]
+                    <form method="POST" action="[% c.uri_for('/admin/infrastructure/opnsense/import_legacy') %]">
+                        <input type="hidden" name="csrf" value="[% opnsense_csrf | html %]">
+                        <button type="submit" class="btn btn-secondary">1. Import leftover file (encrypted)</button>
+                    </form>
+                    [% END %]
+                    [% IF ss.key.present && ss.secret.present %]
+                    <form method="POST" action="[% c.uri_for('/admin/infrastructure/opnsense/rotate_key') %]"
+                          onsubmit="return confirm('Create a new OPNsense API key, save it encrypted, and delete the old key in OPNsense?');">
+                        <input type="hidden" name="csrf" value="[% opnsense_csrf | html %]">
+                        <button type="submit" class="btn btn-warning">2. Rotate API key now</button>
+                    </form>
+                    [% END %]
+                    [% IF lf.exists %]
+                    <form method="POST" action="[% c.uri_for('/admin/infrastructure/opnsense/delete_legacy') %]"
+                          onsubmit="return confirm('Delete the leftover opnsense.json file on this server?');">
+                        <input type="hidden" name="csrf" value="[% opnsense_csrf | html %]">
+                        <button type="submit" class="btn btn-danger" [% UNLESS lf.can_delete %]disabled title="[% lf.reason | html %]"[% END %]>3. Delete leftover file</button>
+                    </form>
+                    [% END %]
+                </div>
+                [% IF lf.exists && !lf.can_delete %]<p style="font-size:0.85em;">[% lf.reason | html %]</p>[% END %]
+                [% ELSE %]
+                <p style="font-size:0.85em;">Only an admin can import, rotate, or delete.</p>
+                [% END %]
+            </div>
             [% IF opnsense_config.host %]
             <p style="margin-top:12px;color:var(--text-muted-color,#666);font-size:0.9em;">
                 Connected to <strong>[% opnsense_config.host | html %]:[% opnsense_config.port || 8443 %]</strong>.
@@ -973,6 +1022,24 @@ secret=anotherLongRandomString...</pre>
             [% ELSE %]
                 <p style="color:#888;">No firewall rules returned.</p>
             [% END %]
+            <form method="POST" action="[% c.uri_for('/admin/infrastructure/opnsense/action') %]" class="config-form" style="margin-top:16px;border-top:1px solid var(--border-color, #ddd);padding-top:12px;">
+                <input type="hidden" name="action" value="policy_route_host">
+                <input type="hidden" name="csrf_token" value="[% policy_csrf | html %]">
+                <h4 style="margin:0 0 10px;">Policy route one host (does not change the system default gateway)</h4>
+                <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(180px,1fr));gap:10px;">
+                    <div><label>Host IP</label><input name="ip" value="192.168.1.16"></div>
+                    <div><label>Gateway</label><input name="gateway" value="GW_CABLE"></div>
+                    <div><label>Alias</label><input name="alias" value="NEXTCLOUD_VM"></div>
+                    <div><label>Description</label><input name="description" value="nextcloud VM 100 via cable modem"></div>
+                </div>
+                <button type="submit" class="btn btn-primary" style="margin-top:10px;">Add LAN rule above default allow</button>
+            </form>
+            <form method="POST" action="[% c.uri_for('/admin/infrastructure/opnsense/action') %]" style="margin-top:8px;">
+                <input type="hidden" name="action" value="disable_policy_route">
+                <input type="hidden" name="csrf_token" value="[% policy_csrf | html %]">
+                <input type="hidden" name="description" value="nextcloud VM 100 via cable modem">
+                <button type="submit" class="btn btn-secondary">Disable that policy route</button>
+            </form>
             <form method="POST" action="[% c.uri_for('/admin/infrastructure/opnsense/action') %]" style="margin-top:10px;">
                 <input type="hidden" name="action" value="apply_filter">
                 <button type="submit" class="btn btn-secondary">Re-apply firewall filter</button>

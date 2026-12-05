@@ -463,8 +463,8 @@ sub create_vm_form :Path('create') :Args(0) {
     # Get available templates
     my $templates = $proxmox->get_available_templates();
 
-    # CPU options
-    my @cpu_options = (1, 2);
+    # CPU core suggestions (the form also allows other values)
+    my @cpu_options = (1, 2, 4, 6, 8);
 
     # Memory options (in MB)
     my @memory_options = (
@@ -473,10 +473,19 @@ sub create_vm_form :Path('create') :Args(0) {
         { value => 8192, label => '8GB' }
     );
 
-    # Disk size options (in GB)
+    # Disk size suggestions in GB (the form accepts any integer 8-2000, including 16)
     my @disk_options = (
+        { value => 16, label => '16GB' },
         { value => 20, label => '20GB' },
-        { value => 30, label => '30GB' }
+        { value => 40, label => '40GB' },
+        { value => 80, label => '80GB' },
+        { value => 160, label => '160GB' },
+    );
+
+    my @cpu_type_options = (
+        { value => 'host', label => 'host (recommended)' },
+        { value => 'x86-64-v2-AES', label => 'x86-64-v2-AES' },
+        { value => 'kvm64', label => 'kvm64 (legacy)' },
     );
 
     $c->stash(
@@ -485,6 +494,9 @@ sub create_vm_form :Path('create') :Args(0) {
         cpu_options => \@cpu_options,
         memory_options => \@memory_options,
         disk_options => \@disk_options,
+        cpu_type_options => \@cpu_type_options,
+        disk_size_min => 8,
+        disk_size_max => 2000,
         server_id => $server_id,
     );
 
@@ -528,6 +540,8 @@ sub create_vm_action :Path('create_vm_action') :Args(0) {
         hostname => $c->req->params->{hostname},
         description => $base_description,
         cpu => $c->req->params->{cpu},
+        cpu_type => $c->req->params->{cpu_type},
+        vmid => $c->req->params->{vmid},
         memory => $c->req->params->{memory},
         disk_size => $c->req->params->{disk_size},
         template => $c->req->params->{template},
@@ -546,28 +560,68 @@ sub create_vm_action :Path('create_vm_action') :Args(0) {
 
     $self->logging->log_with_details($c, 'debug', __FILE__, __LINE__, 'create_vm_action',
         "Form parameters: hostname=" . ($params->{hostname} || 'undef') .
+        ", vmid=" . (defined $params->{vmid} && $params->{vmid} ne '' ? $params->{vmid} : 'auto') .
         ", template=" . ($params->{template} || 'undef') .
         ", cpu=" . ($params->{cpu} || 'undef') .
+        ", cpu_type=" . ($params->{cpu_type} || 'undef') .
         ", memory=" . ($params->{memory} || 'undef') .
         ", disk_size=" . ($params->{disk_size} || 'undef') .
         ", vm_type=" . $vm_type .
         ", db_services=" . join(',', @db_services));
 
-    # Validate required fields (template is optional — VM is created with blank disk if omitted)
-    my @missing_fields = ();
-    push @missing_fields, 'hostname' unless $params->{hostname};
+    # Validate fields (template is optional — VM is created with blank disk if omitted)
+    my @validation_errors = ();
+    push @validation_errors, 'hostname is required' unless $params->{hostname} && $params->{hostname} =~ /\S/;
 
-    if (@missing_fields) {
+    if (defined $params->{vmid}) {
+        $params->{vmid} =~ s/^\s+|\s+$//g;
+    }
+    if (defined $params->{vmid} && $params->{vmid} ne '') {
+        unless ($params->{vmid} =~ /^\d+$/ && $params->{vmid} >= 100 && $params->{vmid} <= 999999999) {
+            push @validation_errors,
+                'VM ID must be an integer from 100 to 999999999, or left blank for the next free ID';
+        }
+    }
+
+    if (defined $params->{cpu} && $params->{cpu} ne '' && ($params->{cpu} !~ /^\d+$/ || $params->{cpu} < 1)) {
+        push @validation_errors, 'CPU cores must be a positive integer';
+    }
+
+    if (defined $params->{memory} && $params->{memory} ne '' && ($params->{memory} !~ /^\d+$/ || $params->{memory} < 1)) {
+        push @validation_errors, 'Memory must be a positive integer (MB)';
+    }
+
+    if (!defined $params->{disk_size} || $params->{disk_size} eq '') {
+        $params->{disk_size} = 20;
+    }
+    elsif ($params->{disk_size} !~ /^\d+$/ || $params->{disk_size} < 8 || $params->{disk_size} > 2000) {
+        push @validation_errors, 'Disk size must be an integer between 8 and 2000 GB';
+    }
+
+    my %cpu_type_ok = (
+        'host'          => 1,
+        'x86-64-v2-AES' => 1,
+        'kvm64'         => 1,
+    );
+    if (!defined $params->{cpu_type} || $params->{cpu_type} eq '') {
+        $params->{cpu_type} = 'host';
+    }
+    elsif (!$cpu_type_ok{ $params->{cpu_type} }) {
+        push @validation_errors, 'CPU type must be host, x86-64-v2-AES, or kvm64 (legacy)';
+    }
+
+    if (@validation_errors) {
         $self->logging->log_with_details($c, 'error', __FILE__, __LINE__, 'create_vm_action',
-            "Missing required fields: " . join(', ', @missing_fields));
+            "Validation failed: " . join('; ', @validation_errors));
 
         my $templates = $c->model('Proxmox')->get_available_templates();
 
         $c->stash(
             template  => 'proxmox/create_vm.tt',
-            error_msg => 'Missing required fields: ' . join(', ', @missing_fields),
+            error_msg => join(' ', @validation_errors),
             templates => $templates,
             form_data => $params,
+            server_id => $c->session->{proxmox_server_id},
         );
         $c->forward($c->view('TT'));
         return;
@@ -1126,10 +1180,11 @@ sub available_ips :Path('available_ips') :Args(0) {
         };
     }
 
-    my $opnsense_cfg_file = Catalyst::Utils::home('Comserv') . '/config/infrastructure/opnsense.json';
-    if (-f $opnsense_cfg_file) {
+    require Comserv::Util::Opnsense;
+    # Config comes from app_secrets via DBEncy (todo #2856), no file gate.
+    {
         try {
-            my $cfg = decode_json(read_file($opnsense_cfg_file));
+            my $cfg = Comserv::Util::Opnsense::load_config($c);
             if ($cfg->{host} && $cfg->{key} && $cfg->{secret}) {
                 my $base = "https://$cfg->{host}:${\($cfg->{port}||443)}/api";
                 my $auth = 'Basic ' . encode_base64("$cfg->{key}:$cfg->{secret}", '');

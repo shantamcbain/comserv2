@@ -24,71 +24,20 @@
         { label: 'chat history',               url: '/ai/conversations' },
         { label: 'ai chat',                    url: '/ai' },
         { label: 'ai',                         url: '/ai' },
-        { label: 'manage api keys',            url: '/ai/manage_api_keys' },
-        { label: 'api keys',                   url: '/ai/manage_api_keys' },
-        { label: 'manage ai models',           url: '/ai/models' },
-        { label: 'ai models',                  url: '/ai/models' },
-        { label: 'models',                     url: '/ai/models' },
         { label: 'helpdesk',                   url: '/HelpDesk' },
         { label: 'help desk',                  url: '/HelpDesk' },
         { label: 'submit a ticket',            url: '/HelpDesk/ticket/new' },
-        { label: 'todo list',                  url: '/todo' },
-        { label: 'todos',                      url: '/todo' },
-        { label: 'projects',                   url: '/project' },
-        { label: 'daily plan',                 url: '/planning/daily' },
         { label: 'documentation',              url: '/Documentation' },
         { label: 'encyclopedia',               url: '/ENCY' },
         { label: 'ency',                       url: '/ENCY' },
-        { label: 'admin',                      url: '/admin' },
-        { label: 'admin dashboard',            url: '/admin' },
-        { label: 'schema compare',             url: '/admin/schema_compare' },
-        { label: 'schema comparison',          url: '/admin/schema_compare' },
-        { label: 'schema_compare',             url: '/admin/schema_compare' },
-        { label: 'compare schema',             url: '/admin/schema_compare' },
-        { label: 'admin users',                url: '/admin/users' },
-        { label: 'users',                      url: '/admin/users' },
-        { label: 'admin logs',                 url: '/admin/logs' },
-        { label: 'logs',                       url: '/admin/logs' },
-        { label: 'system info',                url: '/admin/system_info' },
-        { label: 'admin settings',             url: '/admin/settings' },
-        { label: 'settings',                   url: '/admin/settings' },
-        { label: 'docker containers',          url: '/admin/docker-containers' },
-        { label: 'docker',                     url: '/admin/docker-containers' },
-        { label: 'security scan',              url: '/admin/security-scan' },
-        { label: 'link crawler',               url: '/admin/security-scan' },
-        { label: 'crawler',                    url: '/admin/security-scan' },
-        { label: 'link checker',               url: '/admin/security-scan' },
-        { label: 'check links',                url: '/admin/security-scan' },
-        { label: 'broken links',               url: '/admin/security-scan' },
-        { label: 'git',                        url: '/admin/git' },
-        { label: 'git dashboard',              url: '/admin/git' },
-        { label: 'git pull',                   url: '/admin/git' },
-        { label: 'git push',                   url: '/admin/git' },
-        { label: 'git commit',                 url: '/admin/git' },
-        { label: 'git status',                 url: '/admin/git' },
-        { label: 'git stash',                  url: '/admin/git' },
-        { label: 'branches',                   url: '/admin/git' },
-        { label: 'branch management',          url: '/admin/git' },
-        { label: 'source control',             url: '/admin/git' },
-        { label: 'planning admin',             url: '/admin/planning' },
         { label: 'workshops',                  url: '/workshop' },
         { label: 'membership',                 url: '/membership' },
-        { label: 'navigation',                 url: '/navigation/manage_links' },
-        { label: 'manage navigation',          url: '/navigation/manage_links' },
-        { label: 'manage links',               url: '/navigation/manage_links' },
         { label: 'home',                       url: '/' },
         { label: 'main menu',                  url: '/' },
         { label: 'bmaster',                    url: '/BMaster' },
         { label: 'beemaster',                  url: '/BMaster' },
         { label: 'bee master',                 url: '/BMaster' },
         { label: 'beekeeping',                 url: '/BMaster' },
-        { label: 'apiary',                     url: '/Apiary' },
-        { label: 'apiary overview',            url: '/Apiary' },
-        { label: 'hive management',            url: '/Apiary/HiveManagement' },
-        { label: 'hives',                      url: '/Apiary/HiveManagement' },
-        { label: 'queen rearing',              url: '/Apiary/QueenRearing' },
-        { label: 'queens',                     url: '/Apiary/QueenRearing' },
-        { label: 'bee health',                 url: '/Apiary/BeeHealth' },
         { label: 'bee forage',                 url: '/ENCY/BeePastureView' },
         { label: 'bee pasture',                url: '/ENCY/BeePastureView' },
         { label: 'forage plants',              url: '/ENCY/BeePastureView' },
@@ -133,10 +82,8 @@
         { url: '/ENCY/symptoms',         concepts: ['signs', 'hive symptoms', 'bee symptoms', 'warning signs', 'colony symptoms'] },
         { url: '/ENCY/Constituent',      concepts: ['active compounds', 'chemical constituents', 'phytochemicals', 'active ingredients'] },
         { url: '/ENCY/formula',          concepts: ['remedy', 'remedies', 'preparation', 'preparations', 'compound formula', 'herbal recipe'] },
-        { url: '/Inventory/invoice/new', concepts: ['new invoice', 'add invoice', 'create invoice', 'log bill', 'record bill', 'enter bill', 'new bill'] },
         { url: '/HelpDesk',              concepts: ['get help', 'support system', 'contact support', 'tech support', 'it support'] },
         { url: '/BMaster',               concepts: ['beekeeping home', 'bee management', 'beemaster', 'bee master home'] },
-        { url: '/Apiary/HiveManagement', concepts: ['manage hives', 'my hives', 'hive list', 'hive overview'] },
     ];
 
     function _collectPageErrors() {
@@ -176,6 +123,11 @@
     }
 
     function _getTemplatePathForPage(pathname) {
+        var cleanPath = (pathname || '').replace(/\/$/, '') || '/';
+        // AF-10: staff-only template paths stay off the public map.
+        var isStaff = !!(typeof state !== 'undefined' && state && (state.isAdmin || state.roleRank >= 2))
+            || !!(window.ComservConfig && window.ComservConfig.isAdmin);
+        if (/^\/(admin|ai2|api)\b/i.test(cleanPath) && !isStaff) return null;
         var map = {
             '/':              'root/CSC/CSC.tt',
             '/CSC':           'root/CSC/CSC.tt',
@@ -189,8 +141,10 @@
             '/shop':          'root/shop/index.tt',
             '/Documentation': 'root/Documentation/index.tt',
             '/ai':            'root/ai/index.tt',
-            '/admin':         'root/admin/index.tt',
         };
+        if (isStaff) {
+            map['/admin'] = 'root/admin/index.tt';
+        }
         var clean = pathname.replace(/\/$/, '') || '/';
         if (map[clean]) return map[clean];
         for (var key in map) {

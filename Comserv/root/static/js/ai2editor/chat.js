@@ -591,25 +591,277 @@ function ensureThinkingStyles(doc) {
         }
     }
 
-    let pendingSuggestion = null;   // code string awaiting Approve/Reject
+    // --- AI suggestions (todo #2924: E1 approve, E2 new files, E3 per-block target, E8 reveal) ---
+    // One entry per code block that names its own file. Each has its own
+    // Approve/Reject; the pane shows one at a time and a small list to pick.
+    let pendingSuggestions = [];    // [{ id, path, code, lang, source, exists, oldLines, busy }]
+    let currentSuggestion = 0;
+    let _suggestionSeq = 0;
 
-    function showSuggestion(code) {
-        pendingSuggestion = code;
+    function samePathLoose(a, b) {
+        if (window.AI2CodeBlocks && typeof window.AI2CodeBlocks.samePath === 'function') {
+            return window.AI2CodeBlocks.samePath(a, b);
+        }
+        const n = function (x) { return String(x || '').trim().replace(/^\.\//, '').replace(/^Comserv\//, '').toLowerCase(); };
+        return !!n(a) && n(a) === n(b);
+    }
+
+    function selectedSuggestion() {
+        return pendingSuggestions[currentSuggestion] || null;
+    }
+
+    // E8: the Approve/Reject buttons live in the right rail, which starts
+    // closed. Open it and scroll the suggestion into view whenever one arrives.
+    function revealSuggestionPane() {
+        try {
+            if (window.AI2RightSidebar && typeof window.AI2RightSidebar.openDiff === 'function') {
+                window.AI2RightSidebar.openDiff();
+            } else {
+                const rail = document.getElementById('editor-right-rail');
+                if (rail) {
+                    rail.style.display = 'flex';
+                    if (rail.removeAttribute) rail.removeAttribute('data-right-closed');
+                }
+            }
+        } catch (e) { /* non-fatal */ }
+        try {
+            const rail = document.getElementById('editor-right-rail');
+            if (rail) rail.scrollTop = 0;
+            const pane = document.getElementById('ai-diff-pane');
+            if (pane && typeof pane.scrollIntoView === 'function') pane.scrollIntoView({ block: 'nearest' });
+        } catch (e) { /* non-fatal */ }
+    }
+
+    function suggestionLabel(s) {
+        if (s.kind === 'edit') {
+            const sm = (window.AI2EditHunks && window.AI2EditHunks.summarize) ? window.AI2EditHunks.summarize(s.search, s.replace) : null;
+            let t = s.path + ' — edit' + (s.hunk ? ' ' + s.hunk : '');
+            if (s.match && s.match.ok) t += ' at line ' + s.match.line;
+            else if (s.match && s.match.ok === false) t += ' (WILL NOT APPLY)';
+            else if (s.exists === null) t += ' (checking file…)';
+            if (sm) t += ' (-' + sm.removed + ' +' + sm.added + ' lines)';
+            return t;
+        }
+        const kind = s.exists === false ? 'NEW file' : (s.exists === true ? 'replaces the whole file' : 'checking file…');
+        const lines = String(s.code).split('\n').length;
+        let t = s.path + ' — ' + kind + ' (' + lines + ' lines';
+        if (s.exists === true && s.oldLines) t += ', was ' + s.oldLines;
+        return t + ')';
+    }
+
+    function ensureQueueEl() {
+        let q = document.getElementById('ai-diff-queue');
+        if (q) return q;
+        const content = document.getElementById('ai-diff-content');
+        if (!content || !content.parentNode || !document.createElement) return null;
+        q = document.createElement('div');
+        q.id = 'ai-diff-queue';
+        q.style.cssText = 'margin:4px 0;display:flex;flex-wrap:wrap;gap:4px;';
+        content.parentNode.insertBefore(q, content);
+        return q;
+    }
+
+    function renderSuggestions() {
         const pane = document.getElementById('ai-diff-pane');
         const content = document.getElementById('ai-diff-content');
         const status = document.getElementById('ai-diff-status');
+        const approveBtn = document.getElementById('ai-approve-btn');
+        const rejectBtn = document.getElementById('ai-reject-btn');
         if (!pane || !content) return;
-        content.textContent = code;
-        if (status) status.textContent = ' — review, then Approve to apply & save';
+        if (!pendingSuggestions.length) {
+            pane.style.display = 'none';
+            content.textContent = '';
+            const q0 = document.getElementById('ai-diff-queue');
+            if (q0) q0.innerHTML = '';
+            return;
+        }
+        if (currentSuggestion >= pendingSuggestions.length) currentSuggestion = pendingSuggestions.length - 1;
+        const s = selectedSuggestion();
+        if (s.kind === 'edit') renderEditDiff(content, s); else content.textContent = s.code;
+        if (status) {
+            status.textContent = ' — ' + (currentSuggestion + 1) + ' of ' + pendingSuggestions.length + ': '
+                + suggestionLabel(s) + (s.kind === 'edit' ? '. Review the change, then Approve to apply it.' : '. Review, then Approve to save.');
+        }
+        const blocked = !!(s.guard && s.guard.elision && s.guard.elision.length)
+            || !!(s.kind === 'edit' && s.match && s.match.ok === false);
+        if (approveBtn) {
+            approveBtn.disabled = !!s.busy || blocked;
+            approveBtn.textContent = s.armed ? 'Approve anyway' : (s.kind === 'edit' ? 'Approve edit' : 'Approve');
+        }
+        if (rejectBtn) rejectBtn.disabled = !!s.busy;
+        let warn = document.getElementById('ai-diff-warn');
+        if (!warn && content.parentNode && document.createElement) {
+            warn = document.createElement('div');
+            warn.id = 'ai-diff-warn';
+            warn.style.cssText = 'margin:4px 0;padding:4px 6px;border:1px solid #c62828;background:#3b1f1f;color:#ff8a80;font-size:12px;';
+            content.parentNode.insertBefore(warn, content);
+        }
+        if (warn) {
+            const wt = guardWarningText(s);
+            warn.textContent = wt ? (wt + (s.armed ? ' Click "Approve anyway" to save it regardless.' : (blocked ? '' : ' You will be asked to confirm.'))) : '';
+            warn.style.display = wt ? 'block' : 'none';
+        }
+        const q = ensureQueueEl();
+        if (q) {
+            q.innerHTML = '';
+            if (pendingSuggestions.length > 1) {
+                pendingSuggestions.forEach(function (it, i) {
+                    const b = document.createElement('button');
+                    b.type = 'button';
+                    b.textContent = it.kind === 'edit' ? it.path + ' #' + (it.hunk || i + 1) : it.path;
+                    b.title = 'Show this suggestion';
+                    b.style.cssText = 'font-size:11px;padding:1px 6px;border-radius:3px;cursor:pointer;border:1px solid #555;'
+                        + (i === currentSuggestion ? 'background:#0e639c;color:#fff;' : 'background:#3c3f41;color:#ddd;');
+                    b.addEventListener('click', function () { currentSuggestion = i; renderSuggestions(); });
+                    q.appendChild(b);
+                });
+                const editSugs = pendingSuggestions.filter(function (x) { return x.kind === 'edit'; });
+                if (editSugs.length > 1) {
+                    const ab = document.createElement('button');
+                    ab.type = 'button';
+                    ab.id = 'ai-approve-all-btn';
+                    ab.textContent = 'Approve all ' + editSugs.length + ' edits';
+                    ab.title = 'Apply every edit in one all-or-nothing request';
+                    ab.disabled = editSugs.some(function (x) {
+                        return x.busy || (x.guard && x.guard.elision && x.guard.elision.length) || (x.match && x.match.ok === false);
+                    });
+                    ab.style.cssText = 'font-size:11px;padding:1px 8px;border-radius:3px;cursor:pointer;border:1px solid #2e7d32;background:#2e7d32;color:#fff;margin-left:6px;';
+                    ab.addEventListener('click', approveAllEdits);
+                    q.appendChild(ab);
+                }
+            }
+        }
         pane.style.display = 'block';
     }
 
+    // Find out whether the target exists (and how long it is) so the pane says
+    // "NEW file" or "replaces the whole file" before the user approves.
+    // E4/E7: warn before Approve about elision markers, a big shrink and TLS
+    // verification being turned off. The server checks the same things.
+    function refreshGuard(s) {
+        const scanFn = (window.AI2ContentGuard && typeof window.AI2ContentGuard.scan === 'function') ? window.AI2ContentGuard.scan : null;
+        if (s.kind === 'edit') {
+            // E4b: apply the hunk to the current text (same whole-line, exactly-once rule as the server)
+            // and scan the result. The server re-checks against the file on disk.
+            s.match = null;
+            let after = null;
+            if (s.exists === false) {
+                s.match = { ok: false, code: 'no_file', reason: 'the file does not exist (a hunk edits an existing file)' };
+            } else if (typeof s.oldContent === 'string' && window.AI2EditHunks) {
+                const r = window.AI2EditHunks.applyOne(s.oldContent, s.search, s.replace);
+                if (r.ok) { s.match = { ok: true, line: r.line }; after = r.text; }
+                else s.match = { ok: false, code: r.code, reason: r.reason };
+            }
+            s.guard = scanFn
+                ? (after !== null ? scanFn(s.oldContent, after) : scanFn(null, s.replace))
+                : { elision: [], tls: [], shrink: [] };
+            if (s.srvGuard) {
+                ['elision', 'tls', 'shrink'].forEach(function (k) {
+                    (s.srvGuard[k] || []).forEach(function (m) { if (s.guard[k].indexOf(m) === -1) s.guard[k].push(m); });
+                });
+            }
+            return;
+        }
+        s.guard = scanFn
+            ? scanFn(s.exists === false ? null : (s.oldContent === undefined ? null : s.oldContent), s.code)
+            : { elision: [], tls: [], shrink: [] };
+        if (s.srvGuard) {
+            ['elision', 'tls', 'shrink'].forEach(function (k) {
+                (s.srvGuard[k] || []).forEach(function (m) { if (s.guard[k].indexOf(m) === -1) s.guard[k].push(m); });
+            });
+        }
+    }
+
+    // E4b: show one SEARCH/REPLACE hunk as a real line diff (red removed, green added).
+    function renderEditDiff(content, s) {
+        content.textContent = '';
+        const H = window.AI2EditHunks;
+        if (!H || !document.createElement) {
+            content.textContent = '<<<<<<< SEARCH\n' + s.search + '=======\n' + s.replace + '>>>>>>> REPLACE';
+            return;
+        }
+        const head = document.createElement('div');
+        head.style.cssText = 'color:#7fb7ff;white-space:pre;';
+        head.textContent = '@@ ' + s.path + (s.match && s.match.ok ? ' — line ' + s.match.line : '') + ' @@';
+        content.appendChild(head);
+        const css = {
+            '+': 'background:#12361f;color:#8fe3a2;white-space:pre;',
+            '-': 'background:#3b1f1f;color:#ff9d9d;white-space:pre;',
+            ' ': 'color:#bbb;white-space:pre;'
+        };
+        H.diffLines(s.search, s.replace).forEach(function (row) {
+            const d = document.createElement('div');
+            d.style.cssText = css[row.t] || css[' '];
+            d.textContent = row.t + ' ' + row.s;
+            content.appendChild(d);
+        });
+    }
+
+    function guardWarningText(s) {
+        const g = s.guard || {};
+        const parts = [];
+        if (s.kind === 'edit' && s.match && s.match.ok === false) parts.push('WILL NOT APPLY — ' + s.match.reason + '.');
+        if (s.serverReason) parts.push('The server refused this edit: ' + s.serverReason + '.');
+        if (g.elision && g.elision.length) parts.push('NOT SAVEABLE — the code leaves part of the file out ("' + g.elision[0] + '"). Ask for the complete file.');
+        if (g.tls && g.tls.length) parts.push('TLS verification is turned off: ' + g.tls.join(', ') + '.');
+        if (g.shrink && g.shrink.length) parts.push('Big change: ' + g.shrink.join('; ') + '.');
+        return parts.join(' ');
+    }
+
+    function probeSuggestionTarget(s) {
+        if (samePathLoose(s.path, currentFilePath())) {
+            const ed = getEditor();
+            s.exists = true;
+            try {
+                s.oldContent = ed ? String(ed.getValue()) : undefined;
+                s.oldLines = s.oldContent ? s.oldContent.split('\n').length : 0;
+            } catch (e) { s.oldLines = 0; }
+            refreshGuard(s);
+            return Promise.resolve();
+        }
+        return fetch('/ai2/load_file?path=' + encodeURIComponent(s.path), { credentials: 'same-origin' })
+            .then(function (res) {
+                if (res.status === 404) { s.exists = false; refreshGuard(s); return null; }
+                if (!res.ok) { s.exists = null; refreshGuard(s); return null; }
+                return res.json().then(function (d) {
+                    s.exists = true;
+                    s.oldContent = d && typeof d.content === 'string' ? d.content : undefined;
+                    s.oldLines = s.oldContent ? s.oldContent.split('\n').length : 0;
+                    refreshGuard(s);
+                });
+            })
+            .catch(function () { s.exists = null; refreshGuard(s); });
+    }
+
+    function showSuggestions(list) {
+        pendingSuggestions = (list || []).map(function (t) {
+            _suggestionSeq += 1;
+            return { id: _suggestionSeq, path: t.path, code: t.code, lang: t.lang || '', source: t.source || '',
+                     kind: t.kind === 'edit' ? 'edit' : 'file', search: t.search, replace: t.replace, hunk: t.hunk || 0,
+                     exists: null, oldLines: 0, busy: false, armed: false, guard: { elision: [], tls: [], shrink: [] } };
+        });
+        pendingSuggestions.forEach(refreshGuard);
+        currentSuggestion = 0;
+        renderSuggestions();
+        revealSuggestionPane();
+        pendingSuggestions.forEach(function (s) {
+            probeSuggestionTarget(s).then(function () { if (pendingSuggestions.indexOf(s) !== -1) renderSuggestions(); });
+        });
+    }
+
+    function removeSuggestion(s) {
+        const i = pendingSuggestions.indexOf(s);
+        if (i === -1) return;
+        pendingSuggestions.splice(i, 1);
+        if (i < currentSuggestion) currentSuggestion -= 1;
+        if (currentSuggestion >= pendingSuggestions.length) currentSuggestion = Math.max(0, pendingSuggestions.length - 1);
+        renderSuggestions();
+    }
+
     function clearSuggestion() {
-        pendingSuggestion = null;
-        const pane = document.getElementById('ai-diff-pane');
-        const content = document.getElementById('ai-diff-content');
-        if (pane) pane.style.display = 'none';
-        if (content) content.textContent = '';
+        pendingSuggestions = [];
+        currentSuggestion = 0;
+        renderSuggestions();
     }
 
     function loadCurrentFileContent() {
@@ -967,11 +1219,34 @@ function ensureThinkingStyles(doc) {
         return '';
     }
 
+    // todo #2924 E5: a long or structured ask is a spec, not a thin ask. It must
+    // never be held at the Clarify gate (a precise 2,000-character spec was
+    // blocked with "what should happen instead?" because it contained "fail").
+    // Long = roughly 400+ characters; structured = two or more numbered/bulleted
+    // items, or a named source path.
+    const LONG_ASK_CHARS = 400;
+    function isLongOrStructuredAsk(prompt) {
+        const p = String(prompt || '').trim();
+        if (p.length >= LONG_ASK_CHARS) return true;
+        const items = p.split(/\r?\n/).filter(function (l) { return /^\s*(?:\d+[.)]|[-*•])\s+\S/.test(l); });
+        if (items.length >= 2) return true;
+        if (p.length >= 60 && promptNamedSourcePaths(p).length >= 1) return true;
+        return false;
+    }
+
     // Local gap detection — no tokens. Used before any clarify/analyze model call.
     function promptGaps(prompt, filePath) {
         const p = String(prompt || '').trim();
         const lower = p.toLowerCase();
         const gaps = [];
+        const longAsk = isLongOrStructuredAsk(p);
+        if (longAsk) {
+            // Only the "this is a pasted server log" question can still apply.
+            if (/SQL_[A-Z_]+\s*=>/.test(p) || /Address already in use/i.test(p) || /failed to listen to port/i.test(p)) {
+                gaps.push('That looks like a server log paste. What do you want fixed — the bug behind it, or help reading the log?');
+            }
+            return gaps;
+        }
         if (p.length < 40) {
             gaps.push('What exactly is broken or missing? (one sentence symptom)');
         }
@@ -984,7 +1259,8 @@ function ensureThinkingStyles(doc) {
         if (!hasPath && /\b(bug|broken|fix|error|fail|not work|missing|gate|nav)\b/i.test(lower)) {
             gaps.push('Any file/module path you already suspect, or should we search from Root/nav?');
         }
-        if (/\b(not work|broken|fail|wrong|missing|no .+ feature)\b/i.test(lower)
+        // Expected-behaviour question: short asks only (E5).
+        if (p.length < 200 && /\b(not work|broken|fail|wrong|missing|no .+ feature)\b/i.test(lower)
             && !/\b(expected|should|want|instead)\b/i.test(lower)) {
             gaps.push('What should happen instead? (expected behavior)');
         }
@@ -1048,6 +1324,7 @@ function ensureThinkingStyles(doc) {
         if (/^(skip\s+clarify|analyze\s+now|looks\s+good)\b/i.test(p)) return false;
         if (/^## Refined engineering task/.test(p)) return false; // already fabricated
         if (looksLikeLogNoise(p)) return true;
+        if (isLongOrStructuredAsk(p)) return false;   // E5: a spec goes straight to analyze/plan
         const gaps = promptGaps(p, filePath);
         // One missing fact is enough — do not burn an analyze turn on a thin ask.
         if (gaps.length >= 1) return true;
@@ -1062,34 +1339,42 @@ function ensureThinkingStyles(doc) {
         return /^\s*(skip\s+clarify|analyze\s+now|looks\s+good|just\s+analyze)\b/i.test(String(prompt || ''));
     }
 
+    // Where is this editor running? Never hard-code a port: each worktree has its
+    // own (:4006 aisystem, :4017 nextcloud, ...). Returns '' when unknown.
+    function liveCheckTarget() {
+        let port = '', host = '', branch = '';
+        try {
+            port = String((window.location && window.location.port) || '');
+            host = String((window.location && window.location.hostname) || '');
+        } catch (e) { /* ignore */ }
+        try {
+            const sel = document.getElementById('branch-select');
+            if (sel && sel.value) branch = String(sel.value);
+        } catch (e2) { /* ignore */ }
+        if (!port && !branch) return '';
+        return (host || 'this server') + (port ? ':' + port : '') + (branch ? ' (branch ' + branch + ')' : '');
+    }
+
+    // todo #2924 E6: the user's text goes out VERBATIM; clarification answers are
+    // appended below it. The old version replaced the ask with a "Refined
+    // engineering task" rewrite that also hard-coded ":4006".
     function synthesizePrompt(original, answers, filePath) {
         const conv = editorConvFor(filePath);
         const first = String(conv.firstAsk || '').trim();
         const orig = String(original || '').trim();
-        const lines = [
-            '## Refined engineering task (fabricated from clarify)',
-            ''
-        ];
+        const ans = String(answers || '').trim();
+        const lines = [];
         if (first && first !== orig) {
-            lines.push('### First ask in this conversation (still required)', first, '');
+            lines.push(first, '', '### Follow-up in the same conversation', orig);
+        } else {
+            lines.push(orig);
         }
-        lines.push('### Latest ask', orig, '');
-        lines.push(
-            '### Clarifications from user',
-            String(answers || '').trim() || '(none — user skipped; infer carefully from code)',
-            '',
-            '### Editor context',
-            'Open file: ' + (filePath || '(none)'),
-            '',
-            '### Required output',
-            // eval #32: was hard-wired to an old brew/beekeeping "addon gate" bug,
-            // which pushed every refined ask toward that topic.
-            '1. Answer every ask above (first ask and latest ask) about the open file and its controller.',
-            '2. Use evidence from the loaded files (file and sub/line names). If a needed file is missing, request it with [READ_FILE: path].',
-            '3. If something is broken: root cause, then the smallest safe fix.',
-            '4. How to check it on aisystem :4006 (no prod deploy).',
-            'Do not invent infrastructure or tool calls. Do not switch to another topic.'
-        );
+        if (ans) {
+            lines.push('', '### Clarifications from user', ans);
+        }
+        lines.push('', '### Editor context', 'Open file: ' + (filePath || '(none)'));
+        const target = liveCheckTarget();
+        if (target) lines.push('Check changes on: ' + target + ' (no prod deploy).');
         return lines.join('\n');
     }
 
@@ -1143,7 +1428,7 @@ function ensureThinkingStyles(doc) {
         } else if (phase === 'plan') {
             lines.push('Current phase PLAN: propose the plan; wait for user "approve plan" / Verify before code. Reference background pipeline from auto-loaded files.');
         } else {
-            lines.push('Current phase IMPLEMENT: provide concrete code suggestion for Approve/Reject.');
+            lines.push('Current phase IMPLEMENT: provide concrete code suggestion for Approve/Reject. For an EXISTING file give SEARCH/REPLACE hunks (only the changed lines, each labelled with the file path); whole files only for NEW or small files.');
         }
         return lines.join('\n');
     }
@@ -1487,23 +1772,17 @@ function ensureThinkingStyles(doc) {
                   });
               }
 
-              const block = (data.provider === 'ai2-coderead') ? null : extractCodeBlock(display);
               const allowSuggest = (currentEditorAgentId() !== 'documentation')
                   && (currentEditorAgentId() !== 'analyze')
                   && (currentEditorPhase() === 'implement' || _planApproved
                       || /\b(implement|apply|write code|fix now)\b/i.test(prompt));
-              if (block && allowSuggest) {
-                  // A suggestion is always applied to the MAIN editor window,
-                  // even when chat is detached into its own window.
-                  showSuggestion(block.code);
-                  if (target.status) target.status('Suggestion ready (' + usedModel + ')');
-              } else {
-                  if (target.status) {
-                      target.status(block && !allowSuggest
-                          ? 'Plan/analyze reply (code suggestion held until implement/Verify)'
-                          : 'Replied (no code suggestion)');
-                  }
-              }
+              queueSuggestionsFromReply(display, {
+                  coderead: data.provider === 'ai2-coderead',
+                  cut: !!(data.reply_cut || String(data.finish_reason || '').toLowerCase() === 'length'),
+                  allowSuggest: allowSuggest,
+                  usedModel: usedModel,
+                  target: target
+              });
           })
           
           .catch(function (err) {
@@ -1514,61 +1793,308 @@ function ensureThinkingStyles(doc) {
           });
     }
 
-    function approveSuggestion() {
-        if (pendingSuggestion === null) return;
-        const editor = getEditor();
-        const filePath = currentFilePath();
-        if (!editor) {
-            setStatus('Editor not available', true);
-            return;
+    // Parse a reply into per-file suggestions (E3) and surface them (E8).
+    // A block is only ever applied to the file it names; a block that names no
+    // file is applied to the open file only when it is the single block.
+    function legacyParse(text, openPath) {
+        const fences = String(text || '').match(/```[a-zA-Z0-9_+#.-]*\n[\s\S]*?```/g) || [];
+        const out = { targets: [], unresolved: [], skipped: [] };
+        if (fences.length === 1 && openPath) {
+            const m = fences[0].match(/```([a-zA-Z0-9_+#.-]*)\n([\s\S]*?)```/);
+            out.targets.push({ path: openPath, code: m[2].replace(/\n$/, ''), lang: m[1] || '', source: 'sole-block', isOpenFile: true });
+        } else if (fences.length) {
+            out.unresolved.push({ reason: 'code-blocks.js did not load, so the target file cannot be worked out' });
         }
-        if (!filePath) {
-            setStatus('No file loaded to save into', true);
-            return;
+        return out;
+    }
+
+    function queueSuggestionsFromReply(display, o) {
+        const target = o.target || {};
+        const setS = function (m, err) { if (target.status) target.status(m, err); };
+        if (o.coderead) { setS('Replied (no code suggestion)'); return null; }
+        if (o.cut && o.allowSuggest && /```|~~~/.test(String(display))) {
+            // E4: the model stopped at its length limit, so any code in this reply may be incomplete.
+            recordMessage('AI', '<span style="color:#ffd27a;">[held]</span> The reply stopped at the model\'s length limit, '
+                + 'so its code may be incomplete and was NOT offered for Approve. Ask for one file at a time, or for a shorter change.');
+            setS('Reply was cut off at the length limit: code held', true);
+            return { targets: [], unresolved: [], skipped: [], held: true };
         }
-
-        // Apply the suggestion to the editor.
-        editor.setValue(pendingSuggestion, -1);
-        editor.clearSelection();
-        if (window.AI2Wysiwyg && typeof window.AI2Wysiwyg.refreshFromAce === 'function') {
-            window.AI2Wysiwyg.refreshFromAce();
+        const parsed = (window.AI2CodeBlocks && typeof window.AI2CodeBlocks.parse === 'function')
+            ? window.AI2CodeBlocks.parse(display, currentFilePath())
+            : legacyParse(display, currentFilePath());
+        // E4b: SEARCH/REPLACE hunks become 'edit' suggestions next to the whole-file ones.
+        const editSugs = (parsed.edits || []).map(function (e) {
+            return { kind: 'edit', path: e.path, code: e.replace, search: e.search, replace: e.replace,
+                     lang: e.lang, source: e.source, hunk: e.hunk };
+        });
+        const allSugs = parsed.targets.concat(editSugs);
+        const found = allSugs.length + parsed.unresolved.length;
+        if (!o.allowSuggest) {
+            setS(found ? 'Plan/analyze reply (code suggestion held until implement/Verify)' : 'Replied (no code suggestion)');
+            return parsed;
         }
-        clearSuggestion();
-        setStatus('Applying & saving...');
+        if (parsed.skipped.length) {
+            recordMessage('AI', '<span style="color:#ffd27a;font-size:0.85em;">[not applied] '
+                + parsed.skipped.map(function (k) { return escapeHtml((k.path || k.lang || 'block') + ': ' + k.reason); }).join('; ')
+                + '</span>');
+        }
+        if (parsed.unresolved.length) {
+            recordMessage('AI', '<span style="color:#ffd27a;">[which file?]</span> '
+                + parsed.unresolved.length + ' code block(s) were NOT applied because the target file is unclear: '
+                + parsed.unresolved.map(function (u) { return escapeHtml(u.reason); }).join('; ')
+                + '. Tell me the file for each block, or ask me to label every block with its path '
+                + '(e.g. <code>```perl lib/Comserv/Foo.pm</code>). Nothing was changed.');
+        }
+        if (allSugs.length) {
+            // A suggestion is always applied to the MAIN editor window,
+            // even when chat is detached into its own window.
+            showSuggestions(allSugs);
+            setS((allSugs.length > 1 ? allSugs.length + ' suggestions ready' : 'Suggestion ready')
+                + ' (' + (o.usedModel || 'model') + ')' + (parsed.unresolved.length ? ' — ' + parsed.unresolved.length + ' block(s) need a file name' : ''));
+        } else {
+            setS(parsed.unresolved.length ? 'Code block(s) not applied: file unclear' : 'Replied (no code suggestion)',
+                 !!parsed.unresolved.length);
+        }
+        return parsed;
+    }
 
-        const saveBtn = document.getElementById('save-btn');
-        if (saveBtn) { saveBtn.disabled = true; saveBtn.textContent = 'Saving...'; }
-
-        fetch('/ai2/save_file', {
+    function postJson(url, payload) {
+        return fetch(url, {
             method: 'POST',
+            credentials: 'same-origin',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ path: filePath, content: pendingSuggestion })
-        })
-        .then(function (res) { return res.json(); })
-        .then(function (data) {
-            if (saveBtn) { saveBtn.disabled = false; saveBtn.textContent = 'Save'; }
-            if (data && data.success) {
-                if (saveBtn) { saveBtn.style.display = 'none'; }
-                setStatus('Saved');
-                // Success hook for learning: a good analysis + approved change was applied.
-                // Future: POST to a learning endpoint or log compact record (original prompt + files + outcome)
-                // so future sessions can retrieve "[SUCCESSFUL PIPELINE ANALYSIS]" patterns.
-                // Ties into comserv2-ai-learning-system (DB for app, skills for agent-side).
-                console.log('[AI Editor Success] Approved & saved for', filePath);
-            } else {
-                const msg = 'Save failed: ' + ((data && (data.error || data.detail)) || 'unknown error');
-                setStatus(msg, true);
-            }
-        })
-        .catch(function (err) {
-            if (saveBtn) { saveBtn.disabled = false; saveBtn.textContent = 'Save'; }
-            setStatus('Save error: ' + err.message, true);
+            body: JSON.stringify(payload)
+        }).then(function (res) {
+            return res.json().catch(function () { return {}; }).then(function (d) {
+                d = d || {};
+                d._status = res.status;
+                return d;
+            });
         });
     }
 
+    function saveErrorText(data) {
+        let m = (data && (data.error || data.detail)) || 'unknown error';
+        if (data && data.error === 'Syntax error' && data.detail) m += ': ' + String(data.detail).split('\n')[0];
+        if (data && data.error === 'Forbidden') m += ' (path refused: ' + (data.detail || 'outside the editor root') + ')';
+        return m;
+    }
+
+    // E1: take a COPY of the suggestion first and send the copy. The suggestion
+    // stays pending until the save succeeds, so a failed save can be retried.
+    function approveSuggestion() {
+        const s = selectedSuggestion();
+        if (!s || s.busy) return;
+        if (s.kind === 'edit') { approveEdits([s]); return; }
+        const sug = { path: s.path, code: String(s.code) };
+        refreshGuard(s);
+        const g = s.guard || { elision: [], tls: [], shrink: [] };
+        if (g.elision.length) {
+            renderSuggestions();
+            setStatus('Not saved: the code leaves part of the file out. Ask the AI for the complete file.', true);
+            return;
+        }
+        if ((g.tls.length || g.shrink.length) && !s.armed) {
+            // E4/E7: a risky change needs a deliberate second Approve.
+            s.armed = true;
+            renderSuggestions();
+            setStatus('Warning: ' + guardWarningText(s) + ' Click "Approve anyway" to confirm.', true);
+            return;
+        }
+        const flags = { confirm_shrink: (s.armed && g.shrink.length) ? 1 : 0, ack_insecure_tls: (s.armed && g.tls.length) ? 1 : 0 };
+        const filePath = currentFilePath();
+        const isOpen = samePathLoose(sug.path, filePath);
+        const editor = getEditor();
+        if (isOpen && !editor) {
+            setStatus('Editor not available', true);
+            return;
+        }
+        if (!sug.path) {
+            setStatus('This suggestion has no file path', true);
+            return;
+        }
+        s.busy = true;
+        renderSuggestions();
+        setStatus('Saving ' + sug.path + '...');
+        const saveBtn = document.getElementById('save-btn');
+        if (isOpen && saveBtn) { saveBtn.disabled = true; saveBtn.textContent = 'Saving...'; }
+
+        const decide = isOpen
+            ? Promise.resolve('save')
+            : (s.exists === null
+                ? probeSuggestionTarget(s).then(function () { return s.exists === false ? 'create' : 'save'; })
+                : Promise.resolve(s.exists === false ? 'create' : 'save'));
+
+        decide.then(function (mode) {
+            const payload = { path: sug.path, content: sug.code, ack_insecure_tls: flags.ack_insecure_tls };
+            if (mode !== 'create') payload.confirm_shrink = flags.confirm_shrink;
+            return postJson(mode === 'create' ? '/ai2/create_file' : '/ai2/save_file', payload).then(function (data) {
+                return { mode: mode, data: data };
+            });
+        })
+        .then(function (r) {
+            s.busy = false;
+            if (saveBtn && isOpen) { saveBtn.disabled = false; saveBtn.textContent = 'Save'; }
+            if (r.data && r.data.success) {
+                if (isOpen && editor) {
+                    editor.setValue(sug.code, -1);
+                    editor.clearSelection();
+                    if (window.AI2Wysiwyg && typeof window.AI2Wysiwyg.refreshFromAce === 'function') {
+                        window.AI2Wysiwyg.refreshFromAce();
+                    }
+                    markClean();
+                    if (saveBtn) saveBtn.style.display = 'none';
+                }
+                setStatus((r.mode === 'create' ? 'Created ' : 'Saved ') + sug.path);
+                console.log('[AI Editor Success] Approved &', r.mode, sug.path);
+                removeSuggestion(s);   // only after a successful save
+            } else {
+                const code = r.data && r.data.code;
+                if (code === 'elision' || code === 'shrink' || code === 'insecure_tls') {
+                    // The server's check is the authority: show it and require a deliberate second Approve.
+                    const key = code === 'insecure_tls' ? 'tls' : code;
+                    s.srvGuard = s.srvGuard || {};
+                    s.srvGuard[key] = (r.data.problems && r.data.problems.length) ? r.data.problems : [r.data.detail || code];
+                    refreshGuard(s);
+                    s.armed = key !== 'elision';
+                    renderSuggestions();
+                    setStatus((r.data.detail || 'Not saved') + (key === 'elision' ? '' : ' Click "Approve anyway" to confirm.'), true);
+                    return;
+                }
+                if (r.mode === 'create' && r.data && r.data._status === 409) {
+                    s.exists = true;    // somebody created it meanwhile: next Approve replaces it, visibly
+                    setStatus('Create refused: ' + sug.path + ' already exists. Approve again to replace it, or Reject.', true);
+                } else {
+                    setStatus('Save failed: ' + saveErrorText(r.data), true);
+                }
+                renderSuggestions();
+            }
+        })
+        .catch(function (err) {
+            s.busy = false;
+            if (saveBtn && isOpen) { saveBtn.disabled = false; saveBtn.textContent = 'Save'; }
+            setStatus('Save error: ' + (err && err.message ? err.message : err), true);
+            renderSuggestions();
+        });
+    }
+
+    // E4b: apply one or more SEARCH/REPLACE hunks with POST /ai2/apply_edits.
+    // The server matches every SEARCH exactly once and is all-or-nothing, so a
+    // failure leaves every file as it was and the hunks stay pending.
+    function approveEdits(list) {
+        list = (list || []).filter(Boolean);
+        if (!list.length || list.some(function (x) { return x.busy; })) return;
+        list.forEach(refreshGuard);
+        const cut = list.find(function (x) { return x.guard && x.guard.elision && x.guard.elision.length; });
+        if (cut) {
+            renderSuggestions();
+            setStatus('Not applied: an edit leaves part of the file out. Ask the AI for exact SEARCH/REPLACE hunks.', true);
+            return;
+        }
+        const nm = list.find(function (x) { return x.match && x.match.ok === false; });
+        if (nm) {
+            renderSuggestions();
+            setStatus('Cannot apply ' + nm.path + (nm.hunk ? ' edit ' + nm.hunk : '') + ': ' + nm.match.reason + '. Nothing was changed.', true);
+            return;
+        }
+        const filePath = currentFilePath();
+        const editor = getEditor();
+        if (list.some(function (x) { return samePathLoose(x.path, filePath); }) && _dirty) {
+            setStatus('This file has unsaved changes in the editor. Save them first, then approve the edit.', true);
+            return;
+        }
+        const risky = list.filter(function (x) { return x.guard.tls.length || x.guard.shrink.length; });
+        if (risky.length && !risky.every(function (x) { return x.armed; })) {
+            risky.forEach(function (x) { x.armed = true; });
+            renderSuggestions();
+            setStatus('Warning: ' + guardWarningText(risky[0]) + ' Click "Approve anyway" to confirm.', true);
+            return;
+        }
+        const payload = {
+            edits: list.map(function (x) { return { path: x.path, search: x.search, replace: x.replace }; }),
+            confirm_shrink: risky.some(function (x) { return x.armed && x.guard.shrink.length; }) ? 1 : 0,
+            ack_insecure_tls: risky.some(function (x) { return x.armed && x.guard.tls.length; }) ? 1 : 0
+        };
+        list.forEach(function (x) { x.busy = true; x.serverReason = ''; });
+        renderSuggestions();
+        setStatus('Applying ' + list.length + ' edit' + (list.length > 1 ? 's' : '') + '...');
+        postJson('/ai2/apply_edits', payload).then(function (data) {
+            list.forEach(function (x) { x.busy = false; });
+            if (data && data.success) {
+                const files = data.files || [];
+                files.forEach(function (f) {
+                    if (editor && samePathLoose(f.path, filePath)) reloadOpenFileFromDisk(f.path, editor);
+                });
+                list.forEach(removeSuggestion);   // only after the server applied them
+                setStatus('Applied ' + list.length + ' edit' + (list.length > 1 ? 's' : '') + ' to ' + files.map(function (f) { return f.path; }).join(', '));
+                pendingSuggestions.filter(function (x) {
+                    return files.some(function (f) { return samePathLoose(f.path, x.path); });
+                }).forEach(function (x) {
+                    probeSuggestionTarget(x).then(function () { if (pendingSuggestions.indexOf(x) !== -1) renderSuggestions(); });
+                });
+                return;
+            }
+            const code = data && data.code;
+            const rows = (data && data.hunks) || [];
+            rows.forEach(function (row) {
+                const x = list[(row.index || 0) - 1];
+                if (x && row.ok === false && row.reason) x.serverReason = row.reason;
+            });
+            if (code === 'elision' || code === 'shrink' || code === 'insecure_tls') {
+                const key = code === 'insecure_tls' ? 'tls' : code;
+                list.forEach(function (x) {
+                    if (data.path && !samePathLoose(x.path, data.path)) return;
+                    x.srvGuard = x.srvGuard || {};
+                    x.srvGuard[key] = (data.problems && data.problems.length) ? data.problems : [data.detail || code];
+                    refreshGuard(x);
+                    x.armed = key !== 'elision';
+                });
+                renderSuggestions();
+                setStatus((data.detail || 'Not applied') + (key === 'elision' ? '' : ' Click "Approve anyway" to confirm.'), true);
+                return;
+            }
+            const firstBad = rows.find(function (row) { return row.ok === false; });
+            let why = (data && (data.detail || data.error)) || 'unknown error';
+            if (firstBad && firstBad.reason) why = (firstBad.path || '') + ' (edit ' + firstBad.index + '): ' + firstBad.reason + '. Nothing was changed.';
+            if (data && data.error === 'Syntax error' && data.detail) why = String(data.detail).split('\n').slice(0, 2).join(' ');
+            setStatus('Edit not applied: ' + why, true);
+            list.forEach(function (x) {
+                probeSuggestionTarget(x).then(function () { if (pendingSuggestions.indexOf(x) !== -1) renderSuggestions(); });
+            });
+            renderSuggestions();
+        }).catch(function (err) {
+            list.forEach(function (x) { x.busy = false; });
+            setStatus('Edit error: ' + (err && err.message ? err.message : err), true);
+            renderSuggestions();
+        });
+    }
+
+    function approveAllEdits() {
+        approveEdits(pendingSuggestions.filter(function (x) { return x.kind === 'edit'; }));
+    }
+
+    // The server changed the open file: show what is on disk now.
+    function reloadOpenFileFromDisk(path, editor) {
+        return fetch('/ai2/load_file?path=' + encodeURIComponent(path), { credentials: 'same-origin' })
+            .then(function (res) { return res.json(); })
+            .then(function (d) {
+                if (!d || typeof d.content !== 'string') return;
+                editor.setValue(d.content, -1);
+                editor.clearSelection();
+                if (window.AI2Wysiwyg && typeof window.AI2Wysiwyg.refreshFromAce === 'function') window.AI2Wysiwyg.refreshFromAce();
+                markClean();
+                const saveBtn = document.getElementById('save-btn');
+                if (saveBtn) saveBtn.style.display = 'none';
+            })
+            .catch(function () { /* auto-refresh will pick the change up */ });
+    }
+
     function rejectSuggestion() {
-        clearSuggestion();
-        setStatus('Suggestion rejected');
+        const s = selectedSuggestion();
+        if (!s) { clearSuggestion(); setStatus('Suggestion rejected'); return; }
+        if (s.busy) return;
+        removeSuggestion(s);
+        setStatus('Suggestion rejected: ' + s.path);
     }
 
     // --- Auto-refresh: poll the on-disk file checksum every 4s and reload
@@ -1866,7 +2392,22 @@ function ensureThinkingStyles(doc) {
             applyViewState();
         },
         // Exposed for core.js early preload and external use during AI2 refactor / testing.
-        preloadRelatedPipeline: preloadRelatedPipeline
+        preloadRelatedPipeline: preloadRelatedPipeline,
+        // Test/diagnostic hooks for t/ai2_editor_suggestions.test.js
+        _prompt: {
+            isLongOrStructuredAsk: isLongOrStructuredAsk,
+            promptGaps: promptGaps,
+            looksVague: looksVague,
+            synthesizePrompt: synthesizePrompt
+        },
+        _suggestions: {
+            queueFromReply: queueSuggestionsFromReply,
+            approve: approveSuggestion,
+            reject: rejectSuggestion,
+            approveAll: approveAllEdits,
+            list: function () { return pendingSuggestions.slice(); },
+            select: function (i) { currentSuggestion = i; renderSuggestions(); }
+        }
     };
     window[NS] = window.AI2Chat;
 })();

@@ -1,0 +1,6 @@
+<div id="2026-12-03-cloud-apply-priced" class="cl-entry">
+<h3>2026-12-03 — A site can apply for cloud apps with a price on each</h3>
+<p class="doc-body"><strong>What.</strong> Hosting signup now has a Cloud access section: files $8, calendar $3, contacts $3, talk $15, library $5, per site per month. A checked box is a request. It lands in the CSC approval queue even when the site is not 3d, CSC, or Shanta. Approving one writes the site module row and opens a CSC todo for the steps this app cannot do (tunnel hostname, trusted domain, group, owner app password). It does not create the hostname.</p>
+<p class="doc-body"><strong>Why.</strong> Beemaster needs to apply from their own site and see the cost before CSC does the manual cloud work. Other Comserv add-ons were refused for any site outside the core three, so a Beemaster request would never have appeared.</p>
+<p class="doc-body"><strong>Files.</strong> <code>lib/Comserv/Controller/Membership.pm</code>, <code>lib/Comserv/Controller/Membership/Admin.pm</code>, <code>lib/Comserv/Controller/Admin/SiteModules.pm</code>, <code>root/membership/hosting_signup.tt</code>, <code>root/membership/Addons.tt</code>, <code>root/membership/admin/hosting_account_edit.tt</code>, <code>root/admin/site_modules/approval_queue.tt</code></p>
+</div>
