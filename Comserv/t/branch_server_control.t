@@ -30,8 +30,11 @@ like($cmd, qr/\bdashboard --isolated\b/, 'launch is --isolated, so no attach/ref
 like($cmd, qr/--port 9103\b/, 'launch binds the branch port');
 unlike($cmd, qr/--port 9119\b/, 'branch launch never targets the fleet dashboard port');
 like($cmd, qr{cd '/w/3d/Comserv'}, 'launch cds into the worktree git root');
-like($cmd, qr/\bsetsid nohup '\/usr\/bin\/hermes' dashboard\b/, 'dashboard runs in its own session, so a dev-server Ctrl-C does not kill it');
+like($cmd, qr/\bsetsid nohup '\/usr\/bin\/hermes' dashboard\b/, 'fallback still detaches from a dev-server Ctrl-C');
 like($cmd, qr{< /dev/null}, 'detached dashboard never reads the dev server terminal');
+like($cmd, qr/systemd-run --user --collect --no-block/, 'launch leaves the server cgroup via a user service');
+unlike($cmd, qr/--slice-inherit/, 'launch does not stay in the caller slice');
+unlike($cmd, qr/API_KEY|PASSWORD|SECRET/, 'launch command does not embed secrets');
 
 # --- lock: a second concurrent start is refused immediately ------------------
 my $lock = $Comserv::Util::BranchServerControl::HERMES_LOG_DIR . '/hermes-dash-main.start.lock';
@@ -111,5 +114,43 @@ like($wrong_port->{error}, qr/not the registered port/, 'mismatch names the regi
 my $bad_port = $c->start('main', 'abc');
 ok(!$bad_port->{ok}, 'start refuses a non-numeric port');
 like($bad_port->{error}, qr/invalid port/, 'non-numeric port refusal names the reason');
+
+# Self-restart must not call stop() in this process. That is what killed the
+# handler before start(), and what forced a hop to another branch to see why.
+{
+    package TestSelfRestart;
+    use parent 'Comserv::Util::BranchServerControl';
+    our $stopped = 0;
+    our $queued_unit = '';
+    sub _check_target { return { ok => 1, branch => $_[1], port => int($_[2]) } }
+    sub unit_name { return 'comserv-codeguard-4014.service' }
+    sub _serving_this_port { return 1 }
+    sub _queue_unit_restart {
+        $TestSelfRestart::queued_unit = $_[2];
+        return { ok => 1, queued => 1, log => '/tmp/branch-codeguard.log' };
+    }
+    sub stop { $TestSelfRestart::stopped++; return { ok => 0, error => 'stop must not run' } }
+}
+
+my $self_restart = TestSelfRestart->new->restart('codeguard', 4014);
+is($TestSelfRestart::stopped, 0, 'self-restart does not stop the unit in this process');
+is($TestSelfRestart::queued_unit, 'comserv-codeguard-4014.service', 'self-restart queues the unit restart');
+is($self_restart->{ok}, 1, 'queued self-restart is success');
+is($self_restart->{queued}, 1, 'self-restart tells the page it was queued');
+like($self_restart->{message}, qr/Hermes on this branch stays up/, 'message says Hermes survives');
+
+{
+    package TestOtherOriginRestart;
+    use parent 'Comserv::Util::BranchServerControl';
+    our $stopped = 0;
+    sub _check_target { return { ok => 1, branch => 'codeguard', port => 4014 } }
+    sub unit_name { return 'comserv-codeguard-4014.service' }
+    sub _serving_this_port { return 0 }
+    sub stop { $TestOtherOriginRestart::stopped++; return { ok => 1, cleared => [] } }
+    sub start { return { ok => 1, action => 'start', running => 1 } }
+}
+my $other = TestOtherOriginRestart->new->restart('codeguard', 4014);
+is($TestOtherOriginRestart::stopped, 1, 'a restart from another server still stops then starts');
+is($other->{action}, 'restart', 'cross-origin restart keeps the restart action');
 
 done_testing;

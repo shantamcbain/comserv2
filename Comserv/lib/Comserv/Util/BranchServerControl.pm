@@ -324,8 +324,83 @@ sub stop {
     };
 }
 
+# True when this process is the branch server the click is trying to restart.
+# stop() in that process kills the handler before start() can run.
+sub _serving_this_port {
+    my ($self, $port) = @_;
+    return 0 unless defined $port && $port =~ /\A\d+\z/;
+    my $pids = eval { $self->_server_pids($port) } || [];
+    my %have = map { $_ => 1 } @$pids;
+    return 1 if $have{$$};
+    my $ppid = getppid() || 0;
+    return $ppid && $have{$ppid} ? 1 : 0;
+}
+
+sub _note_branch_log {
+    my ($self, $branch, $line) = @_;
+    return 0 unless defined $branch && $branch =~ /\A[A-Za-z0-9._-]+\z/;
+    my $path = "/tmp/branch-$branch.log";
+    my $ok = eval {
+        open my $fh, '>>', $path or die "open $path: $!";
+        print {$fh} '[' . localtime() . "] $line\n";
+        close $fh or die "close $path: $!";
+        1;
+    };
+    _log('error', "branch log note failed for $branch: $@") if !$ok;
+    return $ok ? 1 : 0;
+}
+
+# Queue systemctl restart in the user manager, not in this process. A click on
+# the server's own Git page used to stop the unit and die before start().
+sub _queue_unit_restart {
+    my ($self, $branch, $unit) = @_;
+    return { ok => 0, error => 'invalid restart target' }
+        unless defined $branch && $branch =~ /\A[A-Za-z0-9._-]+\z/;
+    return { ok => 0, error => 'invalid unit' }
+        unless defined $unit && $unit =~ /\Acomserv-[A-Za-z0-9._-]+\.service\z/;
+    my $delay_unit = "comserv-restart-$branch-$$";
+    my $runtime = '/run/user/' . $<;
+    my $note = "restart queued: systemctl --user restart $unit in 1s"
+        . " (click came from this server). Hermes on this branch stays up."
+        . " If the page does not come back: journalctl --user -u $unit -n 40";
+    $self->_note_branch_log($branch, $note);
+    my $cmd = "XDG_RUNTIME_DIR='$runtime' DBUS_SESSION_BUS_ADDRESS='unix:path=$runtime/bus'"
+        . " systemctl --user stop '$delay_unit.timer' '$delay_unit.service' >/dev/null 2>&1 || true;"
+        . " systemd-run --user --collect --no-block --quiet --on-active=1 --unit='$delay_unit'"
+        . " -- systemctl --user restart '$unit'";
+    my $rc = system('/bin/bash', '-c', $cmd);
+    if (!defined $rc || $rc != 0) {
+        my $exit = defined $rc ? ($rc >> 8) : 127;
+        _log('error', "could not queue restart of $unit (exit $exit)");
+        return { ok => 0, error => "could not queue restart of $unit (exit $exit)" };
+    }
+    return { ok => 1, queued => 1, unit => $unit, log => "/tmp/branch-$branch.log" };
+}
+
 sub restart {
     my ($self, $branch, $port) = @_;
+    my $t = $self->_check_target($branch, $port);
+    return { %$t, action => 'restart' } unless $t->{ok};
+    $branch = $t->{branch};
+    $port   = $t->{port};
+    my $unit = $self->unit_name($branch, $port);
+    if ($unit && $self->_serving_this_port($port)) {
+        my $queued = $self->_queue_unit_restart($branch, $unit);
+        return {
+            ok => $queued->{ok} ? 1 : 0,
+            action => 'restart',
+            branch => $branch,
+            port => $port,
+            unit => $unit,
+            via => 'systemd',
+            queued => $queued->{ok} ? 1 : 0,
+            log => $queued->{log} // "/tmp/branch-$branch.log",
+            message => $queued->{ok}
+                ? "Restart of $branch queued. This page will drop in a second. Hermes on this branch stays up. If the server does not come back, ask this branch's Hermes to read journalctl --user -u $unit and /tmp/branch-$branch.log."
+                : ($queued->{error} // 'could not queue restart'),
+            ($queued->{ok} ? () : (error => $queued->{error} // 'could not queue restart')),
+        };
+    }
     my $stopped = $self->stop($branch, $port);
     return $stopped unless $stopped->{ok};
     my $started = $self->start($branch, $port);
@@ -485,20 +560,42 @@ sub open_or_start_hermes {
 # The exact shell line the console shows. cd + env pinning keep the isolated
 # dashboard in its own worktree; --isolated keeps it off the host backend.
 #
-# setsid gives the dashboard its own session and process group. Without it the
-# dashboard joined the dev server's foreground process group in its terminal
-# (ps: pgid = the comserv_server.pl pid, STAT "Sl+"). The dashboard installs its
-# own SIGINT handler, so the Ctrl-C used to restart a dev server also shut down
-# every Hermes dashboard that server had started; the next Hermes click then had
-# to cold-start it behind the single-process dev server, and the console sat at
-# "(waiting for output…)". nohup alone only covers SIGHUP. stdin is /dev/null
-# so the detached process never holds the terminal.
+# setsid/nohup leave the terminal session only. A dashboard started from a
+# request on a systemd branch server stayed in that unit's cgroup, and
+# systemctl stop killed the whole cgroup — Restart on the git screen also
+# killed Hermes, so a failed restart left no dashboard on that branch to read
+# the log. A transient user service is created by the user manager under
+# app.slice, not inside the comserv unit. --no-block returns at once; scope
+# mode refuses --no-block. Do not copy the Catalyst environment into this
+# command (it carries API keys, and this string is written to the console log).
+# The shell expands PATH/HOME at launch. If the user bus is missing, fall back
+# to the session detach so a hand-started -r server's Ctrl-C still does not
+# kill the dashboard.
 sub hermes_launch_command {
     my ($self, $branch, $cwd, $bin, $hport) = @_;
-    return "cd '$cwd'"
-        . " && env -u HERMES_SESSION_ID -u HERMES_UPDATE_POST_SWAP -u HERMES_UPDATE_REEXEC"
+    my $log = "$HERMES_LOG_DIR/hermes-dash-$branch.log";
+    my $unit = "hermes-dash-$branch";
+    my $runtime = '/run/user/' . $<;
+    my $fallback = "env -u HERMES_SESSION_ID -u HERMES_UPDATE_POST_SWAP -u HERMES_UPDATE_REEXEC"
         . " TERMINAL_CWD='$cwd' setsid nohup '$bin' dashboard --isolated --host 0.0.0.0"
-        . " --port $hport --no-open --skip-build < /dev/null >> '$HERMES_LOG_DIR/hermes-dash-$branch.log' 2>&1 &";
+        . " --port $hport --no-open --skip-build < /dev/null >> '$log' 2>&1";
+    return "cd '$cwd' && if [ -S '$runtime/bus' ] && command -v systemd-run >/dev/null 2>&1; then"
+        . " XDG_RUNTIME_DIR='$runtime' DBUS_SESSION_BUS_ADDRESS='unix:path=$runtime/bus'"
+        . " systemctl --user reset-failed '$unit.service' >/dev/null 2>&1 || true;"
+        . " systemd-run --user --collect --no-block --quiet"
+        . " --unit='$unit'"
+        . " -p Description='Hermes dashboard for $branch'"
+        . " -p WorkingDirectory='$cwd'"
+        . " -p StandardOutput=append:$log"
+        . " -p StandardError=append:$log"
+        . ' --setenv=PATH="$PATH"'
+        . ' --setenv=HOME="$HOME"'
+        . ' --setenv=USER="${USER:-shanta}"'
+        . ' --setenv=LANG="${LANG:-C.UTF-8}"'
+        . ' --setenv=SHELL="${SHELL:-/bin/bash}"'
+        . " --setenv=TERMINAL_CWD='$cwd'"
+        . " -- /bin/bash -c \"exec setsid '$bin' dashboard --isolated --host 0.0.0.0 --port $hport --no-open --skip-build\";"
+        . " else $fallback & fi";
 }
 
 sub _write_log_header {

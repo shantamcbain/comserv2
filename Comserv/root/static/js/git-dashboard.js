@@ -302,6 +302,9 @@
                 if (!res || res.ok == 0) {
                     throw new Error((res && res.error) || (action + ' failed'));
                 }
+                if (res.queued && res.message) {
+                    window.alert(res.message);
+                }
                 return res;
             }).catch(function (err) {
                 window.alert(action + ' ' + branch + ': ' + err.message);
