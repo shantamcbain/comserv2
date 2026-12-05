@@ -1,4 +1,4 @@
-[% PageVersion = '3d/printer_control.tt,v 0.02 2026/09/24 shanta Exp shanta' %]
+[% PageVersion = '3d/printer_control.tt,v 0.05 2026/12/04 shanta Exp shanta' %]
 [% IF c.session.debug_mode == 1 %][% PageVersion %][% END %]
 
 <div class="app-container">
@@ -14,6 +14,82 @@
   <p class="app-flash-success">[% c.flash.success_msg | html %]</p>
   [% END %]
 
+  <div id="print-setup" class="app-section">
+    <h2>Pick a file. This also sets the printer.</h2>
+    <p>Choose the file in the list. Set each colour and the ACE slot that has that spool. Bed leveling, resonance, and flow go with the file. Nothing starts until you tick the box.</p>
+    <form method="post" action="/3d/printer_lan/command" id="print-setup-form" class="app-form">
+      <input type="hidden" name="printer_id" value="[% printer.id %]">
+      <input type="hidden" name="cmd" value="start_print">
+      <input type="hidden" name="path" value="[% state.file_path | html %]">
+      <input type="hidden" name="storage" value="[% state.file_storage | html %]">
+      <input type="hidden" name="use_ams" value="1">
+      <input type="hidden" name="file_source" id="ps-source" value="existing">
+      <input type="hidden" name="library_file" id="ps-libfile" value="">
+      <input type="hidden" name="job_id" id="ps-job" value="">
+      <input type="hidden" name="model_id" id="ps-model" value="">
+      <p><label for="ps-files">Files on this printer ([% state.file_from %]-[% state.file_to %] of [% state.file_total %] on this page). The job file is added at the top when this page was opened from a queue job.</label></p>
+      <select id="ps-files" name="filename" size="12" required style="width:100%;max-width:46em;">
+        [% FOREACH f IN state.file_rows %]
+        [% UNLESS f.is_dir %]
+        <option value="[% f.name | html %]">[% f.name | html %]</option>
+        [% END %]
+        [% END %]
+      </select>
+      <div id="ps-library"></div>
+      <div id="ps-colours">
+        <p>Set the colour, then pick the slot. Leave a row on not used to keep the colour already in the file. These colours are sent with the file. They do not rewrite the ACE slot list.</p>
+        <table class="data-table">
+          <tr><th>Colour</th><th>ACE slot</th></tr>
+          [% FOREACH n IN [0, 1, 2, 3] %]
+          <tr>
+            <td>
+              <input type="color" name="paint_color_[% n %]" value="#ffffff">
+              <select class="ps-filament" data-row="[% n %]">
+                <option value="">or pick a spool</option>
+                [% FOREACH f IN state.filaments %]
+                <option value="[% f.id %]" data-type="[% f.type | html %]" data-color="[% f.color | html %]">[% f.name | html %] [% f.color | html %]</option>
+                [% END %]
+              </select>
+              <input type="hidden" name="paint_index_[% n %]" value="[% n %]">
+              <input type="hidden" name="material_type_[% n %]" value="PLA">
+              <input type="hidden" name="ams_color_[% n %]" value="">
+              <span id="ps-grams-[% n %]"></span>
+            </td>
+            <td>
+              <select name="ams_slot_[% n %]">
+                <option value="">not used</option>
+                <option value="0">Slot 1</option>
+                <option value="1">Slot 2</option>
+                <option value="2">Slot 3</option>
+                <option value="3">Slot 4</option>
+              </select>
+              <span class="ps-warn"></span>
+            </td>
+          </tr>
+          [% END %]
+        </table>
+      </div>
+      <p>ACE loaded now:
+        [% IF state.ace_slots.size %]
+        [% FOREACH s IN state.ace_slots %]
+        Slot [% s.index %] [% s.type | html %] [% s.color_hex || s.color | html %].
+        [% END %]
+        [% ELSE %]
+        ACE slots were not read. You can still set the colours above and pick a slot.
+        [% END %]
+      </p>
+      <p>
+        <label><input type="checkbox" name="auto_leveling" value="1" checked> Bed leveling</label>
+        <label><input type="checkbox" name="vibration_compensation" value="1" checked> Resonance compensation</label>
+        <label><input type="checkbox" name="flow_calibration" value="1" checked> Flow calibration</label>
+        <label><input type="checkbox" name="timelapse" value="1"> Time-lapse</label>
+      </p>
+      <p><label><input type="checkbox" name="confirm_start" value="1" required> I checked the file and the colours. Start this file.</label></p>
+      <button type="submit" class="btn">Start print</button>
+    </form>
+    <p id="ps-status"></p>
+  </div>
+
   <p>
     <a href="/3d/printers">Printer farm</a>
     |
@@ -24,7 +100,7 @@
   <div class="content-container">
     <div class="app-section">
       <h2>Camera</h2>
-      <p>The picture below is the live stream. It does not start until you click Show in page, so opening this screen does not steal the camera. One viewer only — close VLC or another tab first. If the box stays black, press Start camera, then Show in page again.</p>
+      <p>The picture below is relayed by this app. The browser does not open the printer address. Click Show in page. One viewer only — close VLC first. Release camera frees the connection.</p>
       <div data-printer-flv data-flv-url="http://[% lan_host | html %]:18088/flv">
         <video controls muted playsinline></video>
         <p>
@@ -123,7 +199,7 @@
           <td>Start a file already on the printer</td>
           <td>Yes</td>
           <td>Send dialog: leveling, AI, color</td>
-          <td>Filename only. No leveling, AI, or color dialog.</td>
+          <td>The form at the top. File, leveling, and colours. Nothing starts until the box is ticked.</td>
         </tr>
         <tr>
           <td>Auto level</td>
@@ -141,7 +217,7 @@
           <td>Filament color and type</td>
           <td>Yes, when idle. RFID spools are fixed. Third-party rolls are set here.</td>
           <td>Asked at send. Maps colors onto the slots.</td>
-          <td>Read only. Color cannot be edited during a print. A slot write is not sent from here.</td>
+          <td>Set on the start form at the top. That sends the colours with the file. This page does not rewrite the ACE slot list.</td>
         </tr>
         <tr>
           <td>Nozzle and bed temperature</td>
@@ -187,7 +263,7 @@
         <tr>
           <td>[% s.index | html %]</td>
           <td>[% s.type || '—' | html %]</td>
-          <td>[% IF s.color.defined %][% s.color | html %][% ELSE %]—[% END %]</td>
+          <td>[% IF s.color_hex %][% s.color_hex | html %][% ELSIF s.color.defined %][% s.color | html %][% ELSE %]—[% END %]</td>
           <td>[% IF s.pct.defined %][% s.pct | html %][% ELSE %]—[% END %]</td>
         </tr>
         [% END %]
@@ -199,7 +275,7 @@
     </div>
 
     <div class="app-section">
-      <details>
+      <details open>
       <summary><h2>Files on the printer</h2></summary>
       <p>Open this only when you need a file. Search, then use Back and Next. Twenty names at a time.</p>
       <p>

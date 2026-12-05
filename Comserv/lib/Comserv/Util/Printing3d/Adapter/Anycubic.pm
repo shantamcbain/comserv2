@@ -258,6 +258,30 @@ sub fetch_state {
     $out->{print_time_min} = $proj->{print_time};
     $out->{remain_time_min}= $proj->{remain_time};
     $out->{pause}          = $proj->{pause};
+    # supplies_usage is millimetres extruded for one file, not grams.
+    # After the job finishes, the live project is often empty and the
+    # number lives on last_project, else the print report. The filename
+    # must come from that same block — a later complete step must not
+    # treat another file's usage as this job.
+    my $print_report = $reports->{by_type}{print} || {};
+    my ($usage_mm, $usage_file, $usage_source);
+    for my $try (
+        [ $proj,                 'project' ],
+        [ $info->{last_project}, 'last_project' ],
+        [ $print_report,         'print' ],
+    ) {
+        my ($mm, $file) = _supplies_from($try->[0]);
+        next unless defined $mm;
+        $usage_mm     = $mm;
+        $usage_file   = defined $file ? $file : '';
+        $usage_source = $try->[1];
+        last;
+    }
+    if (defined $usage_mm) {
+        $out->{supplies_usage_mm}     = $usage_mm;
+        $out->{supplies_usage_file}   = $usage_file;
+        $out->{supplies_usage_source} = $usage_source;
+    }
     $out->{nozzle_temp}    = _first_defined($temp->{curr_nozzle_temp}, $info->{temp}{curr_nozzle_temp});
     $out->{bed_temp}       = _first_defined($temp->{curr_hotbed_temp}, $info->{temp}{curr_hotbed_temp});
     $out->{target_nozzle}  = _first_defined($temp->{target_nozzle_temp}, $info->{temp}{target_nozzle_temp});
@@ -267,6 +291,10 @@ sub fetch_state {
     $self->logging->log_with_details($c, 'info', __FILE__, __LINE__, 'fetch_state',
         "host=$out->{host} mqtt_ok=$out->{mqtt_ok} state=" . ($out->{print_state} || '')
         . " progress=" . ($out->{progress} eq '' ? '-' : $out->{progress})
+        . " supplies_mm=" . (defined $out->{supplies_usage_mm} ? $out->{supplies_usage_mm} : '-')
+        . " supplies_file=" . ((defined $out->{supplies_usage_file} && $out->{supplies_usage_file} ne '')
+            ? $out->{supplies_usage_file} : '-')
+        . " supplies_src=" . ($out->{supplies_usage_source} || '-')
         . " ace=" . ($out->{ace_ok} ? 1 : 0)
         . " files=" . scalar(@{ $out->{local_files} || [] }));
     return $out;
@@ -393,7 +421,27 @@ sub send_command {
         };
     }
 
-    my $reports = $self->_mqtt_roundtrip($c, $hs, [$payload], 4);
+    my $wait = ($cmd eq 'camera_start' || $cmd eq 'camera_stop') ? 6 : 4;
+    my $reports = $self->_mqtt_roundtrip($c, $hs, [$payload], $wait);
+    if ($cmd eq 'camera_start' || $cmd eq 'camera_stop') {
+        # A failed roundtrip has no video report. Do not turn that into
+        # "did not answer" — the MQTT error (busy/connect) is the answer.
+        unless ($reports->{ok}) {
+            my $mqtt_err = $reports->{error} || 'Camera command failed';
+            $self->logging->log_with_details($c, 'error', __FILE__, __LINE__, 'send_command',
+                "cmd=$cmd mqtt_ok=0 err=$mqtt_err");
+            return { ok => 0, error => $mqtt_err, cmd => $cmd };
+        }
+        my $video = $reports->{by_type}{video} || {};
+        my $state = $video->{state} || '';
+        my $code  = defined $video->{code} ? $video->{code} : '';
+        my $err = _camera_refused($cmd, $state, $code, $reports->{empty});
+        if ($err) {
+            $self->logging->log_with_details($c, 'error', __FILE__, __LINE__, 'send_command',
+                "cmd=$cmd state=$state code=$code");
+            return { ok => 0, error => $err, cmd => $cmd };
+        }
+    }
     $self->logging->log_with_details($c, $reports->{ok} ? 'info' : 'error', __FILE__, __LINE__,
         'send_command', "cmd=$cmd mqtt_ok=" . ($reports->{ok} ? 1 : 0)
         . ($reports->{error} ? " err=$reports->{error}" : ''));
@@ -416,6 +464,19 @@ sub _mqtt_busy_error {
     my $detail = defined $raw ? $raw : '';
     $detail =~ s/\s+$//;
     return $detail ? "$hint (printer said: $detail)" : $hint;
+}
+
+# The printer's video report is the camera result. MQTT connect alone is not.
+# 11401 is Anycubic's own code: the camera is not connected.
+sub _camera_refused {
+    my ($cmd, $state, $code, $empty) = @_;
+    return 'The printer did not answer the camera command. Close Anycubic Slicer or the phone app if it is connected, then try again.'
+        if $empty || $state eq '';
+    return '' if $cmd eq 'camera_stop' && ($state eq 'pushStopped' || $code eq '200' || $code eq 200);
+    return '' if $cmd eq 'camera_start' && $state =~ /\A(initSuccess|joinSuccess|pushStarted)\z/;
+    return 'The printer says the camera is not connected (11401). Reseat the camera cable, then press Start camera again.'
+        if $code eq '11401' || $code eq 11401;
+    return "The printer refused the camera (state=$state, code=$code).";
 }
 
 # ams_settings: map each model paint colour onto a physical ACE slot, the way
@@ -924,7 +985,7 @@ sub _mqtt_roundtrip {
         elsif (defined $obj->{data}) {
             $by_type{$mt} = $obj->{data} if $mt;
         }
-        elsif ($mt eq 'print' || $mt eq 'info') {
+        elsif ($mt eq 'print' || $mt eq 'info' || $mt eq 'video') {
             $by_type{$mt} ||= $obj;
         }
         my $ready = 1;
@@ -946,7 +1007,7 @@ sub _mqtt_roundtrip {
     unless (keys %by_type) {
         return { ok => 1, by_type => {}, error => undef, empty => 1 };
     }
-    return { ok => 1, by_type => \%by_type };
+    return { ok => 1, by_type => \%by_type, empty => 0 };
 }
 
 sub _decrypt_ctrl {
@@ -1154,6 +1215,36 @@ sub _safe_path {
     $p =~ s{/+}{/}g;
     $p = '/' if $p eq '';
     return $p;
+}
+
+# Millimetres and the filename from the same hash. A nested project is a
+# different block: do not borrow its name when the number came from the parent.
+sub _supplies_from {
+    my ($block) = @_;
+    return unless ref $block eq 'HASH';
+    for my $src ($block, (ref $block->{project} eq 'HASH' ? $block->{project} : ())) {
+        my $n = $src->{supplies_usage};
+        next unless defined $n && $n =~ /^\d+(?:\.\d+)?$/ && $n > 0;
+        return (0 + $n, _usage_filename($src));
+    }
+    return;
+}
+
+# Basename only. Empty string when this block has no filename — never invent one.
+sub _usage_filename {
+    my ($src) = @_;
+    return '' unless ref $src eq 'HASH';
+    for my $key (qw(filename file_name display_filename)) {
+        my $v = $src->{$key};
+        next unless defined $v && !ref $v;
+        $v =~ s/^\s+|\s+$//g;
+        next if $v eq '';
+        $v =~ s{\\}{/}g;
+        $v =~ s{.*/}{};
+        $v =~ s/^\s+|\s+$//g;
+        return $v if $v ne '' && $v ne '.' && $v ne '..';
+    }
+    return '';
 }
 
 sub _first_defined {

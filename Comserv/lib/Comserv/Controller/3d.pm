@@ -1581,10 +1581,12 @@ sub queue :Path('/3d/queue') :Args(0) {
                     $lan_host = $1 if $pn =~ /\[LAN_HOST:([0-9.]+)\]/;
                 }
                 my $lan_print_time_min;
+                my $printer_state;
                 if ($lan_host) {
                     require Comserv::Util::Printing3d::Adapter::Anycubic;
                     my $adapter = Comserv::Util::Printing3d::Adapter::Anycubic->new;
                     my $st = eval { $adapter->fetch_state($c, $lan_host, 18910) };
+                    $printer_state = $st if $st && ref $st eq 'HASH';
                     if ($st && $st->{ok} && defined $st->{print_time_min}
                         && $st->{print_time_min} !~ /^\\s*$/) {
                         $lan_print_time_min = 0 + $st->{print_time_min};
@@ -1627,8 +1629,8 @@ sub queue :Path('/3d/queue') :Args(0) {
                 } || [];
                 $saved_issues = [] if $@ || ref $saved_issues ne 'ARRAY';
 
-                # A verified popup wins over the stored plan and over the printer's
-                # own elapsed time. The user is confirming or correcting both.
+                # A verified popup can correct a stored plan. Printer filament length
+                # wins only when its filename matches this job.
                 if ($c->req->params->{plan_verified}) {
                     my $posted = eval {
                         require JSON;
@@ -1664,7 +1666,6 @@ sub queue :Path('/3d/queue') :Args(0) {
                         }
                         if (@verified) {
                             $saved_issues = \@verified;
-                            $lan_print_time_min = undef;
                             $self->logging->log_with_details($c, 'info', __FILE__, __LINE__, 'queue',
                                 "complete job=$job_id using verified popup (" . scalar(@verified) . ' filaments)');
                         }
@@ -1679,6 +1680,86 @@ sub queue :Path('/3d/queue') :Args(0) {
                     $self->logging->log_with_details($c, 'info', __FILE__, __LINE__, 'queue',
                         "complete job=$job_id grams from send plan: $grams_used ("
                         . scalar(@$saved_issues) . ' filaments)');
+                }
+
+                my $copies = $c->req->params->{quantity};
+                $copies = $job->quantity unless defined $copies && $copies =~ /^\d+$/ && $copies > 0;
+                $copies = 1 if !$copies || $copies < 1;
+                my $printer_mm = $printer_state ? $printer_state->{supplies_usage_mm} : undef;
+                my $printer_each = eval {
+                    Comserv::Util::Printing3d->new->grams_from_mm($printer_mm, $job->filament_type)
+                };
+                if ($@) {
+                    $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__, 'queue',
+                        "complete job=$job_id printer grams failed: $@");
+                }
+                # Stranger lengths (last_project / an earlier print report) must not
+                # override this job's plan or be copied onto the model.
+                my $printer_usage_matched = 0;
+                if ($printer_each) {
+                    $printer_usage_matched = eval {
+                        Comserv::Util::Printing3d->new->printer_usage_matches_job(
+                            $c, $job, $printer_state->{supplies_usage_file})
+                    } ? 1 : 0;
+                    if ($@ || !$printer_usage_matched) {
+                        $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__, 'queue',
+                            "complete job=$job_id printer mm ignored supplies_usage_source="
+                            . ($printer_state->{supplies_usage_source} // '')
+                            . ' supplies_usage_file=' . ($printer_state->{supplies_usage_file} // '')
+                            . " printer_mm=$printer_mm"
+                            . ($@ ? " error=$@" : ''));
+                        $printer_each = undef;
+                        $printer_usage_matched = 0;
+                    }
+                }
+                if ($printer_each) {
+                    my $printer_grams = sprintf('%.3f', $printer_each * $copies);
+                    $job->update({ quantity => $copies });
+                    if (@$saved_issues > 1) {
+                        $grams_used = 0;
+                        $grams_used += $_->{grams_used} for @$saved_issues;
+                        $grams_used = sprintf('%.3f', $grams_used);
+                        $self->logging->log_with_details($c, 'info', __FILE__, __LINE__, 'queue',
+                            "complete job=$job_id printer mm not applied to split because "
+                            . scalar(@$saved_issues)
+                            . " filaments are already verified (printer_mm=$printer_mm printer_grams=$printer_grams kept_total=$grams_used)");
+                    }
+                    elsif (@$saved_issues == 1 && $saved_issues->[0]{filament_item}) {
+                        $grams_used = $printer_grams;
+                        $saved_issues->[0]{grams_used} = $grams_used;
+                        $saved_issues->[0]{source} = 'printer';
+                        $self->logging->log_with_details($c, 'info', __FILE__, __LINE__, 'queue',
+                            "complete job=$job_id printer mm=$printer_mm each_g=$printer_each copies=$copies grams=$grams_used");
+                    }
+                    else {
+                        $grams_used = $printer_grams;
+                        my $fil = eval { $job->filament_item };
+                        if ($@) {
+                            $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__, 'queue',
+                                "complete job=$job_id filament_item lookup failed: $@");
+                        }
+                        elsif ($fil) {
+                            $saved_issues = [{
+                                filament_item_id => $fil->id,
+                                filament_item    => $fil,
+                                grams_used       => $grams_used,
+                                material_name    => $fil->name || $fil->sku || 'Unknown',
+                                sequence         => 1,
+                                unit_cost        => $fil->unit_cost,
+                                source           => 'printer',
+                            }];
+                            $self->logging->log_with_details($c, 'info', __FILE__, __LINE__, 'queue',
+                                "complete job=$job_id printer mm=$printer_mm each_g=$printer_each copies=$copies grams=$grams_used");
+                        }
+                        else {
+                            $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__, 'queue',
+                                "complete job=$job_id printer grams=$grams_used have no spool yet");
+                        }
+                    }
+                }
+                else {
+                    $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__, 'queue',
+                        "complete job=$job_id printer supplies_usage empty; using stored plan or file weight");
                 }
 
                 my $print_hours;
@@ -1700,6 +1781,14 @@ sub queue :Path('/3d/queue') :Args(0) {
                         $print_hours = undef if defined $print_hours && $print_hours !~ /^\d+\.?\d*$/;
                     }
                 }
+                if ((!defined $print_hours || $print_hours <= 0) && $job->model_id) {
+                    my $timed = eval { $job->model };
+                    if ($timed && $timed->print_time_hours && $timed->print_time_hours > 0) {
+                        $print_hours = $timed->print_time_hours;
+                        $self->logging->log_with_details($c, 'info', __FILE__, __LINE__, 'queue',
+                            "complete job=$job_id hours from measured model print_time_hours=$print_hours");
+                    }
+                }
 
                 # Prefer sliced-file grams over STL weight. STL volume is one material.
                 if (!$grams_used) {
@@ -1718,6 +1807,36 @@ sub queue :Path('/3d/queue') :Args(0) {
                         $grams_used = $model->stl_weight_g;
                         $self->logging->log_with_details($c, 'info', __FILE__, __LINE__, 'queue',
                             "complete job=$job_id auto-fill grams from model stl_weight_g=$grams_used");
+                    }
+                }
+
+                if (!@$saved_issues && $grams_used) {
+                    my $spool = eval {
+                        Comserv::Util::Printing3d->new->spool_for_job($schema, $sitename, $job)
+                    };
+                    if ($@) {
+                        $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__, 'queue',
+                            "complete job=$job_id spool match failed: $@");
+                    }
+                    if ($spool) {
+                        $job->filament_item_id($spool->id);
+                        $saved_issues = [{
+                            filament_item_id => $spool->id,
+                            filament_item    => $spool,
+                            grams_used       => $grams_used,
+                            material_name    => $spool->name || $spool->sku || 'Unknown',
+                            sequence         => 1,
+                            unit_cost        => $spool->unit_cost,
+                            source           => 'color_match',
+                        }];
+                        $self->logging->log_with_details($c, 'info', __FILE__, __LINE__, 'queue',
+                            "complete job=$job_id matched spool " . $spool->id
+                            . " (" . ($spool->name || '') . ") for $grams_used g");
+                    }
+                    else {
+                        $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__, 'queue',
+                            "complete job=$job_id has $grams_used g but no spool (color="
+                            . ($job->filament_color || '') . " type=" . ($job->filament_type || '') . ")");
                     }
                 }
 
@@ -1770,11 +1889,22 @@ sub queue :Path('/3d/queue') :Args(0) {
                 $total_cost = ($filament_cost || 0) + ($printer_cost || 0) + ($elec_cost || 0);
                 $total_cost = undef unless $total_cost;
 
+                eval {
+                    Comserv::Util::Printing3d->new->record_measured_print($c, $job,
+                        grams => ($printer_usage_matched ? $grams_used : undef),
+                        hours => $print_hours);
+                };
+                if ($@) {
+                    $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__, 'queue',
+                        "complete job=$job_id record_measured_print failed: $@");
+                }
+
                 $job->update({
                     status            => 'completed',
                     completed_at      => _now(),
                     print_hours       => $print_hours,
                     filament_quantity => $grams_used,
+                    filament_item_id  => ($job->filament_item_id || undef),
                     filament_cost     => $filament_cost,
                     printer_cost      => $printer_cost,
                     electricity_cost  => $elec_cost,

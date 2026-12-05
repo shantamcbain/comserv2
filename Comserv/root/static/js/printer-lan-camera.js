@@ -1,16 +1,8 @@
-// Printer LAN camera: play the printer HTTP-FLV inside the page video box.
-// Does not connect until the user clicks. The printer allows one viewer.
+// Printer LAN camera. The browser cannot open the printer address, so this
+// asks the app to relay a picture and shows that picture in the page.
 (function () {
   function setStatus(el, text) {
     if (el) el.textContent = text;
-  }
-
-  function destroy(player) {
-    if (!player) return;
-    try { player.pause(); } catch (e) {}
-    try { player.unload(); } catch (e) {}
-    try { player.detachMediaElement(); } catch (e) {}
-    try { player.destroy(); } catch (e) {}
   }
 
   function boot() {
@@ -20,43 +12,67 @@
     var play = box.querySelector('[data-printer-flv-play]');
     var stop = box.querySelector('[data-printer-flv-stop]');
     var status = box.querySelector('[data-printer-flv-status]');
-    var url = box.getAttribute('data-flv-url');
-    var player = null;
+    var printerInput = document.querySelector('input[name="printer_id"]');
+    var printerId = printerInput ? printerInput.value : '';
+    var timer = null;
+    var img = document.createElement('img');
+    img.alt = 'Printer camera';
+    img.width = 640;
+    if (video) video.hidden = true;
+    box.insertBefore(img, box.firstChild);
 
-    if (!play || !video || !url) return;
+    if (!play || !printerId) return;
+
+    function frameUrl() {
+      return '/3d/printer_lan/camera_frame?printer_id=' + encodeURIComponent(printerId) + '&t=' + Date.now();
+    }
 
     play.addEventListener('click', function () {
-      if (!window.flvjs || !window.flvjs.isSupported()) {
-        setStatus(status, 'This browser cannot play the stream in the page. Use VLC on the URL below.');
-        return;
-      }
-      destroy(player);
-      player = window.flvjs.createPlayer({
-        type: 'flv',
-        isLive: true,
-        url: url
-      }, {
-        enableStashBuffer: false,
-        stashInitialSize: 128
+      setStatus(status, 'Starting camera...');
+      fetch('/3d/printer_lan/camera_preview', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: 'printer_id=' + encodeURIComponent(printerId)
+      }).then(function (res) {
+        return res.json();
+      }).then(function (data) {
+        if (!data || !data.ok) {
+          setStatus(status, (data && data.error) || 'Camera did not start');
+          return;
+        }
+        if (timer) clearInterval(timer);
+        function pull() {
+          fetch(frameUrl(), { credentials: 'same-origin', cache: 'no-store' }).then(function (res) {
+            if (!res || res.status !== 200) return;
+            return res.blob();
+          }).then(function (blob) {
+            if (!blob || !blob.size) return;
+            var next = URL.createObjectURL(blob);
+            var prev = img.src;
+            img.src = next;
+            if (prev && prev.indexOf('blob:') === 0) URL.revokeObjectURL(prev);
+          }).catch(function () {});
+        }
+        pull();
+        timer = setInterval(pull, 100);
+        setStatus(status, 'Showing the picture through this app.');
+      }).catch(function () {
+        setStatus(status, 'Could not start the camera preview.');
       });
-      player.attachMediaElement(video);
-      player.on(window.flvjs.Events.ERROR, function () {
-        setStatus(status, 'No picture. Press Start camera, close any other viewer, then Show in page again.');
-      });
-      player.load();
-      var started = player.play();
-      if (started && typeof started.catch === 'function') {
-        started.catch(function () {
-          setStatus(status, 'Playback was blocked. Click Show in page again.');
-        });
-      }
-      setStatus(status, 'Playing. This uses the printer’s one camera connection. Close VLC first.');
     });
 
     if (stop) {
       stop.addEventListener('click', function () {
-        destroy(player);
-        player = null;
+        if (timer) clearInterval(timer);
+        timer = null;
+        img.removeAttribute('src');
+        fetch('/3d/printer_lan/camera_preview_stop', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          body: 'printer_id=' + encodeURIComponent(printerId)
+        }).catch(function () {});
         setStatus(status, 'Stopped. The camera connection is free.');
       });
     }

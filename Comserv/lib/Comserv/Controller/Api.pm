@@ -870,6 +870,50 @@ sub api_inventory_locations :Path('inventory/locations') :Args(0) {
     return $c->controller('Inventory')->api_locations($c);
 }
 
+# GET  /api/app/consignment/count?location_id=N
+# POST /api/app/consignment/count  {location_id, count_id, counts:{colour:n}, confirm, apply}
+# The colours are the container's, not whatever a photo reader saw.
+sub api_app_consignment_count :Path('app/consignment/count') :Args(0) {
+    my ($self, $c) = @_;
+    my $site = $self->_api_inventory_session_gate($c) or return;
+    require Comserv::Util::ConsignmentCountRun;
+    my $run = Comserv::Util::ConsignmentCountRun->new(
+        root => eval { $c->path_to->stringify } || '.',
+    );
+    my $method = uc($c->req->method || '');
+    if ($method eq 'GET') {
+        my $r = $run->sheet_for_location($c,
+            sitename => $site, location_id => scalar $c->req->param('location_id'));
+        unless ($r->{ok}) {
+            $self->logging->log_with_details($c, 'info', __FILE__, __LINE__,
+                'api_app_consignment_count', $r->{error} || 'no sheet');
+            return $self->_json_error($c, 404, $r->{error} || 'Not a consignment container', 'not_consignment');
+        }
+        delete $r->{ok};
+        return $self->_json_ok($c, $r);
+    }
+    unless ($method eq 'POST') {
+        return $self->_json_error($c, 405, 'GET or POST required', 'method_not_allowed');
+    }
+    my $p = $self->_api_read_json($c);
+    $p = {} unless ref $p eq 'HASH';
+    my $r = $run->save_app_counts($c,
+        sitename    => $site,
+        location_id => $p->{location_id},
+        count_id    => $p->{count_id},
+        counts      => $p->{counts},
+        apply       => $p->{apply} ? 1 : 0,
+        confirm     => $p->{confirm} ? 1 : 0,
+    );
+    unless ($r->{ok}) {
+        $self->logging->log_with_details($c, 'info', __FILE__, __LINE__,
+            'api_app_consignment_count', $r->{error} || 'rejected');
+        return $self->_json_error($c, 400, $r->{error} || 'Could not save the count', 'count_rejected');
+    }
+    delete $r->{ok};
+    return $self->_json_ok($c, $r);
+}
+
 sub api_inventory_po_create :Path('inventory/po/create') :Args(0) {
     my ($self, $c) = @_;
     $self->_api_authenticate_inventory($c);

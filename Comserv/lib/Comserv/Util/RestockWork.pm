@@ -150,6 +150,8 @@ sub queue_prints {
         my $job = $schema->resultset('Printing3dJob')->create({
             sitename            => $a{sitename},
             model_id            => undef,
+            source_type         => 'consignment',
+            source_item_id      => $a{item_id},
             consignment_id      => $a{consignment_id},
             consignment_line_id => undef,
             item_name           => $a{item_name},
@@ -212,6 +214,7 @@ sub replenish {
         @jobs = @{ $self->queue_prints($c, $schema,
             wants          => \@wants,
             sitename       => $a{sitename},
+            item_id        => $item->id,
             item_name      => $item->name,
             consignment_id => $a{consignment_id},
             notes          => $a{notes},

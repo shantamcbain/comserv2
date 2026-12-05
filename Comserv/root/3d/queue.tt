@@ -1,4 +1,4 @@
-[% PageVersion = '3d/queue.tt,v 1.01 2026/08/31 shanta Exp shanta' %]
+[% PageVersion = '3d/queue.tt,v 1.03 2026/12/04 shanta Exp shanta ' %]
 [% IF c.session.debug_mode == 1 %][% PageVersion %][% END %]
 
 <style>
@@ -171,11 +171,7 @@
                             </span>
                         [% END %]
                         <br>
-                        <a href="/3d/printer_lan/control?printer_id=[% job.printer_id %]" target="_blank" style="font-size:0.75em;color:var(--accent-color,#007bff);">Control Printer</a>
-                        [% IF ps && ps.ok && ps.print_state == 'free' %]
-                        <button type="button" onclick="showPrinterFiles([% job.printer_id %], '[% job.printer_name | html %]', '[% job.model_name | html %]', '[% job.item_sku | html %]', [% job.model_id || 0 %], '[% job.item_name | html %]')" style="font-size:0.75em;margin-left:0.3em;background:#28a745;color:white;border:none;border-radius:4px;padding:0.25em 0.6em;font-weight:bold;cursor:pointer;" title="Printer is really idle — start the assigned job on it (pick the file in the popup)">▶ Start Print</button>
-                        [% END %]
-                        <button type="button" onclick="showPrinterFiles([% job.printer_id %], '[% job.printer_name | html %]', '[% job.model_name | html %]', '[% job.item_sku | html %]', [% job.model_id || 0 %], '[% job.item_name | html %]')" style="font-size:0.7em;margin-left:0.3em;">Files on Printer (popup)</button>
+                        <a href="/3d/printer_lan/control?printer_id=[% job.printer_id %]&amp;job_id=[% job.id %]&amp;model_id=[% job.model_id || 0 %]#print-setup" style="font-size:0.75em;margin-left:0.3em;background:#28a745;color:white;border-radius:4px;padding:0.25em 0.6em;font-weight:bold;text-decoration:none;display:inline-block;">Start Print</a>
                         [% END %]
                     [% ELSE %]&mdash;[% END %]
                 </td>
@@ -198,9 +194,12 @@
                     <form method="post" action="/3d/queue" class="complete-form"
                           data-job-id="[% job.id %]"
                           data-quantity="[% job.quantity || 1 %]"
+                          data-filament-type="[% job.filament_type | html %]"
+                          data-printer-mm="[% IF ps && ps.supplies_usage_mm %][% ps.supplies_usage_mm | html %][% END %]"
                           data-plan-json="[% job.plan_json | html %]">
                         <input type="hidden" name="job_id" value="[% job.id %]">
                         <input type="hidden" name="action" value="complete">
+                        <input type="hidden" name="quantity" value="[% job.quantity || 1 %]">
                         <input type="hidden" name="plan_verified" value="">
                         <input type="hidden" name="plan_json" value="">
                         <input type="hidden" name="filament_grams" value="">
@@ -253,10 +252,7 @@
                     <span style="color:var(--muted-color,#888);">● no LAN link</span>
                 [% END %]
             </div>
-            <a href="/3d/printer_lan/control?printer_id=[% p.id %]" target="_blank" style="font-size:0.8em;">Control</a>
-            [% IF ps && ps.ok && ps.print_state == 'free' %]
-            <button type="button" onclick="showPrinterFiles([% p.id %], '[% p.name | html %]', '', '', 0)" style="font-size:0.8em;margin-left:0.4em;background:#28a745;color:white;border:none;border-radius:4px;padding:0.25em 0.6em;font-weight:bold;cursor:pointer;" title="Printer is idle — pick a file already on it or send one from the library">▶ Start Print</button>
-            [% END %]
+            <a href="/3d/printer_lan/control?printer_id=[% p.id %]#print-setup" style="font-size:0.8em;background:#28a745;color:white;border-radius:4px;padding:0.25em 0.6em;font-weight:bold;text-decoration:none;display:inline-block;">Start Print</a>
         </div>
         [% END %]
     </div>
@@ -467,7 +463,7 @@ document.querySelectorAll('.complete-form').forEach(function(form) {
 </script>
 
 <!-- Printer Files Popup for queue (assigned jobs) - allows selecting file already on printer (incl. SSD/udisk) and starting print. Matches job STL if model name provided. -->
-<div id="printer-files-modal" style="display:none; position:fixed; top:10%; left:50%; transform:translateX(-50%); background:var(--secondary-color); border:1px solid var(--border-color); padding:1em; z-index:1000; min-width:420px; max-width:95vw; box-shadow:0 4px 12px rgba(0,0,0,0.3); font-size:0.9em;">
+<div id="printer-files-modal" style="display:none; position:fixed; top:10%; left:50%; transform:translateX(-50%); background:var(--secondary-color); border:1px solid var(--border-color); padding:1em; z-index:1200; min-width:420px; max-width:95vw; box-shadow:0 4px 12px rgba(0,0,0,0.3); font-size:0.9em;">
   <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:0.4em;">
     <strong id="modal-printer-title">Files on Printer</strong>
     <button type="button" onclick="closePrinterFilesModal()" style="border:none;background:none;font-size:1.4em;line-height:1;cursor:pointer;">×</button>
@@ -475,7 +471,42 @@ document.querySelectorAll('.complete-form').forEach(function(form) {
   <div id="modal-content" style="max-height:55vh; overflow:auto; border:1px solid var(--border-color); padding:0.3em;"></div>
   <p style="font-size:0.7em; color:var(--text-muted-color); margin:0.4em 0 0;">Local + USB/SSD. "Send new file" re-uploads the library copy and starts; "Use this file" starts the copy already on the printer. Refresh queue after.</p>
 </div>
-<div id="modal-backdrop" onclick="closePrinterFilesModal()" style="display:none; position:fixed; top:0; left:0; width:100%; height:100%; background:rgba(0,0,0,0.35); z-index:999;"></div>
+<div id="modal-backdrop" onclick="closePrinterFilesModal()" style="display:none; position:fixed; top:0; left:0; width:100%; height:100%; background:rgba(0,0,0,0.35); z-index:1199;"></div>
+<script>
+function openStartPrint(btn) {
+  var modal = document.getElementById('printer-files-modal');
+  var backdrop = document.getElementById('modal-backdrop');
+  var content = document.getElementById('modal-content');
+  var titleEl = document.getElementById('modal-printer-title');
+  if (!modal || !backdrop || !content) {
+    window.alert('Print selection is missing on this page. Reload /3d/queue and try Start Print again.');
+    return;
+  }
+  document.body.appendChild(backdrop);
+  document.body.appendChild(modal);
+  modal.style.zIndex = '1200';
+  backdrop.style.zIndex = '1199';
+  modal.style.display = 'block';
+  backdrop.style.display = 'block';
+  var printerId = btn.getAttribute('data-printer-id') || '';
+  var printerName = btn.getAttribute('data-printer-name') || '';
+  var jobModel = btn.getAttribute('data-job-model') || '';
+  var itemSku = btn.getAttribute('data-item-sku') || '';
+  var modelId = btn.getAttribute('data-model-id') || '0';
+  var itemName = btn.getAttribute('data-item-name') || '';
+  var libraryFile = btn.getAttribute('data-library-file') || '';
+  var jobId = btn.getAttribute('data-job-id') || '';
+  if (titleEl) titleEl.textContent = 'Start Print' + (jobModel ? ' — ' + jobModel : '');
+  content.innerHTML = '<p>Reading the job file and the printer...</p>';
+  if (typeof showPrinterFiles === 'function') {
+    try {
+      showPrinterFiles(printerId, printerName, jobModel, itemSku, modelId, itemName, libraryFile, jobId);
+    } catch (e) {
+      content.innerHTML = '<p class="app-flash-error">Could not open the file list: ' + String(e) + '</p>';
+    }
+  }
+}
+</script>
 
 <div id="complete-popup-backdrop" onclick="closeCompletePopup()" style="display:none; position:fixed; top:0; left:0; width:100%; height:100%; background:rgba(0,0,0,0.35); z-index:1100;"></div>
 <div id="complete-popup" style="display:none; position:fixed; top:8%; left:50%; transform:translateX(-50%); background:var(--secondary-color); color:var(--text-color); border:1px solid var(--border-color); padding:1em; z-index:1101; min-width:420px; max-width:95vw; box-shadow:0 4px 12px rgba(0,0,0,0.3); font-size:0.9em;">
@@ -503,12 +534,17 @@ document.querySelectorAll('.complete-form').forEach(function(form) {
    One form: file choice (relevant printer files, library files, source),
    preview/time/filament, one colour row per filament used -> ACE slot,
    printer with live state, options, "This will print" box, tick + confirm. */
-function showPrinterFiles(printerId, printerName, jobModel, itemSku, modelId, itemName, libraryFile) {
+function showPrinterFiles(printerId, printerName, jobModel, itemSku, modelId, itemName, libraryFile, jobId) {
   var modal = document.getElementById('printer-files-modal');
   var backdrop = document.getElementById('modal-backdrop');
   var content = document.getElementById('modal-content');
   var titleEl = document.getElementById('modal-printer-title');
-  titleEl.textContent = 'Start Print' + (jobModel ? ' — ' + jobModel : '');
+  if (!modal || !backdrop || !content) return;
+  document.body.appendChild(backdrop);
+  document.body.appendChild(modal);
+  modal.style.zIndex = '1200';
+  backdrop.style.zIndex = '1199';
+  if (titleEl) titleEl.textContent = 'Start Print' + (jobModel ? ' — ' + jobModel : '');
   content.innerHTML = '<p>Reading the job file and the printer...</p>';
   modal.style.display = 'block';
   backdrop.style.display = 'block';
@@ -520,8 +556,8 @@ function showPrinterFiles(printerId, printerName, jobModel, itemSku, modelId, it
   if (libraryFile) ju += '&library_file=' + encodeURIComponent(libraryFile);
   Promise.all([fetch(fu).then(function(r){return r.json();}), fetch(ju).then(function(r){return r.json();})])
     .then(function(res){
-      content.innerHTML = spDialogHtml(res[0], res[1], printerId, printerName, jobModel, itemSku, modelId, itemName);
-      spWire(content, printerName, jobModel, itemSku, modelId);
+      content.innerHTML = spDialogHtml(res[0], res[1], printerId, printerName, jobModel, itemSku, modelId, itemName, jobId);
+      spWire(content, printerName, jobModel, itemSku, modelId, itemName, jobId);
     })
     .catch(function(e){ content.innerHTML = '<p class="app-flash-error">Could not load: ' + escapeHtml(String(e)) + '</p>'; });
 }
@@ -576,7 +612,7 @@ function spLastPrinted() {
 }
 function spChip(hex) { return '<span style="display:inline-block;width:1.1em;height:1.1em;border:1px solid #888;border-radius:3px;vertical-align:middle;background:' + escapeHtml(hex || '#fff') + '"></span>'; }
 
-function spDialogHtml(files, info, printerId, printerName, jobModel, itemSku, modelId, itemName) {
+function spDialogHtml(files, info, printerId, printerName, jobModel, itemSku, modelId, itemName, jobId) {
   var job = (info && info.job) || {};
   var printers = (info && info.printers) || [];
   var me = null;
@@ -591,8 +627,12 @@ function spDialogHtml(files, info, printerId, printerName, jobModel, itemSku, mo
     all[fi].name_unmatched = sc.unmatched;
     all[fi].printed_at = printed[all[fi].name] || all[fi].printed_at || '';
     all[fi].slice_key = spSliceKey(all[fi].name);
+    var base = String(all[fi].name || '').toLowerCase().replace(/^.*[\\/]/, '').replace(/(?:\.gcode)?\.3mf$|\.gcode$/, '');
+    var want = String(itemName || '').toLowerCase().replace(/^.*[\\/]/, '').replace(/(?:\.gcode)?\.3mf$|\.gcode$/, '');
+    all[fi].exact = !!(all[fi].selected || (want && base === want));
   }
   all.sort(function(a, b) {
+    if (!!a.exact !== !!b.exact) return a.exact ? -1 : 1;
     var ah = (a.name_hits || []).length, bh = (b.name_hits || []).length;
     if (ah !== bh) return bh - ah;
     if ((a.printed_at || '') !== (b.printed_at || '')) return (a.printed_at || '') < (b.printed_at || '') ? 1 : -1;
@@ -602,14 +642,15 @@ function spDialogHtml(files, info, printerId, printerName, jobModel, itemSku, mo
   });
   var picked = null;
   for (var pi = 0; pi < all.length; pi++) {
-    if ((all[pi].name_hits || []).length >= 2 || (all[pi].printed_at && (all[pi].name_hits || []).length >= 1)) { picked = all[pi]; break; }
+    if (all[pi].exact || (all[pi].name_hits || []).length >= 2 || (all[pi].printed_at && (all[pi].name_hits || []).length >= 1)) { picked = all[pi]; break; }
   }
-  var rel = all.filter(function(f){ return (f.name_hits || []).length >= 2; });
+  var rel = all.filter(function(f){ return f.exact || (f.name_hits || []).length >= 2; });
   var lib = (info && info.library) || [];
   var h = '<form method="post" action="/3d/printer_lan/command" class="app-form" id="sp-form" style="font-size:0.9em;max-width:46em;">';
   h += '<input type="hidden" name="printer_id" value="' + escapeHtml(String(printerId)) + '">';
   h += '<input type="hidden" name="cmd" value="start_print"><input type="hidden" name="path" value="/">';
   h += '<input type="hidden" name="model_id" value="' + escapeHtml(String(modelId || '')) + '">';
+  if (jobId) h += '<input type="hidden" name="job_id" value="' + escapeHtml(String(jobId)) + '">';
   h += '<input type="hidden" name="filename" id="sp-filename"><input type="hidden" name="storage" id="sp-storage" value="local">';
   h += '<input type="hidden" name="file_source" id="sp-source"><input type="hidden" name="library_file" id="sp-libfile">';
   h += '<input type="hidden" name="use_ams" value="1">';
@@ -673,8 +714,10 @@ function spDialogHtml(files, info, printerId, printerName, jobModel, itemSku, mo
     }
     h += '</select>';
     if (picked && label) {
-      h += '<div style="font-size:0.8em;margin-top:0.2em;">Pre-selected <code>' + escapeHtml(picked.name) + '</code> for item <strong>' + escapeHtml(label) + '</strong>';
-      h += ' (shared words: ' + escapeHtml((picked.name_hits || []).join(', ')) + '). The printer file is not named like the item.</div>';
+      h += '<div style="font-size:0.8em;margin-top:0.2em;">Pre-selected <code>' + escapeHtml(picked.name) + '</code>';
+      if (picked.exact) h += ' — same file as this job.';
+      else h += ' for item <strong>' + escapeHtml(label) + '</strong> (shared words: ' + escapeHtml((picked.name_hits || []).join(', ')) + '). The printer file is not named like the item.';
+      h += '</div>';
     } else if (label) {
       h += '<div style="font-size:0.8em;margin-top:0.2em;">No file shared two words with <strong>' + escapeHtml(label) + '</strong>. Search, or pick from the last-printed files at the top.</div>';
     }
@@ -722,7 +765,7 @@ function spDialogHtml(files, info, printerId, printerName, jobModel, itemSku, mo
   return h;
 }
 
-function spWire(root, printerName, jobModel, itemSku, modelId) {
+function spWire(root, printerName, jobModel, itemSku, modelId, itemName, jobId) {
   var form = root.querySelector('#sp-form');
   if (!form) return;
   function pick() {
@@ -791,7 +834,7 @@ function spWire(root, printerName, jobModel, itemSku, modelId) {
   var sels = form.querySelectorAll('.sp-slot');
   for (var j = 0; j < sels.length; j++) sels[j].addEventListener('change', slotCheck);
   var ps = root.querySelector('#sp-printer'), rf = root.querySelector('#sp-refresh');
-  function reload() { var o = ps.options[ps.selectedIndex]; showPrinterFiles(ps.value, o ? o.text.split(' — ')[0] : printerName, jobModel, itemSku, modelId, itemName); }
+  function reload() { var o = ps.options[ps.selectedIndex]; showPrinterFiles(ps.value, o ? o.text.split(' — ')[0] : printerName, jobModel, itemSku, modelId, itemName, '', jobId); }
   if (ps) ps.addEventListener('change', reload);
   if (rf) rf.addEventListener('click', reload);
   pick(); slotCheck();
@@ -894,9 +937,9 @@ function paintPlanColours() {
 function openCompletePopup(button) {
   var form = button.closest("form");
   completePopupForm = form;
-  var plan = planForForm(form) || { quantity: parseInt(form.getAttribute("data-quantity"), 10) || 1, hours_each: 24, slots: [] };
+  var plan = planForForm(form) || { quantity: parseInt(form.getAttribute("data-quantity"), 10) || 1, hours_each: 0, slots: [] };
   var qty = plan.quantity || parseInt(form.getAttribute("data-quantity"), 10) || 1;
-  var hoursEach = plan.hours_each || 24;
+  var hoursEach = plan.hours_each || 0;
   var jobId = form.querySelector('input[name="job_id"]').value;
   var row = button.closest("tr");
   var name = row ? row.querySelectorAll("td")[1].textContent.trim() : ("Job " + jobId);
@@ -908,7 +951,10 @@ function openCompletePopup(button) {
     + '<input id="complete-hours-each" type="number" min="0" step="1" value="' + Math.floor(hoursEach) + '" style="width:4em;padding:0.2em;background:var(--input-bg,white);color:var(--text-color);border:1px solid var(--border-color);border-radius:4px;"> h '
     + '<input id="complete-mins-each" type="number" min="0" max="59" step="1" value="0" style="width:4em;padding:0.2em;background:var(--input-bg,white);color:var(--text-color);border:1px solid var(--border-color);border-radius:4px;"> m'
     + ' <span id="complete-time-total" style="color:var(--text-muted-color);"></span></label>';
-  if (plan.slots && plan.slots.length) {
+  var printerMm = parseFloat(form.getAttribute("data-printer-mm"));
+  if (printerMm > 0) {
+    html += '<p id="complete-printer-usage" style="margin:0.6em 0;color:var(--text-color);"></p>';
+  } else if (plan.slots && plan.slots.length) {
     html += '<div style="margin-top:0.6em;"><strong>Filament to deduct</strong></div>';
     plan.slots.forEach(function(slot, i) {
       html += '<label style="display:block;margin:0.35em 0;">'
@@ -937,6 +983,12 @@ function openCompletePopup(button) {
     var totalMin = (h * 60 + m) * copies;
     document.getElementById("complete-time-total").textContent =
       "= " + Math.floor(totalMin / 60) + "h " + (totalMin % 60) + "m total";
+    var usage = document.getElementById("complete-printer-usage");
+    if (usage && printerMm > 0) {
+      var each = gramsFromMm(printerMm, form.getAttribute("data-filament-type"));
+      usage.textContent = "Printer used " + printerMm + " mm (" + each.toFixed(2)
+        + " g each) × " + copies + " = " + (each * copies).toFixed(2) + " g";
+    }
     document.querySelectorAll(".complete-slot-grams").forEach(function(input) {
       if (input.dataset.touched) return;
       var plate = parseFloat(input.getAttribute("data-plate")) || 0;
@@ -972,6 +1024,15 @@ function submitCompletePopup() {
   var totalMin = (h * 60 + m) * copies;
   form.querySelector('input[name="print_hours_h"]').value = Math.floor(totalMin / 60);
   form.querySelector('input[name="print_hours_m"]').value = totalMin % 60;
+  var qtyField = form.querySelector('input[name="quantity"]');
+  if (qtyField) qtyField.value = copies;
+  var printerMm = parseFloat(form.getAttribute("data-printer-mm"));
+  if (printerMm > 0) {
+    form.querySelector('input[name="filament_grams"]').value = "";
+    form.querySelector('input[name="plan_verified"]').value = "";
+    form.submit();
+    return;
+  }
   var slots = [];
   var grams = 0;
   document.querySelectorAll(".complete-slot-grams").forEach(function(input) {
@@ -1003,6 +1064,14 @@ function confirmCompleteJob(button) {
   return openCompletePopup(button);
 }
 
+function gramsFromMm(mm, type) {
+  var density = { pla: 1.24, petg: 1.27, "pet-g": 1.27, abs: 1.04, tpu: 1.21, nylon: 1.14, asa: 1.07 };
+  var key = String(type || "pla").toLowerCase().replace(/[^a-z0-9-]/g, "");
+  var d = density[key] || 1.24;
+  var area = Math.PI * Math.pow(1.75 / 2, 2);
+  return mm * area / 1000 * d;
+}
+
 function escapeHtml(s) {
   return String(s).replace(/[&<>]/g, function(ch) {
     return ({'&':'&amp;','<':'&lt;','>':'&gt;'})[ch];
@@ -1013,5 +1082,7 @@ function closePrinterFilesModal() {
   document.getElementById('printer-files-modal').style.display = 'none';
   document.getElementById('modal-backdrop').style.display = 'none';
 }
+window.showPrinterFiles = showPrinterFiles;
+window.closePrinterFilesModal = closePrinterFilesModal;
 paintPlanColours();
 </script>
