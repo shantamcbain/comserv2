@@ -597,10 +597,11 @@
                 var el = document.querySelector('[name="' + c.field + '"]');
                 var div = document.createElement('div');
                 div.style.cssText = 'margin:0.5em 0;padding:0.5em;background: var(--caution-bg, #fffbe6);border:1px solid var(--caution-color, #ffc107);border-radius:4px;';
-                div.innerHTML = '<strong>' + c.field + '</strong>: '
-                    + '<span style="color:#c00;text-decoration:line-through;">' + (c.current || '').substring(0,120).replace(/</g,'&lt;') + '</span> '
-                    + '&rarr; <span style="color:#155724;">' + (c.suggested || '').substring(0,200).replace(/</g,'&lt;') + '</span>'
-                    + '<br><em style="font-size:0.85em;color: var(--text-muted-color, #666);">' + (c.reason || '').replace(/</g,'&lt;') + '</em>';
+                // esc() the AI-returned values: they reach innerHTML and are not trusted.
+                div.innerHTML = '<strong>' + esc(c.field) + '</strong>: '
+                    + '<span style="color:#c00;text-decoration:line-through;">' + esc((c.current || '').substring(0,120)) + '</span> '
+                    + '&rarr; <span style="color:#155724;">' + esc((c.suggested || '').substring(0,200)) + '</span>'
+                    + '<br><em style="font-size:0.85em;color: var(--text-muted-color, #666);">' + esc(c.reason) + '</em>';
                 if (el) {
                     var applyBtn = document.createElement('button');
                     applyBtn.type = 'button';

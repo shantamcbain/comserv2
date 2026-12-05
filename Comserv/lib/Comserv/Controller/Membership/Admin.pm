@@ -7,6 +7,7 @@ use Comserv::Util::Logging;
 use Comserv::Model::AccountingDB;
 use Comserv::Util::PointSystem;
 use Comserv::Util::EmailNotification;
+use Comserv::Util::AuthGuard;
 
 BEGIN { extends 'Catalyst::Controller'; }
 
@@ -19,14 +20,8 @@ has 'logging' => (
 
 sub _is_admin {
     my ($self, $c) = @_;
-    return 0 unless $c->session->{username};
-    my $roles = $c->session->{roles};
-    if (ref $roles eq 'ARRAY') {
-        return 1 if grep { lc($_) eq 'admin' || lc($_) eq 'site_admin' } @$roles;
-    } elsif ($roles) {
-        return 1 if lc($roles) eq 'admin' || lc($roles) eq 'site_admin';
-    }
-    return 0;
+    # Behaviour preserved exactly: username required, 'admin' or 'site_admin' role.
+    return Comserv::Util::AuthGuard::is_admin($c, site_admin => 1);
 }
 
 sub _require_admin {

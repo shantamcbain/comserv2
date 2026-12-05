@@ -320,8 +320,9 @@ sub index :Path('/admin/hardware_monitor') :Args(0) {
 # Resolve the shared monitoring token. The token MUST be byte-identical on every
 # cron host AND every app container, or healthy nodes get falsely reported down.
 # Single source of truth is the NFS-backed token file (same file every host and
-# container mounts), then a host-local copy, then the compose env var, then the
-# changeme placeholder. deploy.sh creates the NFS file once and copies the same
+# container mounts), then a host-local copy, then the compose env var. There is
+# NO fallback default: an unconfigured token means every ingest request is
+# denied (fail closed). deploy.sh creates the NFS file once and copies the same
 # value into each server's /usr/local/etc/comserv copy + compose, so they always
 # agree. Reading the file here keeps the container's token in lock-step with the
 # cron host even if env is unset.
@@ -331,7 +332,9 @@ sub _expected_token {
     # healthy nodes get falsely reported down. Scan candidate sources in priority
     # order; the NFS share is the single source of truth (every host + container
     # mounts the same export, possibly at a different local path). If a pinned env
-    # token was set it still wins, then the NFS/host files, then changeme.
+    # token was set it still wins, then the NFS/host files. If nothing is
+    # configured (or only the literal placeholder) we return undef and every
+    # caller denies the request.
     my @candidates = (
         $ENV{HW_INGEST_TOKEN} // '',
         '/data/nfs/comserv_secrets/hw_ingest_token',
@@ -352,9 +355,44 @@ sub _expected_token {
         }
         next unless defined $t;
         $t =~ s/\s+$//;
+        # The literal placeholder 'changeme' is treated as UNSET — never a token.
         return $t if length $t && $t ne 'changeme';
     }
-    return $ENV{HW_INGEST_TOKEN} // 'changeme';
+    # No real token configured anywhere. Return undef so callers DENY the
+    # request (see _ingest_auth_fail) instead of falling back to a guessable
+    # shared secret.
+    return undef;
+}
+
+# Common auth gate for every token-guarded endpoint. Denies when no token is
+# configured at all (fail closed, logged) and when the provided token does not
+# exactly match the configured one. Returns true when the response was already
+# written (caller must `return`), false when the request is authorised.
+sub _ingest_auth_fail {
+    my ($self, $c) = @_;
+    my $expected = $self->_expected_token;
+
+    unless (defined $expected && length $expected) {
+        $self->logging->log_with_details($c, 'error', __FILE__, __LINE__,
+            '_ingest_auth_fail',
+            "Hardware monitor ingest token is not configured; denying request to "
+            . ($c->req->path // '?') . " (set HW_INGEST_TOKEN or the NFS token file)");
+        $c->response->status(403);
+        $c->response->content_type('application/json');
+        $c->response->body(JSON::encode_json({ ok => 0, error => 'Ingest token not configured' }));
+        return 1;
+    }
+
+    my $provided = $c->req->header('X-Ingest-Token')
+                // $c->req->param('token')
+                // '';
+    unless (length $provided && $provided eq $expected) {
+        $c->response->status(403);
+        $c->response->content_type('application/json');
+        $c->response->body(JSON::encode_json({ ok => 0, error => 'Invalid token' }));
+        return 1;
+    }
+    return 0;
 }
 
 sub run :Path('/admin/hardware_monitor/run') :Args(0) {
@@ -362,16 +400,7 @@ sub run :Path('/admin/hardware_monitor/run') :Args(0) {
 
     # Accept external (cron/script) calls without a browser session: the trigger
     # script sends X-Ingest-Token. Same token as the ingest/report endpoints.
-    my $expected = $self->_expected_token;
-    my $provided  = $c->req->header('X-Ingest-Token')
-                 // $c->req->param('token')
-                 // '';
-    unless ($provided eq $expected) {
-        $c->response->status(403);
-        $c->response->content_type('application/json');
-        $c->response->body(JSON::encode_json({ ok => 0, error => 'Invalid token' }));
-        return;
-    }
+    return if $self->_ingest_auth_fail($c);
     return if Comserv::Util::HealthPrimary->skip_response($c, 'hardware_monitor.run');
 
     # Daily My day agenda email (05:15 PT default). Runs only on the health
@@ -525,16 +554,7 @@ sub watchdog :Path('/admin/hardware_monitor/watchdog') :Args(0) {
     my ($self, $c) = @_;
 
     # Token-guarded so an external poller (no browser session) can call it.
-    my $expected = $self->_expected_token;
-    my $provided  = $c->req->header('X-Ingest-Token')
-                 // $c->req->param('token')
-                 // '';
-    unless ($provided eq $expected) {
-        $c->response->status(403);
-        $c->response->content_type('application/json');
-        $c->response->body(JSON::encode_json({ ok => 0, error => 'Invalid token' }));
-        return;
-    }
+    return if $self->_ingest_auth_fail($c);
     return if Comserv::Util::HealthPrimary->skip_response($c, 'hardware_monitor.watchdog');
 
     my ($sys_id, $hostname) = $self->_node_identity($c);
@@ -665,16 +685,7 @@ sub _node_identity {
 sub report_down :Path('/admin/hardware_monitor/report_down') :Args(0) {
     my ($self, $c) = @_;
 
-    my $expected = $self->_expected_token;
-    my $provided  = $c->req->header('X-Ingest-Token')
-                 // $c->req->param('token')
-                 // '';
-    unless ($provided eq $expected) {
-        $c->response->status(403);
-        $c->response->content_type('application/json');
-        $c->response->body(JSON::encode_json({ ok => 0, error => 'Invalid token' }));
-        return;
-    }
+    return if $self->_ingest_auth_fail($c);
     return if Comserv::Util::HealthPrimary->skip_response($c, 'hardware_monitor.report_down');
 
     my $node = $c->req->param('node') // '';
@@ -1014,16 +1025,7 @@ sub ingest :Path('/admin/hardware_monitor/ingest') :Args(0) {
         return;
     }
 
-    my $expected = $self->_expected_token;
-    my $provided  = $c->req->header('X-Ingest-Token')
-                 // $c->req->param('token')
-                 // '';
-    unless ($provided eq $expected) {
-        $c->response->status(403);
-        $c->response->content_type('application/json');
-        $c->response->body(JSON::encode_json({ ok => 0, error => 'Invalid token' }));
-        return;
-    }
+    return if $self->_ingest_auth_fail($c);
 
     my $body;
     if (ref($c->req->body_data) eq 'HASH') {
@@ -1114,16 +1116,7 @@ sub report_error :Path('/admin/hardware_monitor/report_error') :Args(0) {
         return;
     }
 
-    my $expected = $self->_expected_token;
-    my $provided  = $c->req->header('X-Ingest-Token')
-                 // $c->req->param('token')
-                 // '';
-    unless ($provided eq $expected) {
-        $c->response->status(403);
-        $c->response->content_type('application/json');
-        $c->response->body(JSON::encode_json({ ok => 0, error => 'Invalid token' }));
-        return;
-    }
+    return if $self->_ingest_auth_fail($c);
 
     my $body;
     if (ref($c->req->body_data) eq 'HASH') {

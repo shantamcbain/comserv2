@@ -3,6 +3,7 @@ use Moose;
 use namespace::autoclean;
 use Comserv::Util::Logging;
 use Comserv::Util::PointSystem;
+use Comserv::Util::AuthGuard;
 use DateTime;
 
 BEGIN { extends 'Catalyst::Controller'; }
@@ -103,13 +104,7 @@ sub _alert_admin {
 
 sub _require_login {
     my ($self, $c) = @_;
-    unless ($c->session->{username}) {
-        $c->session->{post_login_redirect} = $c->req->uri->as_string;
-        $c->flash->{error_msg} = 'Please log in to continue.';
-        $c->response->redirect($c->uri_for('/user/login'));
-        return 0;
-    }
-    return 1;
+    return Comserv::Util::AuthGuard::require_login($c);
 }
 
 sub _validate_promo {

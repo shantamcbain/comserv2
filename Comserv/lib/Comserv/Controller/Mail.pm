@@ -6,6 +6,7 @@ use JSON;
 use Comserv::Util::Logging;
 use Comserv::Util::CpanelConfig;
 use Digest::SHA qw(sha256_hex);
+use Crypt::URandom qw(urandom);   # CSPRNG for unsubscribe tokens (never Perl rand())
 use POSIX qw(strftime);
 BEGIN { extends 'Catalyst::Controller'; }
 
@@ -2482,7 +2483,8 @@ sub newsletter_signup :Local :Args(0) {
         my $list = eval { $schema->resultset('MailingList')->find($list_id) };
         next unless $list && $list->site_id == $site_id && $list->is_public;
 
-        my $token = sha256_hex(time . $email . $list_id . rand());
+        # CREDENTIAL: the unsubscribe token is the only auth for /mail/unsubscribe — must stay CSPRNG (CWE-338)
+        my $token = sha256_hex(urandom(32));
 
         eval {
             my $existing = $schema->resultset('MailingListSubscription')->search({
@@ -2585,7 +2587,8 @@ sub my_subscriptions :Local :Args(0) {
                             last_name           => ($user ? $user->last_name  : undef),
                             is_active           => 1,
                             subscription_source => 'web',
-                            unsubscribe_token   => sha256_hex(time . $uid . $lid . rand()),
+                            # CREDENTIAL: unsubscribe token authorises /mail/unsubscribe — must stay CSPRNG (CWE-338)
+                            unsubscribe_token   => sha256_hex(urandom(32)),
                         });
                     };
                 }

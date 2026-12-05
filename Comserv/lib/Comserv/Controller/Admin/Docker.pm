@@ -56,6 +56,37 @@ sub begin :Private {
     }
 }
 
+# ── Shell-safety helpers ──────────────────────────────────────────────────
+# CA-20261205-19/20: request-supplied values must never be interpolated into a
+# shell string bare. Validate first, then quote.
+
+# Wrap a scalar in single quotes, escaping any embedded single quote
+# ('  ->  '\''  ). Output is always exactly one shell word.
+sub _sh_single_quote {
+    my ($v) = @_;
+    $v = '' unless defined $v;
+    $v =~ s/'/'\\''/g;
+    return "'$v'";
+}
+
+# Docker's own container-name rule (plus: no leading '-' so it can never be
+# read as an option). Returns the name, or undef when invalid.
+sub _valid_container_name {
+    my ($v) = @_;
+    return undef unless (defined $v && !ref $v);
+    return undef unless $v =~ /\A[A-Za-z0-9][A-Za-z0-9_.-]{0,62}\z/;
+    return $v;
+}
+
+# Same idea for free-form tokens that end up in a command (backup tags,
+# service names, tail counts): a conservative word charset, no leading '-'.
+sub _valid_shell_word {
+    my ($v) = @_;
+    return undef unless (defined $v && !ref $v);
+    return undef unless $v =~ /\A[A-Za-z0-9_.][A-Za-z0-9_.:-]{0,63}\z/;
+    return $v;
+}
+
 sub _get_current_server_role {
     my ($self, $c) = @_;
 
@@ -154,6 +185,12 @@ sub deploy :Path('/admin/docker/deploy') :Args(0) {
 
     my $todo_record_id = $c->req->body_params->{todo_record_id} || 0;
     my $trigger_source = $c->req->body_params->{trigger_source} || $c->req->body_params->{source} || 'manual';
+    # CA-20261205-19: trigger_source reaches a shell command (deploy.sh TRIGGER_SOURCE=...).
+    # Only a conservative token is ever legitimate ('manual', 'git', ...); anything else
+    # falls back to 'manual' so a quote/backtick/`;` cannot break out of the shell string.
+    $trigger_source = 'manual' unless (defined $trigger_source && $trigger_source =~ /\A[A-Za-z0-9_.-]{1,32}\z/);
+    # Shell-safe single-quoted form, used wherever the value is embedded in a command.
+    my $trigger_source_sh = _sh_single_quote($trigger_source);
 
     my $log_id;
     eval {
@@ -194,7 +231,7 @@ sub deploy :Path('/admin/docker/deploy') :Args(0) {
         # We trigger the main deploy script on workstation (which will then push to prod if needed).
         my $workstation_host = 'workstation.local';  # or 192.168.1.199
         # Use standardized compose files + volume normalization via main deploy.sh
-        my $cmd = "cd /home/shanta/PycharmProjects/comserv2/Comserv && TRIGGER_SOURCE='$trigger_source' PROD_TARGET_HOST=192.168.1.126 script/deploy.sh --prod 2>&1";
+        my $cmd = "cd /home/shanta/PycharmProjects/comserv2/Comserv && TRIGGER_SOURCE=$trigger_source_sh PROD_TARGET_HOST=192.168.1.126 script/deploy.sh --prod 2>&1";
         my $ssh_cmd = "ssh -o StrictHostKeyChecking=no -o ConnectTimeout=10 shanta\@$workstation_host \"$cmd\"";
         my $remote_output = `$ssh_cmd`;
         my $exit_code = $? >> 8;
@@ -353,7 +390,7 @@ sub deploy :Path('/admin/docker/deploy') :Args(0) {
         # 192.168.1.199 — that hop was the 2026-08-23 failed path (self-ssh,
         # then deploy.sh --deploy-to-node workstation).
         push @lines, "[${\ _pt_now()}] === Running deploy.sh locally (no SSH hop) ===";
-        my $ws_cmd = "cd /home/shanta/PycharmProjects/comserv2/Comserv && TRIGGER_SOURCE='$trigger_source' PROD_TARGET_HOST=192.168.1.126 script/deploy.sh --prod 2>&1";
+        my $ws_cmd = "cd /home/shanta/PycharmProjects/comserv2/Comserv && TRIGGER_SOURCE=$trigger_source_sh PROD_TARGET_HOST=192.168.1.126 script/deploy.sh --prod 2>&1";
         my $canon_out = `$ws_cmd`;
         push @lines, $canon_out;
         if ($? >> 8) { $success = 0; }
@@ -454,7 +491,9 @@ sub docker_deploy_to_production :Path('/admin/docker-deploy-to-production') :Arg
         return;
     }
 
-    my $trigger   = $c->req->body_params->{trigger_source} || 'manual';
+    my $trigger   = $c->req->body_params->{trigger_source};
+    $trigger = 'manual' unless (defined $trigger && $trigger =~ /\A[A-Za-z0-9_.-]{1,32}\z/);
+    my $trigger_sh = _sh_single_quote($trigger);
     my $target    = $c->req->body_params->{target} || 'production1';  # extract BEFORE fork
     my $no_cache  = $c->req->body_params->{no_cache} // 0;
     my $log_file  = '/tmp/comserv_deploy.log';
@@ -526,7 +565,7 @@ sub docker_deploy_to_production :Path('/admin/docker-deploy-to-production') :Arg
         my $node = ($target eq "production1") ? "192.168.1.126"
                  : ($target eq "production2") ? "192.168.1.127"
                  : $target;
-        my $cmd = "cd /home/shanta/PycharmProjects/comserv2/Comserv && TRIGGER_SOURCE='$trigger' script/deploy.sh --deploy-to-node $node";
+        my $cmd = "cd /home/shanta/PycharmProjects/comserv2/Comserv && TRIGGER_SOURCE=$trigger_sh script/deploy.sh --deploy-to-node $node";
         print $log "["._pt_now()."] Running deploy.sh locally --deploy-to-node $node. Output streams below.\n";
         $log->flush();
         close($log);
@@ -928,6 +967,20 @@ sub _run_docker_action {
     my ($self, $c, $action, $container) = @_;
     # action: start|stop|restart|rm
     my $host = $c->req->param('host') || 'workstation';
+
+    # CA-20261205-20: $container comes straight from the request URL and is
+    # interpolated into a shell command. Validate once here (docker naming rule,
+    # no leading '-' so it can never be parsed as an option) and reject early.
+    my $safe_container = _valid_container_name($container);
+    unless (defined $safe_container) {
+        my $shown = defined $container ? substr("$container", 0, 80) : '<undef>';
+        $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__, "_run_docker_action",
+            "Rejected docker $action: invalid container name '$shown' (host=$host)");
+        return (0, '', "Invalid container name: '$shown'");
+    }
+    $container = $safe_container;
+    my $container_sh = _sh_single_quote($container);
+
     $self->logging->log_with_details($c, 'info', __FILE__, __LINE__, $action,
         "Running docker $action on $container ($host)");
 
@@ -936,11 +989,12 @@ sub _run_docker_action {
         if ($action eq 'rm') {
             my $force = $c->req->param('force') || 0;
             my $cmd = $force
-                ? "docker rm -f \"$container\" 2>&1"
-                : "docker rm \"$container\" 2>&1";
+                ? "docker rm -f $container_sh 2>&1"
+                : "docker rm $container_sh 2>&1";
             $output = `$cmd`;
         } else {
-            $output = `docker $action $container 2>&1`;
+            $output = "docker $action $container_sh 2>&1";
+            $output = `$output`;
         }
         $success = $? == 0;
     } else {
@@ -954,9 +1008,10 @@ sub _run_docker_action {
 
         # Running workstation siblings on prod1 cannot be `docker rm`'d without -f.
         my $remote_cmd = ($action eq 'rm')
-            ? "docker rm -f \"$container\" 2>&1"
-            : "docker $action $container 2>&1";
-        my $cmd = "sshpass -e ssh -o StrictHostKeyChecking=no $resolved_user\@$resolved_host \"$remote_cmd\"";
+            ? "docker rm -f $container_sh 2>&1"
+            : "docker $action $container_sh 2>&1";
+        my $host_sh = _sh_single_quote("$resolved_user\@$resolved_host");
+        my $cmd = "sshpass -e ssh -o StrictHostKeyChecking=no $host_sh \"$remote_cmd\"";
         $output = `$cmd 2>/dev/null` || '';
         $success = $? == 0;
     }
@@ -1297,11 +1352,12 @@ sub start_backup :Path('/admin/docker/start_backup') :Args(0) {
     }
     
     my $host = $c->req->param('host') || 'production1';
-    my $backup_tag = $c->req->param('backup_tag');
+    my $backup_tag = _valid_shell_word($c->req->param('backup_tag'));
     my $service = $c->req->param('service') || 'web-prod';
+    $service = _valid_shell_word($service) || 'web-prod';
     
     unless ($backup_tag) {
-        $c->stash->{json} = { success => 0, error => 'backup_tag required' };
+        $c->stash->{json} = { success => 0, error => 'backup_tag required (or invalid characters)' };
         $c->forward('View::JSON');
         return;
     }
@@ -1369,11 +1425,11 @@ sub restore_backup :Path('/admin/docker/restore_backup') :Args(0) {
     }
 
     my $host = $c->req->param('host') || 'production1';
-    my $backup_name = $c->req->param('backup_name');
+    my $backup_name = _valid_shell_word($c->req->param('backup_name'));
     my $service = $c->req->param('service') || '';
 
     unless ($backup_name) {
-        $c->stash->{json} = { success => 0, error => 'backup_name required' };
+        $c->stash->{json} = { success => 0, error => 'backup_name required (or invalid characters)' };
         $c->forward('View::JSON');
         return;
     }
@@ -1565,8 +1621,18 @@ sub deploy_logs :Path('/admin/docker/deploy-logs') :Args(1) {
 sub logs :Path('/admin/docker/logs') :Args(1) {
     my ($self, $c, $service) = @_;
     
-    my $lines = $c->req->param('lines') || 100;
+    my $lines = _valid_shell_word($c->req->param('lines')) || 100;
+    $lines = 100 unless $lines =~ /\A\d{1,6}\z/;
     my $host  = $c->req->param('host')  || 'workstation';
+    my $safe_service = _valid_shell_word($service);
+    unless (defined $safe_service) {
+        $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__, 'logs',
+            "Rejected docker logs: invalid service name");
+        $c->stash->{json} = { success => 0, error => 'Invalid service name' };
+        $c->forward('View::JSON');
+        return;
+    }
+    $service = $safe_service;
     
     if ($host eq 'workstation' || $host eq 'localhost' || $host eq '127.0.0.1') {
         my $result = $c->model('Docker')->get_container_logs($service, $lines);

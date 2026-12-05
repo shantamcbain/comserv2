@@ -66,68 +66,7 @@ sub terminal_status :Local :Args(0) {
     }));
 }
 
-=head2 run_command
-
-POST /coding/run_command — one-shot command in project root (non-interactive fallback).
-
-=cut
-
-sub run_command :Local :Args(0) {
-    my ($self, $c) = @_;
-    $c->response->content_type('application/json');
-
-    unless ($self->_coding_workstation_allowed($c)) {
-        $self->_deny_json($c, 403, 'Coding commands require Shanta on http://workstation.local:PORT/ (hostname required; resolve to ZT IP on box)');
-        return;
-    }
-
-    my $cmd = $c->request->params->{command} || '';
-    unless ($cmd =~ /\S/) {
-        $c->response->body(encode_json({ success => JSON::false, error => 'Command is required' }));
-        return;
-    }
-
-    if ($cmd =~ /rm\s+-rf\s+\/|mkfs|dd\s+if=/i) {
-        $c->response->body(encode_json({ success => JSON::false, error => 'Command blocked for safety' }));
-        return;
-    }
-
-    my $cfg = $self->_ai_ctrl($c);
-    unless ($cfg) {
-        $c->response->body(encode_json({ success => JSON::false, error => 'AI controller unavailable' }));
-        return;
-    }
-
-    my $root = $cfg->_project_root_path($c);
-    chdir $root or do {
-        $c->response->body(encode_json({ success => JSON::false, error => "Failed to chdir to project root: $!" }));
-        return;
-    };
-
-    my $api_key = $cfg->_grok_cli_api_key($c);
-    my $home    = $cfg->_grok_home();
-
-    local $ENV{XAI_API_KEY} = $api_key if $api_key;
-    local $ENV{GROK_API_KEY} = $api_key if $api_key;
-    local $ENV{GROK_MODEL}   = 'grok-4.3';
-    local $ENV{HOME}     = $home || $ENV{HOME};
-    local $ENV{USER}     = 'shanta';
-    local $ENV{LOGNAME}  = 'shanta';
-    local $ENV{PATH}     = join ':', grep { $_ && -d $_ }
-        ("$home/.local/bin", "$home/.grok/bin", '/usr/local/bin', '/usr/bin', '/bin');
-    local $ENV{TERM}     = 'xterm-256color';
-    local $ENV{LANG}     = $ENV{LANG} || 'en_US.UTF-8';
-    local $ENV{LC_ALL}   = $ENV{LC_ALL} || 'en_US.UTF-8';
-
-    my $output = qx($cmd 2>&1) // '';
-    my $exit_val = ($? == -1) ? -1 : ($? >> 8);
-
-    $c->response->body(encode_json({
-        success   => JSON::true,
-        output    => $output,
-        exit_code => $exit_val,
-    }));
-}
+# /coding/run_command removed 2026-12-05: unthrottled qx() of a POST parameter and no caller. Live paths are /ai/run_command and /admin/shell_run_command.
 
 sub _pty_resize {
     my ($pty, $cols, $rows) = @_;
