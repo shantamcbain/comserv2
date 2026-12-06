@@ -1,0 +1,7 @@
+<div id="2026-12-06-hermes-dashboard-survives-restart" class="cl-entry">
+<h3>2026-12-06 — Hermes dashboard stays up across a branch-server restart</h3>
+<p class="doc-body"><strong>What.</strong> The Git-screen Hermes launcher still starts the dashboard as a user service outside the branch-server cgroup, but the service now execs <code>hermes dashboard</code> directly. It no longer uses <code>exec setsid</code>.</p>
+<p class="doc-body"><strong>Why.</strong> A branch-server stop was killing Hermes because the dashboard lived in that unit's cgroup. Moving it to a user service fixed that, but <code>setsid</code> forks and the parent exits, so systemd marked the unit successful and killed the child. The log showed the command and never <code>HERMES_DASHBOARD_READY</code>. The no-bus fallback still uses <code>setsid nohup</code> so a hand-started server Ctrl-C does not kill the dashboard.</p>
+<p class="doc-body"><strong>Also.</strong> The Git-screen button now opens <code>http://&lt;host&gt;:&lt;hermes-port&gt;/</code>. It no longer copies the page protocol. The dashboard is plain HTTP. Opening it as <code>https://csc.workstation:9119</code> produced <code>SSL_ERROR_RX_RECORD_TOO_LONG</code>.</p>
+<p class="doc-body"><strong>Files.</strong> <code>lib/Comserv/Util/BranchServerControl.pm</code>, <code>t/branch_server_control.t</code>, <code>root/static/js/git-dashboard.js</code>.</p>
+</div>

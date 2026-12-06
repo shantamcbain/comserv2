@@ -524,10 +524,21 @@ sub todo :Path('/todo') :Args(0) {
     );
 
     # Rank every fetched row by the shared score (project 240 / TodoRanking.pm).
+    # Project priority is stamped here so /todo and the Focus Queue order the
+    # same way. A failed map leaves the field unset and the score uses 5.
     my %row_by_id = map { $_->record_id => { $_->get_columns } } @todos;
     my $now_epoch = time();
+    my $pp_map = eval { Comserv::Util::TodoRanking::load_project_priorities($schema) };
+    if ($@) {
+        $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__, 'todo',
+            "Project priority map failed, overall order uses default 5: $@");
+        $pp_map = {};
+    }
+    $pp_map ||= {};
     for my $t (@todos) {
         my $h = $row_by_id{$t->record_id};
+        $h->{project_priority} = $pp_map->{$h->{project_id}}
+            if $h->{project_id} && exists $pp_map->{$h->{project_id}};
         Comserv::Util::TodoRanking::score_todo($h, {
             now_epoch => $now_epoch,
             row_by_id => \%row_by_id,
@@ -2198,8 +2209,17 @@ sub day :Path('/todo/day') :Args {
     # when ap_score is absent. (project 240 / TodoRanking.pm)
     my $now_epoch_day = time();
     my %day_score;
+    my $day_pp = eval { Comserv::Util::TodoRanking::load_project_priorities($c->model('DBEncy')) };
+    if ($@) {
+        $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__, 'day',
+            "Project priority map failed, day order uses default 5: $@");
+        $day_pp = {};
+    }
+    $day_pp ||= {};
     for my $dt (@$filtered_todos) {
         my %h = $dt->get_columns;
+        $h{project_priority} = $day_pp->{$h{project_id}}
+            if $h{project_id} && exists $day_pp->{$h{project_id}};
         Comserv::Util::TodoRanking::score_todo(\%h, { now_epoch => $now_epoch_day });
         $day_score{$dt->record_id} = $h{ap_score};
     }

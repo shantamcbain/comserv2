@@ -66,8 +66,17 @@ sub gather_todos {
             { order_by => { -asc => ['priority', 'record_id'] }, rows => 2000 },
         )->all;
         %rbid = map { $_->record_id => { $_->get_columns } } @rs;
+        my $pp_map = eval { Comserv::Util::TodoRanking::load_project_priorities($schema) };
+        if ($@) {
+            $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__, 'todorank_gather',
+                "Project priority map failed, gather order uses default 5: $@");
+            $pp_map = {};
+        }
+        $pp_map ||= {};
         for my $t (@rs) {
             my $h = $rbid{ $t->record_id };
+            $h->{project_priority} = $pp_map->{$h->{project_id}}
+                if $h->{project_id} && exists $pp_map->{$h->{project_id}};
             Comserv::Util::TodoRanking::score_todo($h, { now_epoch => $now_epoch, row_by_id => \%rbid });
             push @rows, $h;
         }
