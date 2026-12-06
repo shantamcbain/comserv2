@@ -615,10 +615,13 @@ sub daily :Path('/planning/daily') :Args {
             if ($h{project_id}) {
                 unless (exists $proj_cache{$h{project_id}}) {
                     my $p = eval { $c->model('DBEncy')->resultset('Project')->find($h{project_id}) };
-                    $proj_cache{$h{project_id}} = $p ? { name => $p->name, parent_id => ($p->parent_id || '') } : { name => '', parent_id => '' };
+                    $proj_cache{$h{project_id}} = $p
+                        ? { name => $p->name, parent_id => ($p->parent_id || ''), priority => $p->priority }
+                        : { name => '', parent_id => '', priority => undef };
                 }
                 $h{project_name} = $proj_cache{$h{project_id}}{name};
                 $h{project_parent_id} = $proj_cache{$h{project_id}}{parent_id} || '';
+                $h{project_priority} = $proj_cache{$h{project_id}}{priority};
                 $ap_projects_seen{$h{project_id}} //= {
                     project_id   => $h{project_id},
                     project_name => $proj_cache{$h{project_id}}{name} || $h{project_code} || "Project #$h{project_id}",
@@ -1692,6 +1695,15 @@ sub daily_impl :Private {
             site_filtered   => $is_csc_admin ? 0 : 1,
             checked_sites   => { $sitename => 1 },
         );
+        my $impl_pp = eval {
+            Comserv::Util::TodoRanking::load_project_priorities($c->model('DBEncy'));
+        };
+        if ($@) {
+            $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__, 'daily_impl',
+                "Project priority map failed, overall order uses default 5: $@");
+            $impl_pp = {};
+        }
+        $impl_pp ||= {};
         for my $t (@_focus_all) {
             my $h = $row_by_id{ $t->record_id };
             next if Comserv::Util::TodoTypes::is_calendar_fixture($h);
@@ -1700,6 +1712,8 @@ sub daily_impl :Private {
                 $h->{project_name} // '', $h->{project_code} // '', $h->{subject} // ''
             );
             next unless Comserv::Util::FocusRanking::passes_filters($h, \%impl_filter_ctx);
+            $h->{project_priority} = $impl_pp->{$h->{project_id}}
+                if $h->{project_id} && exists $impl_pp->{$h->{project_id}};
             Comserv::Util::TodoRanking::score_todo($h, { now_epoch => $now_epoch });
             my $tod       = $h->{time_of_day} // '';
             my $time_min  = 9 * 60;   # default when no time set (matches _reschedule_time_min)

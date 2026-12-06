@@ -415,7 +415,10 @@
                         + ' && hermes dashboard --isolated --host 0.0.0.0 --port '
                         + hport + ' --no-open --skip-build'
                     );
-                    var hermesUrl = window.location.protocol + '//' + window.location.hostname
+                    // Hermes dashboard is plain HTTP (uvicorn). Copying the page
+                    // protocol opens https://host:9119 from the Apache site and
+                    // Firefox reports SSL_ERROR_RX_RECORD_TOO_LONG.
+                    var hermesUrl = 'http://' + window.location.hostname
                         + ':' + hport + '/';
                     // Open the dashboard on the click itself. A blank tab that we
                     // navigate later gets blocked, and a failed start used to close it.
@@ -425,7 +428,7 @@
                     }
                     showDevConsole(hermesBranch, hport, hermesUrl, hcmd, 'hermes');
                     function goHermes(port) {
-                        var url = window.location.protocol + '//' + window.location.hostname
+                        var url = 'http://' + window.location.hostname
                             + ':' + port + '/';
                         if (devOpenLink) { devOpenLink.href = url; devOpenLink.style.display = ''; }
                         // Always navigate. A same-URL early return left the tab on
