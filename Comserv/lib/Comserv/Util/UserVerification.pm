@@ -7,21 +7,22 @@ use namespace::autoclean;
 use Digest::SHA qw(sha256_hex);
 use DateTime;
 use DateTime::Format::MySQL;
+use Crypt::URandom qw(urandom);
 
 sub generate_verification_code {
     my ($self) = @_;
     
-    return sprintf('%06d', int(rand(1000000)));
+    # CSPRNG (not rand(), which is predictably seeded). The modulo bias from
+    # 2**32 over 10**6 is ~0.02% -- irrelevant for a 6-digit code; do not
+    # "optimise" this back to rand().
+    return sprintf('%06d', unpack('N', urandom(4)) % 1_000_000);
 }
 
 sub generate_reset_token {
     my ($self) = @_;
     
-    my @chars = ('0'..'9', 'a'..'f');
-    my $token = '';
-    $token .= $chars[rand @chars] for 1..32;
-    
-    return $token;
+    # 16 CSPRNG bytes rendered as lowercase hex = 32 chars, same shape as before.
+    return substr(unpack('H*', urandom(16)), 0, 32);
 }
 
 sub create_verification_code {

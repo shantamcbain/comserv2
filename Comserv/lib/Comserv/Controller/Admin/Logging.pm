@@ -4,7 +4,9 @@ use Moose;
 use namespace::autoclean;
 use File::Spec;
 use File::Basename;
+use Cwd qw(abs_path);
 use Comserv::Util::Logging;
+use Comserv::Util::AdminAuth;
 
 BEGIN { extends 'Comserv::Controller::Base'; }
 
@@ -258,16 +260,62 @@ sub index :Path('/admin/logging') :Args(0) {
 
 sub view_log :Path('/admin/logging/view') :Args(0) {
     my ($self, $c) = @_;
-    
+
+    # This is a :Path action (not chained under Admin.pm's base), so it must gate itself.
+    my $admin_auth = Comserv::Util::AdminAuth->new();
+    unless ($admin_auth->check_admin_access($c, 'view_log')) {
+        $c->response->status(403);
+        $c->stash(template => 'error.tt', error_msg => 'Access denied');
+        return;
+    }
+
     my $path = $c->req->param('path');
     unless ($path && -e $path && -r $path) {
         $c->flash->{error_msg} = "Invalid log file path or file not readable.";
         return $c->res->redirect($c->uri_for($self->action_for('index')));
     }
 
-    # Security check: ensure path is within allowed log directories
-    # (Simplified for now, but should be robust)
-    
+    # Confine reads to this app's log directory (+ env NFS dir + archive dir).
+    # Root expressions are the same ones index() uses to build current_log /
+    # archived_logs, so the viewer can only open files the list itself shows.
+    my $log_file = $self->logging->{LOG_FILE} || $ENV{COMSERV_LOG_FILE};
+    unless ($log_file && -e $log_file) {
+         my $base_dir = $ENV{'COMSERV_NFS_LOG_DIR'} // $ENV{'COMSERV_LOG_DIR'} // File::Spec->catdir($c->config->{home}, '..');
+         $log_file = File::Spec->catfile($base_dir, "logs", "application.log") unless $ENV{'COMSERV_NFS_LOG_DIR'};
+         $log_file = File::Spec->catfile($base_dir, "application.log") if $ENV{'COMSERV_NFS_LOG_DIR'};
+    }
+    my ($log_filename, $log_directories, $log_suffix) = fileparse($log_file);
+    $log_directories = File::Spec->catdir($log_directories);
+
+    my @allowed_roots;
+    for my $root ($log_directories, $ENV{COMSERV_NFS_LOG_DIR},
+                  File::Spec->catdir($log_directories, 'archive')) {
+        next unless defined $root && length $root;
+        my $root_real = abs_path($root);
+        next unless defined $root_real;
+        push @allowed_roots, $root_real;
+    }
+
+    my $in_log_dir = 0;
+    if ($path =~ /[\0\n\r]/) {
+        $in_log_dir = 0;
+    } else {
+        my $real = abs_path($path);
+        if (defined $real) {
+            for my $root_real (@allowed_roots) {
+                my $prefix = $root_real;
+                $prefix .= '/' unless $prefix =~ m{/$};
+                if (CORE::index($real, $prefix) == 0) { $in_log_dir = 1; last; }
+            }
+        }
+    }
+    unless ($in_log_dir) {
+        $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__, 'view_log',
+            "rejected path outside log dirs: $path");
+        $c->flash->{error_msg} = "Invalid log file path or file not readable.";
+        return $c->res->redirect($c->uri_for($self->action_for('index')));
+    }
+
     my $content = "";
     eval {
         open my $fh, '<', $path or die "Could not open $path: $!";

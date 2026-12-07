@@ -1001,11 +1001,11 @@
                 [% FOREACH p IN planning_projects %]
                 {
                     id: [% p.id %],
-                    name: "[% p.name %]",
-                    sitename: "[% p.sitename %]",
-                    status: "[% p.status %]",
-                    start_date: [% p.start_date ? ('"' _ p.start_date _ '"') : 'null' %],
-                    end_date:   [% p.end_date   ? ('"' _ p.end_date   _ '"') : 'null' %]
+                    name: "[% p.name | js | html %]",
+                    sitename: "[% p.sitename | js | html %]",
+                    status: "[% p.status | js | html %]",
+                    start_date: [% IF p.start_date %]"[% p.start_date | js | html %]"[% ELSE %]null[% END %],
+                    end_date:   [% IF p.end_date   %]"[% p.end_date   | js | html %]"[% ELSE %]null[% END %]
                 }[% UNLESS loop.last %],[% END %]
                 [% END %]
             ];

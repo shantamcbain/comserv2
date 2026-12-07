@@ -19,6 +19,7 @@ use Comserv::Util::TodoLog;
 use Comserv::Util::AccessCheck;
 use Comserv::Util::AI::UsageDedupe;
 use Comserv::Util::ApkDownload;
+use Crypt::URandom ();   # OS CSPRNG for API bearer tokens (no rand())
 
 # Resolve the default model for the AI Focus-Tune picker from the SAME shared
 # catalog every other AI surface uses (ModelCatalog::default_for) — NEVER a
@@ -2918,11 +2919,25 @@ sub _todo_to_hash {
     };
 }
 
+# 32-char bearer token from the OS CSPRNG (Crypt::URandom), NOT Perl's rand()
+# — rand() is a non-cryptographic PRNG whose state is guessable from a few
+# outputs, which made issued API tokens predictable.
+#
+# Output shape is unchanged: 32 characters from [a-zA-Z0-9-_]. Bytes are mapped
+# through the charset with rejection sampling above the largest multiple of the
+# charset size (64 = 4*16) so no character is favoured (a plain `byte % 64`
+# would not bias here, but rejecting keeps it correct if the charset changes).
 sub _generate_random_token {
     my @chars = ('a'..'z', 'A'..'Z', 0..9, '-', '_');
+    my $n     = scalar @chars;        # 64
+    my $limit = 256 - (256 % $n);     # 256 here: every byte is usable
     my $token = '';
-    for (1..32) {
-        $token .= $chars[int(rand(@chars))];
+    while (length($token) < 32) {
+        for my $byte (unpack('C*', Crypt::URandom::urandom(64))) {
+            next if $byte >= $limit;
+            $token .= $chars[$byte % $n];
+            last if length($token) >= 32;
+        }
     }
     return $token;
 }
@@ -4276,11 +4291,65 @@ sub api_db_apply_grants :Path('db/apply_grants') :Args(0) {
     my $ok = 1;
     my $err = '';
 
+    # ---- SQL injection guard ------------------------------------------------
+    # How the GRANT / CREATE USER SQL is assembled (policy and behaviour are
+    # unchanged — only the text construction):
+    #   * the database name is the only identifier that comes from outside; it is
+    #     validated with Comserv::Util::SqlIdent::check($name) and rejected (400)
+    #     when check() returns undef;
+    #   * the account names (comserv_app / comserv_admin) and the host ('%') are
+    #     fixed constants in this sub, not request input, so they are only quoted;
+    #   * every string literal (passwords, user@host identities) is escaped with
+    #     SqlIdent::quote_value($dbh, $value), so a quote/backslash can never
+    #     terminate the literal and no second statement can be appended.
+    require Comserv::Util::SqlIdent;
+    unless (Comserv::Util::SqlIdent->can('check') && Comserv::Util::SqlIdent->can('quote_value')) {
+        $self->logging->log_with_details($c, 'error', __FILE__, __LINE__,
+            'api_db_apply_grants', 'Comserv::Util::SqlIdent unavailable - refusing to build GRANT SQL');
+        $c->res->status(500);
+        $c->res->body(encode_json({ success => 0, error => 'SqlIdent helper unavailable' }));
+        return;
+    }
+    my $_reject = sub {
+        my ($what, $value) = @_;
+        # Never echo a password back; identifiers are safe to name in the error.
+        my $e = "Rejected $what"
+              . ($what eq 'password' ? '' : (defined $value ? ": '$value'" : ': undef'))
+              . ' (invalid characters or length)';
+        $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__,
+            'api_db_apply_grants', "Rejected $what (invalid identifier/literal)");
+        $c->res->status(400);
+        $c->res->body(encode_json({ success => 0, error => $e, database => $db, log => \@log }));
+        return;
+    };
+
+    my $db_ident = Comserv::Util::SqlIdent::check($db);
+    return $_reject->('database name', $db) unless defined $db_ident;
+
+    # The two accounts this endpoint provisions (constants, see note above).
+    my @accounts = (
+        { user => 'comserv_app',   host => '%', password => $app_password,   role => 'app'   },
+        { user => 'comserv_admin', host => '%', password => $admin_password, role => 'admin' },
+    );
+
+    my (@create_sql, %quoted);
+    for my $acct (@accounts) {
+        my $pw = Comserv::Util::SqlIdent::quote_value($dbh, $acct->{password});
+        return $_reject->('password', '') unless defined $pw;
+
+        # Quoted user@host identity, reused verbatim by CREATE USER and GRANT so
+        # both refer to the same account.
+        my $who = Comserv::Util::SqlIdent::quote_value($dbh, $acct->{user})
+                . '@' . Comserv::Util::SqlIdent::quote_value($dbh, $acct->{host});
+        $quoted{ $acct->{role} } = { who => $who, pw => $pw };
+
+        push @create_sql, "CREATE USER IF NOT EXISTS $who IDENTIFIED BY $pw";
+    }
+
     my @statements = (
-        "CREATE USER IF NOT EXISTS 'comserv_app'@'%' IDENTIFIED BY '$app_password'",
-        "CREATE USER IF NOT EXISTS 'comserv_admin'@'%' IDENTIFIED BY '$admin_password'",
-        "GRANT SELECT, INSERT, UPDATE, DELETE ON `$db`.* TO 'comserv_app'@'%'",
-        "GRANT ALL PRIVILEGES ON `$db`.* TO 'comserv_admin'@'%'",
+        @create_sql,
+        "GRANT SELECT, INSERT, UPDATE, DELETE ON `$db_ident`.* TO $quoted{app}{who}",
+        "GRANT ALL PRIVILEGES ON `$db_ident`.* TO $quoted{admin}{who}",
         "FLUSH PRIVILEGES",
     );
 

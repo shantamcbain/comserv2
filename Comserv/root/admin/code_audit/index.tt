@@ -1,0 +1,220 @@
+[% PageVersion = 'admin/code_audit/index.tt,v 0.01 2026/12/05 shanta Exp shanta ' %]
+[% IF c.session.debug_mode == 1 %][% PageVersion %][% END %]
+[% META
+   title        = 'Weekly Code Audit Register'
+   description  = 'Deploy-blocking findings, old-versus-new lineage, commit-gate gaps and size debt from the recurring two-model code audit.'
+   category     = 'Security'
+   roles        = 'admin'
+   TemplateType = 'Admin'
+   last_updated = '2026-12-05'
+   page_version = 'v 0.01'
+   site_specific = 0
+%]
+
+<style>
+.ca-wrap { max-width: 1200px; margin: 0 auto; color: var(--text-color); }
+.ca-wrap h1, .ca-wrap h2, .ca-wrap h3 { color: var(--primary-color); }
+.ca-wrap h1 { margin-bottom: .2rem; }
+.ca-sub { color: var(--muted-color, #888); font-size: .9rem; margin-bottom: 1.2rem; }
+.ca-card { border: 1px solid var(--border-color, rgba(128,128,128,.35)); border-radius: 10px;
+  padding: .9rem 1.1rem; margin: 1rem 0; background: var(--card-bg, transparent); }
+table.ca-t { width: 100%; border-collapse: collapse; font-size: .88rem; margin-top: .5rem; }
+table.ca-t th, table.ca-t td { border-bottom: 1px solid var(--border-color, rgba(128,128,128,.3));
+  padding: .4rem .45rem; text-align: left; vertical-align: top; }
+table.ca-t th { color: var(--primary-color); font-weight: 600; white-space: nowrap; }
+.ca-mono { font-family: var(--font-mono, monospace); font-size: .84rem; }
+.ca-blocked { display: inline-block; padding: .15rem .55rem; border-radius: 999px;
+  background: var(--danger-bg, #7a1c1c); color: #fff; font-weight: 700; letter-spacing: .02em; }
+.ca-ok { display: inline-block; padding: .15rem .55rem; border-radius: 999px;
+  background: var(--success-bg, #1c5c2e); color: #fff; font-weight: 700; }
+.ca-p1 { color: var(--danger-color, #c0392b); font-weight: 700; }
+.ca-p2 { color: var(--warning-color, #b9770e); font-weight: 700; }
+.ca-p3, .ca-p4 { color: var(--muted-color, #888); }
+.ca-new { color: var(--danger-color, #c0392b); font-weight: 700; }
+.ca-old { color: var(--muted-color, #888); }
+.ca-kpi { display: flex; flex-wrap: wrap; gap: 1.4rem; margin: .6rem 0 .2rem; }
+.ca-kpi div { min-width: 6.5rem; }
+.ca-kpi b { display: block; font-size: 1.5rem; color: var(--primary-color); line-height: 1.1; }
+.ca-kpi span { font-size: .78rem; color: var(--muted-color, #888); text-transform: uppercase; letter-spacing: .04em; }
+.ca-note { font-size: .84rem; color: var(--muted-color, #888); margin-top: .4rem; }
+.ca-yes { color: var(--danger-color, #c0392b); font-weight: 700; }
+</style>
+
+<div class="ca-wrap">
+<h1>Weekly Code Audit</h1>
+<p class="ca-sub">
+  [% IF register %]
+    Register generated [% register.generated | html %]
+    [% IF register.hook.installed %]· commit hooks installed[% ELSE %]· <span class="ca-yes">commit hooks not installed</span>[% END %]
+  [% ELSE %]
+    No register available
+  [% END %]
+</p>
+
+[% IF register_error %]
+  <div class="ca-card">
+    <h3>Nothing to show</h3>
+    <p>[% register_error | html %]</p>
+    <p class="ca-note">The register holds exploit detail, so it lives outside the repository and is
+    read only by this admin action. It is written by the codeguard audit run on the machine that ran it;
+    a deployed image has no register until the audit writes one there.</p>
+  </div>
+[% ELSE %]
+
+[% SET h = register.headline %]
+<div class="ca-card">
+  <h3>Deploy status
+    [% IF h.deploy == 'BLOCKED' %]<span class="ca-blocked">BLOCKED</span>
+    [% ELSE %]<span class="ca-ok">DEPLOY OK</span>[% END %]
+  </h3>
+  <div class="ca-kpi">
+    <div><b>[% h.blocking %]</b><span>blocking</span></div>
+    <div><b>[% h.open %]</b><span>open verified</span></div>
+    <div><b>[% h.new %]</b><span>new (14d)</span></div>
+    <div><b>[% h.old %]</b><span>old (&gt;90d)</span></div>
+    <div><b>[% h.median_age_days %]d</b><span>median age</span></div>
+    <div><b>[% h.oversized_files %]</b><span>oversized files</span></div>
+    <div><b>[% h.findings_in_oversized %]</b><span>findings in them</span></div>
+    <div><b>[% h.engine_findings %]</b><span>duplicate subs</span></div>
+    <div><b>[% h.copy_paste %]</b><span>copied subs</span></div>
+  </div>
+  <p class="ca-note">Blocking = on a live path and one of: auth/role bypass, RCE, SQL/DDL injection,
+  arbitrary file read/write, predictable token, stored-field XSS - or a write that corrupts data,
+  or a schema change the deploy does not carry.</p>
+</div>
+
+[% IF register.deploy.blocking.size %]
+<div class="ca-card">
+  <h2>Blocking now ([% register.deploy.blocking.size %])</h2>
+  <table class="ca-t">
+    <tr><th>ID</th><th>Sev</th><th>Where</th><th>Age</th><th>Why it blocks</th></tr>
+    [% FOREACH b IN register.deploy.blocking %]
+    <tr>
+      <td class="ca-mono">[% b.id | html %]</td>
+      <td class="ca-[% b.severity | lower %]">[% b.severity | html %]</td>
+      <td class="ca-mono">[% b.file | html %]:[% b.line %]</td>
+      <td class="ca-[% IF b.band == 'NEW' %]new[% ELSE %]old[% END %]">[% b.age_days %]d ([% b.band | html %])</td>
+      <td>[% b.because | html %]</td>
+    </tr>
+    [% END %]
+  </table>
+</div>
+[% END %]
+
+<div class="ca-card">
+  <h2>Old versus new</h2>
+  <p>Every finding is blamed to the commit that last touched its line, so the register can say whether
+  a defect is a regression introduced recently or legacy code nobody ever checked. NEW = 14 days,
+  RECENT = 90, OLD = 365, ANCIENT beyond that.</p>
+  <table class="ca-t">
+    <tr><th>ID</th><th>Sev</th><th>Where</th><th>Band</th><th>First seen</th><th>Introduced by</th></tr>
+    [% FOREACH f IN register.findings %]
+    [% NEXT IF f.band == 'UNKNOWN' %]
+    <tr>
+      <td class="ca-mono">[% f.id | html %]</td>
+      <td class="ca-[% f.severity | lower %]">[% f.severity | html %]</td>
+      <td class="ca-mono">[% f.file | html %]:[% f.line %]</td>
+      <td class="ca-[% IF f.band == 'NEW' %]new[% ELSE %]old[% END %]">[% f.band | html %] ([% f.age_days %]d)</td>
+      <td class="ca-mono">[% f.first_seen_date | html %]</td>
+      <td class="ca-mono">[% f.introduced_by | html %]</td>
+    </tr>
+    [% END %]
+  </table>
+</div>
+
+<div class="ca-card">
+  <h2>What the commit cycle misses</h2>
+  <p>[% register.hook.detail | html %]</p>
+  <table class="ca-t">
+    <tr><th>Finding class</th><th>Would have caught</th><th>Rule to add</th></tr>
+    [% FOREACH g IN register.gate_gaps %]
+    <tr>
+      <td>[% g.finding_class | html %]</td>
+      <td class="ca-mono">[% g.would_have_caught.size %] finding(s)</td>
+      <td>[% g.rule | html %]</td>
+    </tr>
+    [% END %]
+  </table>
+  <p class="ca-note">Each row is a rule the gate does not have. The count is the argument for adding it:
+  one rule set covers the whole class, permanently.</p>
+</div>
+
+<div class="ca-card">
+  <h2>Size debt and refactoring</h2>
+  <p>Thresholds: <span class="ca-mono">.pm</span> 1200 lines, single sub 120 lines, <span class="ca-mono">.tt</span> 800 lines.
+  [% register.size_total %] file(s) are over. The 25 largest are listed; findings in a file are shown
+  because a defect that hides in a 13,000-line controller is a review problem as much as a code problem.</p>
+  <table class="ca-t">
+    <tr><th>File</th><th>Lines</th><th>Over</th><th>Subs</th><th>Largest sub</th><th>Findings</th></tr>
+    [% FOREACH s IN register.size_top %]
+    <tr>
+      <td class="ca-mono">[% s.file | html %]</td>
+      <td>[% s.lines %]</td>
+      <td>+[% s.over %]</td>
+      <td>[% s.subs %]</td>
+      <td class="ca-mono">[% s.largest_sub | html %] ([% s.largest_sub_lines %])</td>
+      <td>[% s.findings %] [% IF s.severity.size %]<span class="ca-note">([% s.severity.join(', ') %])</span>[% END %]</td>
+    </tr>
+    [% END %]
+  </table>
+</div>
+
+<div class="ca-card">
+  <h2>Duplicated code</h2>
+  <p>Perl keeps the <em>last</em> definition of a sub in a file, and - when one package is spread over
+  two files - whichever file loads last. A duplicate is therefore not style: the body that runs is not
+  necessarily the body a reader is looking at. Copied subs across packages are the drift risk: fix one
+  copy and the others keep the old logic.</p>
+  <table class="ca-t">
+    <tr><th>Kind</th><th>Count</th><th>Meaning</th></tr>
+    <tr><td>Same file, same sub</td><td>[% register.engine.checks.dupe_subs.same_file %]</td>
+        <td>dead definition(s) in one file - the later one wins</td></tr>
+    <tr><td>Same package, two files</td><td>[% register.engine.checks.dupe_subs.cross_file_pkg %]</td>
+        <td>load-order decides which body is live</td></tr>
+    <tr><td>Identical body, different packages</td><td>[% register.engine.copy_paste_total %]</td>
+        <td>copy-paste; one fix will miss the other copies</td></tr>
+  </table>
+  [% IF register.engine.checks.dupe_subs.packages_split.size %]
+  <p class="ca-note">Package(s) spread over more than one file, so load order decides what is live:
+  [% FOREACH ps IN register.engine.checks.dupe_subs.packages_split %]
+    <span class="ca-mono">[% ps.pkg | html %]</span> in [% ps.files.size %] files ([% ps.files.join(', ') | html %])[% UNLESS loop.last %]; [% END %]
+  [% END %]. No sub name collides there today, so nothing is broken - but adding a second copy of an
+  existing name would silently change which body runs.</p>
+  [% END %]
+  [% IF register.engine.copy_paste.size %]
+  <table class="ca-t">
+    <tr><th>Copied sub</th><th>Size</th><th>Copies</th></tr>
+    [% FOREACH c IN register.engine.copy_paste %]
+    <tr>
+      <td class="ca-mono">[% c.name | html %]</td>
+      <td>[% c.chars %] chars</td>
+      <td class="ca-mono">[% c.where.join(', ') | html %]</td>
+    </tr>
+    [% END %]
+  </table>
+  <p class="ca-note">[% register.engine.findings %] duplicate-sub finding(s) are also listed in the
+  register below (reported by <span class="ca-mono">engine</span>). Authorization helpers appear in this
+  list: when <span class="ca-mono">_is_admin</span> is copied into several controllers, a fix applied to
+  one copy leaves the others as they were.</p>
+  [% END %]
+</div>
+
+<div class="ca-card">
+  <h2>Register of findings</h2>
+  <table class="ca-t">
+    <tr><th>ID</th><th>Sev</th><th>Where</th><th>Status</th><th>Blocks</th><th>Reported by</th><th>Finding and fix</th></tr>
+    [% FOREACH f IN register.findings %]
+    <tr>
+      <td class="ca-mono">[% f.id | html %]</td>
+      <td class="ca-[% f.severity | lower %]">[% f.severity | html %]</td>
+      <td class="ca-mono">[% f.file | html %]:[% f.line %]</td>
+      <td>[% f.status | html %]</td>
+      <td>[% IF f.blocking %]<span class="ca-yes">yes</span>[% ELSE %]no[% END %]</td>
+      <td class="ca-mono">[% f.models.join(', ') | html %]</td>
+      <td>[% f.verdict | html %][% IF f.fix %]<br><b>Fix:</b> [% f.fix | html %][% END %]</td>
+    </tr>
+    [% END %]
+  </table>
+</div>
+[% END %]
+</div>

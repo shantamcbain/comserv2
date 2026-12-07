@@ -1,5 +1,5 @@
 [% META title = 'Admin Dashboard' %]
-[% PageVersion = 'admin/index.tt,v 0.08 2026/12/03 shanta Exp shanta ' %]
+[% PageVersion = 'admin/index.tt,v 0.09 2026/12/05 shanta Exp shanta ' %]
 
 <div class="admin-dashboard">
     <div class="dashboard-header">
@@ -520,6 +520,10 @@
                     <a href="[% c.uri_for('/admin/security-scan') %]" class="admin-link">
                         <i class="fas fa-shield-alt"></i>
                         <span>Security Scan</span>
+                    </a>
+                    <a href="[% c.uri_for('/admin/code_audit') %]" class="admin-link">
+                        <i class="fas fa-clipboard-check"></i>
+                        <span>Weekly Code Audit</span>
                     </a>
                     <a href="[% c.uri_for('/admin/ssh_terminal') %]" class="admin-link">
                         <i class="fas fa-terminal"></i>

@@ -1,13 +1,13 @@
 [% META title = 'Run Query on ' %]
-[% title = 'Run Query on ' _ conn_name %]
+[% title = 'Run Query on ' _ conn_name | html %]
 
 <div class="container">
     <h1>Run SQL Query</h1>
-    <h3>Database: [% conn_name %]</h3>
+    <h3>Database: [% conn_name | html %]</h3>
     
     [% IF error_msg %]
     <div class="alert alert-danger">
-        [% error_msg %]
+        [% error_msg | html %]
     </div>
     [% END %]
     
@@ -24,7 +24,7 @@
         <div class="card-body">
             <form method="post" action="[% c.uri_for(c.controller('RemoteDB').action_for('query'), [conn_name]) %]">
                 <div class="form-group">
-                    <textarea class="form-control" name="query" rows="5" placeholder="Enter your SQL query here...">[% c.req.param('query') %]</textarea>
+                    <textarea class="form-control" name="query" rows="5" placeholder="Enter your SQL query here...">[% c.req.param('query') | html %]</textarea>
                 </div>
                 <div class="form-group mt-3">
                     <button type="submit" class="btn btn-primary">Execute Query</button>
@@ -46,7 +46,7 @@
                                 <thead>
                                     <tr>
                                         [% FOREACH key IN query_result.0.keys.sort %]
-                                            <th>[% key %]</th>
+                                            <th>[% key | html %]</th>
                                         [% END %]
                                     </tr>
                                 </thead>
@@ -54,7 +54,7 @@
                                     [% FOREACH row IN query_result %]
                                         <tr>
                                             [% FOREACH key IN row.keys.sort %]
-                                                <td>[% row.$key %]</td>
+                                                <td>[% row.$key | html %]</td>
                                             [% END %]
                                         </tr>
                                     [% END %]
@@ -68,7 +68,7 @@
                     [% END %]
                 [% ELSIF result_type == 'update' %]
                     <div class="alert alert-success">
-                        Query executed successfully. [% query_result.rows_affected %] row(s) affected.
+                        Query executed successfully. [% query_result.rows_affected | html %] row(s) affected.
                     </div>
                 [% END %]
             </div>

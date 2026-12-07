@@ -7,6 +7,7 @@ use namespace::autoclean -except => [qw(try catch finally)];  # keep Try::Tiny s
 use Comserv::Util::Logging;
 use Comserv::Util::DeployStatus;
 use Comserv::Util::AdminAuth;
+use Comserv::Util::SqlIdent;
 use Comserv::Util::UserVerification;
 use Comserv::Util::BackupManager;
 use Comserv::Util::DiskStats;
@@ -5023,6 +5024,13 @@ sub get_forager_database_tables {
 # Get table schema from the Ency database
 sub get_ency_table_schema {
     my ($self, $c, $table_name) = @_;
+
+    my $safe_table = Comserv::Util::SqlIdent::check($table_name);
+    unless (defined $safe_table) {
+        $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__, 'get_ency_table_schema',
+            "rejected identifier: " . ($table_name // 'undef'));
+        die "Invalid identifier: table_name must be a plain SQL identifier\n";
+    }
     
     my $schema_info = {
         columns => {},
@@ -5036,7 +5044,7 @@ sub get_ency_table_schema {
         my $dbh = $c->model('DBEncy')->schema->storage->dbh;
         
         # Get column information
-        my $sth = $dbh->prepare("DESCRIBE $table_name");
+        my $sth = $dbh->prepare("DESCRIBE $safe_table");
         $sth->execute();
         
         while (my $row = $sth->fetchrow_hashref()) {
@@ -5092,6 +5100,13 @@ sub get_ency_table_schema {
 # Get table schema from the Forager database
 sub get_forager_table_schema {
     my ($self, $c, $table_name) = @_;
+
+    my $safe_table = Comserv::Util::SqlIdent::check($table_name);
+    unless (defined $safe_table) {
+        $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__, 'get_forager_table_schema',
+            "rejected identifier: " . ($table_name // 'undef'));
+        die "Invalid identifier: table_name must be a plain SQL identifier\n";
+    }
     
     my $schema_info = {
         columns => {},
@@ -5105,7 +5120,7 @@ sub get_forager_table_schema {
         my $dbh = $c->model('DBForager')->schema->storage->dbh;
         
         # Get column information
-        my $sth = $dbh->prepare("DESCRIBE $table_name");
+        my $sth = $dbh->prepare("DESCRIBE $safe_table");
         $sth->execute();
         
         while (my $row = $sth->fetchrow_hashref()) {
@@ -5161,6 +5176,13 @@ sub get_forager_table_schema {
 # Get database table schema information
 sub get_database_table_schema {
     my ($self, $c, $table_name) = @_;
+
+    my $safe_table = Comserv::Util::SqlIdent::check($table_name);
+    unless (defined $safe_table) {
+        $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__, 'get_database_table_schema',
+            "rejected identifier: " . ($table_name // 'undef'));
+        die "Invalid identifier: table_name must be a plain SQL identifier\n";
+    }
     
     my $schema_info = {
         columns => {},
@@ -5174,7 +5196,7 @@ sub get_database_table_schema {
         my $dbh = $c->model('DBEncy')->schema->storage->dbh;
         
         # Get column information
-        my $sth = $dbh->prepare("DESCRIBE `$table_name`");
+        my $sth = $dbh->prepare("DESCRIBE `$safe_table`");
         $sth->execute();
         
         while (my $row = $sth->fetchrow_hashref()) {
@@ -5953,13 +5975,20 @@ sub sync_result_to_table :Path('/admin/sync_result_to_table') :Args(0) {
 # Helper method to get table field information
 sub get_table_field_info {
     my ($self, $c, $table_name, $field_name, $database) = @_;
+
+    my $safe_table = Comserv::Util::SqlIdent::check($table_name);
+    unless (defined $safe_table) {
+        $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__, 'get_table_field_info',
+            "rejected identifier: " . ($table_name // 'undef'));
+        die "Invalid identifier: table_name must be a plain SQL identifier\n";
+    }
     
     my $model_name = $database eq 'ency' ? 'DBEncy' : 'DBForager';
     my $schema = $c->model($model_name)->schema;
     
     # Get table information from database using DESCRIBE (same as get_ency_table_schema)
     my $dbh = $schema->storage->dbh;
-    my $sth = $dbh->prepare("DESCRIBE $table_name");
+    my $sth = $dbh->prepare("DESCRIBE $safe_table");
     $sth->execute();
     
     my $field_info;
@@ -6347,6 +6376,15 @@ sub update_table_field_from_result {
     $self->logging->log_with_details($c, 'info', __FILE__, __LINE__, 'update_table_field_from_result',
         "Adding/modifying column '$field_name' in table '$table_name' (db=$database)");
 
+    # table/column names reach the DDL below unquoted and unparameterised: validate first.
+    my $safe_table = Comserv::Util::SqlIdent::check($table_name);
+    my $safe_field = Comserv::Util::SqlIdent::check_column_def($field_name);
+    unless (defined $safe_table && defined $safe_field) {
+        $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__, 'update_table_field_from_result',
+            "rejected identifier: " . ($table_name // 'undef') . "." . ($field_name // 'undef'));
+        die "Invalid identifier: table_name/field_name must be a plain SQL identifier\n";
+    }
+
     my $dbh;
     if (lc($database) eq 'ency') {
         $dbh = $c->model('DBEncy')->schema->storage->dbh;
@@ -6362,7 +6400,7 @@ sub update_table_field_from_result {
     my $is_auto_inc  = $result_field_info->{is_auto_increment};
     my $default_val  = $result_field_info->{default_value};
 
-    my $col_def = "`$field_name` ";
+    my $col_def = "`$safe_field` ";
 
     if ($data_type eq 'INTEGER' || $data_type eq 'INT') {
         $col_def .= 'INT';
@@ -6403,7 +6441,8 @@ sub update_table_field_from_result {
     }
 
     if (defined $default_val && $default_val ne '') {
-        $col_def .= " DEFAULT '$default_val'";
+        # quoted through the DB handle so a default value cannot end the SQL string
+        $col_def .= " DEFAULT " . Comserv::Util::SqlIdent::quote_value($dbh, $default_val);
     }
 
     my $check_sth = $dbh->prepare(
@@ -6414,20 +6453,20 @@ sub update_table_field_from_result {
     my ($exists) = $check_sth->fetchrow_array;
 
     if ($is_auto_inc) {
-        eval { $dbh->do("ALTER TABLE `$table_name` DROP PRIMARY KEY") };
+        eval { $dbh->do("ALTER TABLE `$safe_table` DROP PRIMARY KEY") };
         $self->logging->log_with_details($c, 'info', __FILE__, __LINE__, 'update_table_field_from_result',
             "Dropped existing primary key (if any): $@") if $@;
     }
 
     my $sql;
     if ($exists) {
-        $sql = "ALTER TABLE `$table_name` MODIFY COLUMN $col_def";
+        $sql = "ALTER TABLE `$safe_table` MODIFY COLUMN $col_def";
     } else {
-        $sql = "ALTER TABLE `$table_name` ADD COLUMN $col_def";
+        $sql = "ALTER TABLE `$safe_table` ADD COLUMN $col_def";
     }
 
     if ($is_auto_inc) {
-        $sql .= ", ADD PRIMARY KEY (`$field_name`)";
+        $sql .= ", ADD PRIMARY KEY (`$safe_field`)";
     }
 
     $self->logging->log_with_details($c, 'info', __FILE__, __LINE__, 'update_table_field_from_result',
@@ -6546,7 +6585,12 @@ sub create_table_from_result :Path('/admin/create_table_from_result') :Args(0) {
 
 sub generate_create_table_sql {
     my ($self, $c, $result_class, $database) = @_;
-    
+
+    # Literal quoting for DEFAULT values goes through the live handle so a value can
+    # never terminate the SQL string.
+    my $model = lc($database // '') eq 'forager' ? 'DBForager' : 'DBEncy';
+    my $dbh = $c->model($model)->schema->storage->dbh;
+
     my $result_file_path = $self->find_result_file($c, $result_class, $database);
     unless ($result_file_path && -f $result_file_path) {
         die "Result file not found for $result_class in database $database";
@@ -6558,16 +6602,30 @@ sub generate_create_table_sql {
     }
     
     my $table_name = $schema->{table_name};
+    # CREATE TABLE / ADD CONSTRAINT below are built from these names: validate first.
+    my $safe_table = Comserv::Util::SqlIdent::check($table_name);
+    unless (defined $safe_table) {
+        $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__, 'generate_create_table_sql',
+            "rejected identifier: " . ($table_name // 'undef'));
+        die "Invalid identifier: table name must be a plain SQL identifier\n";
+    }
+
     my @sql_statements = ();
     
-    my $create_sql = "CREATE TABLE IF NOT EXISTS `$table_name` (\n";
+    my $create_sql = "CREATE TABLE IF NOT EXISTS `$safe_table` (\n";
     my @column_defs = ();
     my @indexes = ();
     my @constraints = ();
     
     foreach my $col_name (sort keys %{$schema->{columns}}) {
         my $col = $schema->{columns}->{$col_name};
-        my $col_def = "  `$col_name` ";
+        my $safe_col_name = Comserv::Util::SqlIdent::check_column_def($col_name);
+        unless (defined $safe_col_name) {
+            $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__, 'generate_create_table_sql',
+                "rejected identifier: $table_name.$col_name");
+            die "Invalid identifier: column name must be a plain SQL identifier\n";
+        }
+        my $col_def = "  `$safe_col_name` ";
         
         my $data_type = uc($col->{data_type});
         if ($data_type eq 'INTEGER') {
@@ -6609,11 +6667,12 @@ sub generate_create_table_sql {
         if (defined $col->{default_value}) {
             my $default = $col->{default_value};
             if (ref($default) eq 'SCALAR') {
-                $col_def .= " DEFAULT $$default";
+                $col_def .= " DEFAULT " . Comserv::Util::SqlIdent::sql_literal($dbh, $$default);
             } elsif ($default =~ /^CURRENT_TIMESTAMP$/i) {
                 $col_def .= " DEFAULT CURRENT_TIMESTAMP";
             } else {
-                $col_def .= " DEFAULT '$default'";
+                # quoted through the DB handle so a default value cannot end the SQL string
+                $col_def .= " DEFAULT " . Comserv::Util::SqlIdent::quote_value($dbh, $default);
             }
         }
         
@@ -6624,23 +6683,27 @@ sub generate_create_table_sql {
         my @pk_cols = ref($schema->{primary_key}) eq 'ARRAY' 
             ? @{$schema->{primary_key}} 
             : ($schema->{primary_key});
-        my $pk_cols_str = join(', ', map { "`$_`" } @pk_cols);
+        my $pk_cols_str = join(', ', map { "`" . (Comserv::Util::SqlIdent::check($_) // die "Invalid identifier: primary key column '$_'\n") . "`" } @pk_cols);
         push @constraints, "  PRIMARY KEY ($pk_cols_str)";
     }
     
     if ($schema->{unique_constraints}) {
         foreach my $constraint_name (keys %{$schema->{unique_constraints}}) {
             my $cols = $schema->{unique_constraints}->{$constraint_name};
-            my $cols_str = join(', ', map { "`$_`" } @$cols);
-            push @constraints, "  UNIQUE KEY `$constraint_name` ($cols_str)";
+            my $safe_constraint_name = Comserv::Util::SqlIdent::check($constraint_name)
+                // die "Invalid identifier: unique constraint name '$constraint_name'\n";
+            my $cols_str = join(', ', map { "`" . (Comserv::Util::SqlIdent::check($_) // die "Invalid identifier: unique key column '$_'\n") . "`" } @$cols);
+            push @constraints, "  UNIQUE KEY `$safe_constraint_name` ($cols_str)";
         }
     }
     
     if ($schema->{indexes}) {
         foreach my $index_name (keys %{$schema->{indexes}}) {
             my $cols = $schema->{indexes}->{$index_name};
-            my $cols_str = join(', ', map { "`$_`" } @$cols);
-            push @indexes, "  KEY `$index_name` ($cols_str)";
+            my $safe_index_name = Comserv::Util::SqlIdent::check($index_name)
+                // die "Invalid identifier: index name '$index_name'\n";
+            my $cols_str = join(', ', map { "`" . (Comserv::Util::SqlIdent::check($_) // die "Invalid identifier: index column '$_'\n") . "`" } @$cols);
+            push @indexes, "  KEY `$safe_index_name` ($cols_str)";
         }
     }
     
@@ -6658,8 +6721,14 @@ sub generate_create_table_sql {
                 my $foreign_column = $rel->{foreign_column} || 'id';
                 my $on_delete = $rel->{on_delete} || 'RESTRICT';
                 
-                my $fk_sql = "ALTER TABLE `$table_name` ADD CONSTRAINT `fk_${table_name}_${foreign_key}` ";
-                $fk_sql .= "FOREIGN KEY (`$foreign_key`) REFERENCES `$foreign_table` (`$foreign_column`) ";
+                my $safe_fk       = Comserv::Util::SqlIdent::check($foreign_key)
+                    // die "Invalid identifier: foreign key column '$foreign_key'\n";
+                my $safe_fk_table = Comserv::Util::SqlIdent::check($foreign_table)
+                    // die "Invalid identifier: foreign table '$foreign_table'\n";
+                my $safe_fk_col   = Comserv::Util::SqlIdent::check($foreign_column)
+                    // die "Invalid identifier: foreign column '$foreign_column'\n";
+                my $fk_sql = "ALTER TABLE `$safe_table` ADD CONSTRAINT `fk_${safe_table}_${safe_fk}` ";
+                $fk_sql .= "FOREIGN KEY (`$safe_fk`) REFERENCES `$safe_fk_table` (`$safe_fk_col`) ";
                 $fk_sql .= "ON DELETE " . uc($on_delete) . ";";
                 
                 push @sql_statements, $fk_sql;

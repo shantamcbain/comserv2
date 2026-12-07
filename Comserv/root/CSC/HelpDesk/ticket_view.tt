@@ -314,17 +314,17 @@
 
         [% FOREACH msg IN messages %]
 
-        <div class="message message-[% msg.sender_type %]
+        <div class="message message-[% msg.sender_type | html %]
 
                      [% IF msg.sender_name == 'System' %] message-system[% END %]">
 
             <div class="message-header">
 
-                <span class="message-author">[% msg.sender_name || msg.sender_email || msg.sender_type %]</span>
+                <span class="message-author">[% (msg.sender_name || msg.sender_email || msg.sender_type) | html %]</span>
 
                 [% IF msg.sender_name != 'System' %]
 
-                <span class="message-role-badge badge-[% msg.sender_type %]">
+                <span class="message-role-badge badge-[% msg.sender_type | html %]">
 
                     [% msg.sender_type == 'staff' ? 'Support Staff' : 'Customer' %]
 
