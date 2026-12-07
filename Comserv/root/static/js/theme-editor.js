@@ -1175,6 +1175,19 @@ class ThemeEditor {
         }
     }
 
+    escapeHtml(value) {
+        return String(value == null ? '' : value)
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;')
+            .replace(/'/g, '&#39;');
+    }
+    safeColor(value, fallback) {
+        var s = String(value == null ? '' : value).trim();
+        return /^#[0-9a-fA-F]{3,8}$/.test(s) ? s : fallback;
+    }
+
     openBackgroundPopup(element, property) {
         const popupElement = document.getElementById('backgroundEditorPopup');
         if (!popupElement) return;
@@ -1189,10 +1202,10 @@ class ThemeEditor {
         // Create popup content
         const propertyName = this.formatPropertyName(property);
         const content = `
-            <h4>Edit ${propertyName}</h4>
+            <h4>Edit ${this.escapeHtml(propertyName)}</h4>
             <div class="form-group">
                 <label for="bgColor">Background Color:</label>
-                <input type="color" id="bgColor" value="${currentBgColor}">
+                <input type="color" id="bgColor" value="${this.safeColor(currentBgColor, '#ffffff')}">
             </div>
 
             <div class="form-group">
@@ -1238,13 +1251,7 @@ class ThemeEditor {
                 </select>
             </div>
 
-            <div class="preview" id="bgPreview" style="
-                background-color: ${currentBgColor};
-                background-image: ${currentBgImage};
-                background-repeat: ${currentBgRepeat};
-                background-position: ${currentBgPosition};
-                background-size: ${currentBgSize};
-            "></div>
+            <div class="preview" id="bgPreview"></div>
 
             <div class="btn-group">
                 <button class="btn btn-secondary" id="cancelBgBtn">Cancel</button>
@@ -1256,6 +1263,14 @@ class ThemeEditor {
 
         // Update popup content
         popupElement.innerHTML = content;
+        const bgPreview = document.getElementById('bgPreview');
+        if (bgPreview) {
+            bgPreview.style.backgroundColor = currentBgColor;
+            bgPreview.style.backgroundImage = currentBgImage;
+            bgPreview.style.backgroundRepeat = currentBgRepeat;
+            bgPreview.style.backgroundPosition = currentBgPosition;
+            bgPreview.style.backgroundSize = currentBgSize;
+        }
 
         // Position the popup near the element
         const rect = element.getBoundingClientRect();
@@ -1442,7 +1457,7 @@ class ThemeEditor {
         <div class="modal-dialog">
             <div class="modal-content modal-lg">
                 <div class="modal-header">
-                    <h5 class="modal-title" id="propertyEditorModalLabel">Edit ${this.formatPropertyName(property)}</h5>
+                    <h5 class="modal-title" id="propertyEditorModalLabel">Edit ${this.escapeHtml(this.formatPropertyName(property))}</h5>
                     <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
                 </div>
                 <form id="propertyEditorForm">
@@ -1453,13 +1468,13 @@ class ThemeEditor {
             content += `
                         <div class="mb-3">
                             <label for="colorPicker" class="form-label">Select Color:</label>
-                            <input type="color" class="form-control" id="colorPicker" value="${currentValue}">
+                            <input type="color" class="form-control" id="colorPicker" value="${this.safeColor(currentValue, '#000000')}">
                         </div>`;
         } else if (property.includes('background')) {
             content += `
                         <div class="mb-3">
                             <label for="colorPicker" class="form-label">Background Color:</label>
-                            <input type="color" class="form-control" id="colorPicker" value="${currentValue}">
+                            <input type="color" class="form-control" id="colorPicker" value="${this.safeColor(currentValue, '#000000')}">
                         </div>
                         <div class="mb-3">
                             <label for="imageInput" class="form-label">Background Image:</label>
@@ -1504,7 +1519,7 @@ class ThemeEditor {
             content += `
                         <div class="mb-3">
                             <label for="colorPicker" class="form-label">Background Color:</label>
-                            <input type="color" class="form-control" id="colorPicker" value="${currentValue}">
+                            <input type="color" class="form-control" id="colorPicker" value="${this.safeColor(currentValue, '#000000')}">
                         </div>
                         <div class="mb-3">
                             <label for="imageInput" class="form-label">Background Image:</label>
@@ -1549,11 +1564,11 @@ class ThemeEditor {
             content += `
                         <div class="mb-3">
                             <label for="textInput" class="form-label">Text:</label>
-                            <input type="text" class="form-control" id="textInput" value="${this.activeElement.innerText}">
+                            <input type="text" class="form-control" id="textInput" value="${this.escapeHtml(this.activeElement.innerText)}">
                         </div>
                         <div class="mb-3">
                             <label for="textColor" class="form-label">Text Color:</label>
-                            <input type="color" class="form-control" id="textColor" value="${this.themeVariables['text-color'] || '#000000'}">
+                            <input type="color" class="form-control" id="textColor" value="${this.safeColor(this.themeVariables['text-color'], '#000000')}">
                         </div>
                         <div class="mb-3">
                             <label for="fontSize" class="form-label">Font Size:</label>
@@ -1577,19 +1592,19 @@ class ThemeEditor {
             content += `
                         <div class="mb-3">
                             <label for="buttonText" class="form-label">Button Text:</label>
-                            <input type="text" class="form-control" id="buttonText" value="${this.activeElement.innerText}">
+                            <input type="text" class="form-control" id="buttonText" value="${this.escapeHtml(this.activeElement.innerText)}">
                         </div>
                         <div class="mb-3">
                             <label for="buttonBgColor" class="form-label">Button Background:</label>
-                            <input type="color" class="form-control" id="buttonBgColor" value="${currentValue}">
+                            <input type="color" class="form-control" id="buttonBgColor" value="${this.safeColor(currentValue, '#000000')}">
                         </div>
                         <div class="mb-3">
                             <label for="buttonTextColor" class="form-label">Button Text Color:</label>
-                            <input type="color" class="form-control" id="buttonTextColor" value="${this.themeVariables['button-text'] || '#ffffff'}">
+                            <input type="color" class="form-control" id="buttonTextColor" value="${this.safeColor(this.themeVariables['button-text'], '#ffffff')}">
                         </div>
                         <div class="mb-3">
                             <label for="buttonBorderColor" class="form-label">Button Border Color:</label>
-                            <input type="color" class="form-control" id="buttonBorderColor" value="${this.themeVariables['button-border'] || currentValue}">
+                            <input type="color" class="form-control" id="buttonBorderColor" value="${this.safeColor(this.themeVariables['button-border'], this.safeColor(currentValue, '#000000'))}">
                         </div>
                         <div class="mb-3">
                             <label for="buttonBorderRadius" class="form-label">Button Border Radius:</label>
