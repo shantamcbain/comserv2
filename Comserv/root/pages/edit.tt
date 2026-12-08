@@ -104,6 +104,7 @@
             <select name="roles" id="roles">
                 <option value="public" [% IF page.roles == 'public' %]selected[% END %]>Public</option>
                 <option value="member" [% IF page.roles == 'member' %]selected[% END %]>Member</option>
+                <option value="editor,admin" [% IF page.roles == 'editor,admin' %]selected[% END %]>Editors and admins</option>
                 <option value="admin" [% IF page.roles == 'admin' %]selected[% END %]>Admin</option>
             </select>
         </div>
