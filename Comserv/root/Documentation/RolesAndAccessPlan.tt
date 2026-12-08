@@ -1,0 +1,240 @@
+[% META
+   title = "Roles and access: how they work today, and a plan for one shared check"
+   description = "Plan only: per-site roles, stored vs user_site_roles vs session, inconsistent checks, and a proposed shared role helper and access matrix (AF-11 follow-up, todo 2977)."
+   roles = "admin,developer"
+   TemplateType = "Documentation"
+   category = "planning,security"
+   page_version = "1.01"
+   last_updated = "2026-12-07"
+   site_specific = "false"
+   project_id = "280"
+   project_code = "AISYSTEM"
+%]
+[% PageVersion = 'Documentation/RolesAndAccessPlan.tt,v 1.01 2026/12/07 AI fixer Exp' %]
+[% IF c.session.debug_mode == 1 %][% PageVersion %][% END %]
+
+<div class="container">
+    [% INCLUDE 'admin/documentation/_doc_header.tt'
+        page_title   = 'Roles and access: today and a plan'
+        site_name    = site_name
+        user_role    = user_role
+        last_updated = last_updated
+        page_name    = page_name
+        doc_project_id   = project_id
+        doc_project_code = project_code %]
+    <div class="doc-body">
+<p>Plan only (AF-11 follow-up, todo #2977, Dec 7 2026). Nothing in this
+file changed app-wide checks. Trigger: Shanta, Dec 7: "We may need a
+better plan but roles and how we apply them. only editors and admin
+should be able to see them."</p>
+<h2 id="status">Status</h2>
+<p><strong>Phase 1 built, log only (AF-12, todo #2982, Dec 7 2026).</strong>
+<code>Comserv::Util::RoleCheck</code> now exists with
+<code>roles_for_site</code>, <code>can</code> and a log-only
+<code>shadow</code>. The role-to-capability map is a Perl constant in the
+module (not JSON), so it is reviewed and committed through the Git page
+and is never applied to production by itself. The starting map copies
+today's rules: <code>ai_editor</code> admin/developer;
+<code>ai_page_newsletter_helper</code> admin/editor;
+<code>edit_pages</code> admin/developer/editor;
+<code>edit_newsletters</code> admin/editor; <code>view_admin_pages</code>
+admin/developer. Admin has every capability. <code>shadow</code> sits
+next to the AI Editor check, the Pages create/edit check, the newsletter
+role check and the PageAccess tier. It logs
+<code>ROLECHECK-SHADOW mismatch</code> lines when the new answer would
+differ and always returns the old answer. <code>EditorAccess</code> (the
+Chat helper) already delegates fully to RoleCheck. Phase 2 (switch the AI
+checks to enforce) waits for Shanta's OK after the mismatch lines have
+been read. Pages, newsletters and the rest of the app follow one feature
+at a time.</p>
+<h2 id="problem">Problem</h2>
+<p>Roles are checked in at least six different ways. Each place decides
+for itself which roles count and where the roles come from. The same
+person can be allowed in one screen and refused in the next, and some
+checks use the wrong site.</p>
+<h2 id="evidence">Evidence</h2>
+<p>How roles are defined today:</p>
+<ul>
+<li>Stored roles: <code>users.roles</code> (comma list, global).
+Per-site roles: <code>user_site_roles</code> rows (active, unexpired;
+<code>site_id</code> NULL = every site; the site named <code>none</code>
+grants nothing). <code>AccessCheck-&gt;stored_roles</code> and
+<code>-&gt;site_roles</code> read these.
+<code>AccessCheck-&gt;check</code> adds an rbac mode driven by
+<code>role_permissions</code> rows, with a legacy mode when that table
+is empty.</li>
+<li>Session roles: <code>$c-&gt;session-&gt;{roles}</code> is filled at
+login and only merges the roles of the login site. When someone browses
+another site, the session list can be wrong (too many or too few).
+<code>Root.pm</code> sets <code>is_admin</code> for the current site
+from <code>UserSiteRole</code> admin, which is the one place that is
+per-site.</li>
+</ul>
+<p>Where the checks disagree: | Place | Roles that pass | Role source |
+|---|---|---| | <code>Pages::_check_admin_access</code> (create/edit
+pages) | admin, developer, editor | session | |
+<code>Pages::_check_page_access</code> (read a page; list) | page
+<code>roles</code> comma list, <code>public</code> always passes, admin
+added if <code>is_admin</code> | session | |
+<code>Newsletter::_has_newsletter_admin_role</code> | admin, editor |
+session | | <code>AI2::_ai2_require_editor_role</code> (AI Editor) |
+admin, developer | session | | <code>PageAccess-&gt;tier</code> (AF-10
+hidden pages) | guest / member / admin (editor counts as member) |
+session | | <code>ModelCatalog::display_rank</code> | editor and member
+share rank 1 | session | | <code>EditorAccess</code> (new, Chat helper)
+| editor, admin | stored + <code>user_site_roles</code> for the current
+site |</p>
+<p>Other gaps:</p>
+<ul>
+<li>Developer can make Pages but not newsletters; that mismatch is why
+the helper is now editor/admin only.</li>
+<li><code>/page/&lt;code&gt;</code>
+(<code>Pages::_resolve_public_page</code>) does not look at page
+<code>status</code>. A draft with roles <code>public</code> can be read
+by anyone who knows the URL. Helper drafts avoid this by using roles
+<code>editor,admin</code>.</li>
+<li>Multi-role format: the Pages roles field is a comma list
+("editor,admin"). Until this change the create/edit menus offered only
+public / member / admin, so a page saved with <code>editor,admin</code>
+would have been reset to the first option on the next edit save. The
+four forms now have an "Editors and admins" option.</li>
+<li>An editor whose editor role is granted on a site other than the
+login site passes the helper's check (per-site DB lookup) but can still
+be refused on the Page itself, because <code>_check_page_access</code>
+reads the session.</li>
+</ul>
+<h2 id="impact">Impact</h2>
+<ul>
+<li>Confusing behaviour for editors and developers (allowed to create a
+page, refused for a newsletter, refused the AI Editor).</li>
+<li>A role granted per site can be ignored on another site (session
+merge).</li>
+<li>Drafts can leak if a checker forgets status or a creator forgets to
+limit roles.</li>
+<li>Every new feature copies one of the six patterns, so the mismatch
+grows.</li>
+</ul>
+<h2 id="solution-proposal-not-built">Solution (proposal; phase 1 built, see Status)</h2>
+<ol type="1">
+<li>One helper, extend <code>Util::AI::EditorAccess</code> (or move it
+to <code>Util::RoleCheck</code>): <code>roles_for_site($c,$site)</code>
+from stored + <code>user_site_roles</code>, cached per request on the
+stash, fails closed. <code>can($c, $capability)</code> maps a named
+capability to allowed roles in ONE table.</li>
+<li>Capabilities and roles (the matrix):</li>
+</ol>
+<table class="doc-table">
+<thead>
+<tr>
+<th>Capability</th>
+<th>guest</th>
+<th>member</th>
+<th>editor</th>
+<th>developer</th>
+<th>admin</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Read public pages</td>
+<td>yes</td>
+<td>yes</td>
+<td>yes</td>
+<td>yes</td>
+<td>yes</td>
+</tr>
+<tr>
+<td>Read member pages</td>
+<td>no</td>
+<td>yes</td>
+<td>yes</td>
+<td>yes</td>
+<td>yes</td>
+</tr>
+<tr>
+<td>Read hidden/restricted pages (AF-10)</td>
+<td>no</td>
+<td>no (unless listed)</td>
+<td>listed roles</td>
+<td>listed roles</td>
+<td>yes</td>
+</tr>
+<tr>
+<td>Read helper drafts (roles <code>editor,admin</code>)</td>
+<td>no</td>
+<td>no</td>
+<td>yes</td>
+<td>no</td>
+<td>yes</td>
+</tr>
+<tr>
+<td>Chat helper: Page &amp; newsletter helper and its tools</td>
+<td>no</td>
+<td>no</td>
+<td>yes</td>
+<td>no (only with editor or admin on the site)</td>
+<td>yes</td>
+</tr>
+<tr>
+<td>Create and edit pages (forms)</td>
+<td>no</td>
+<td>no</td>
+<td>yes</td>
+<td>yes</td>
+<td>yes</td>
+</tr>
+<tr>
+<td>Newsletter screens</td>
+<td>no</td>
+<td>no</td>
+<td>yes</td>
+<td>no</td>
+<td>yes</td>
+</tr>
+<tr>
+<td>AI Editor (/ai2/editor)</td>
+<td>no</td>
+<td>no</td>
+<td>no</td>
+<td>yes</td>
+<td>yes</td>
+</tr>
+</tbody>
+</table>
+<p>Open decision for Shanta: should developer keep page-form rights
+(today yes) and should it get newsletter rights (today no)? 3. Move
+callers one at a time behind <code>can()</code>, newest first: AF-11
+(done), then Newsletter, Pages admin, AI2. Keep <code>PageAccess</code>
+for page reads, but feed it the per-site role list instead of the
+session list. 4. Make <code>/page/&lt;code&gt;</code> refuse
+non-published pages unless the viewer is an editor/admin (separate small
+fix, needs its own todo). 5. Tests: one table-driven test per capability
+over guest/member/editor/developer/admin/editor+developer.</p>
+<h2 id="risk">Risk</h2>
+<ul>
+<li>Switching Pages/Newsletter from session roles to per-site lookup
+could lock out people who rely on the login-site merge. Mitigation:
+compare both in a log-only mode first.</li>
+<li>A DB failure fails closed, which could lock out editors briefly.
+Acceptable; the AI Editor path is unchanged.</li>
+<li>No schema change is needed. The status gap on
+<code>/page/&lt;code&gt;</code> is a behaviour change and needs Shanta's
+OK.</li>
+</ul>
+<h2 id="later-not-built-now">LATER (not built now)</h2>
+<ul>
+<li>#2943: the helper makes a "change page" (Page with
+<code>page_type</code> 'feature_guide', one per user-visible change,
+saved as draft). Tags go in the existing <code>keywords</code> JSON:
+<code>change_areas</code>, <code>audience</code>, <code>released</code>,
+<code>source_commits</code>. A <code>create_change_page</code> tool
+would use the same preview/OK flow and <code>editor,admin</code> draft
+readers.</li>
+<li>#2941: <code>list_feature_guides</code> should filter by the
+publication meta <code>nl_change_areas</code> (empty = all) once #2941
+stores it in <code>_parse_publication_meta</code> /
+<code>_encode_publication_meta</code>. Area-to-access mapping must come
+from the Nextcloud hosting plans.</li>
+</ul>
+    </div>
+</div>

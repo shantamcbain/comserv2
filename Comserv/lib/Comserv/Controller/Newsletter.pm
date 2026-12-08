@@ -377,40 +377,20 @@ sub create :Path('/mail/newsletter/create') :Args(0) {
             $c->res->redirect($c->uri_for('/mail/newsletter/create'));
             return;
         }
-        my $pub_meta = $self->_parse_publication_meta($publication->keywords, $publication->title);
-        my $meta = $self->_build_newsletter_meta_from_form(
-            $c, $target_site, $pub_meta->{series}, $nl_version, $custom_label, $publication
-        );
-        $title = $self->_build_newsletter_title($meta)
-            unless $title =~ /\S/;
-        $description = $self->_build_newsletter_description($meta)
-            unless $description =~ /\S/;
-        $page_code = $self->_normalize_newsletter_page_code($page_code)
-            || $self->_build_newsletter_page_code($meta);
-        my $exists = $c->model('DBEncy')->resultset('Page')->search(
-            { sitename => $target_site, page_code => $page_code },
-            { rows => 1 },
-        )->single;
-        if ($exists) {
-            $page_code .= '-b' . int(rand(900) + 100);
-        }
-
         eval {
-            my $page = $c->model('DBEncy')->resultset('Page')->create({
-                sitename    => $target_site,
-                menu        => 'newsletter',
-                page_code   => $page_code,
-                page_type   => 'newsletter',
-                title       => $title,
-                body        => $body,
-                description => $description,
-                keywords    => $self->_encode_newsletter_meta($meta),
-                status      => 'draft',
-                roles       => $roles,
-                share_with  => $share_with,
-                link_order  => 0,
-                created_by  => $c->session->{username} || 'admin',
-            });
+            my $page = $self->create_issue_draft($c,
+                publication  => $publication,
+                target_site  => $target_site,
+                title        => $title,
+                body         => $body,
+                description  => $description,
+                page_code    => $page_code,
+                nl_version   => $nl_version,
+                custom_label => $custom_label,
+                roles        => $roles,
+                share_with   => $share_with,
+            );
+            $page_code = $page->page_code;
             $self->logging->log_with_details($c, 'info', __FILE__, __LINE__, 'create',
                 "Newsletter page created: $page_code for $target_site");
             $c->flash->{success_msg} = "Newsletter draft created.";
@@ -449,6 +429,55 @@ sub create :Path('/mail/newsletter/create') :Args(0) {
         template          => 'newsletter/create.tt',
     );
     $c->forward($c->view('TT'));
+}
+
+# ─── Shared draft-issue creation ────────────────────────────────────────────
+# One place that builds and saves a NEW newsletter issue as status 'draft'.
+# Used by the /mail/newsletter/create form above and by the Chat-with-AI
+# "Page & newsletter helper" (Model::AI2::EditorTools, AF-11). It only creates
+# the page row: it never sends, schedules or publishes. Dies if the save fails.
+# Callers check the user's role and that $publication belongs to the site.
+sub create_issue_draft {
+    my ($self, $c, %a) = @_;
+    my $publication = $a{publication} or die "publication is required\n";
+    my $target_site = $a{target_site} or die "target_site is required\n";
+    my $title       = $a{title}       // '';
+    my $description = $a{description} // '';
+    my $page_code   = $a{page_code}   // '';
+
+    my $pub_meta = $self->_parse_publication_meta($publication->keywords, $publication->title);
+    my $meta = $self->_build_newsletter_meta_from_form(
+        $c, $target_site, $pub_meta->{series}, $a{nl_version} // '', $a{custom_label} // '', $publication
+    );
+    $title = $self->_build_newsletter_title($meta)
+        unless $title =~ /\S/;
+    $description = $self->_build_newsletter_description($meta)
+        unless $description =~ /\S/;
+    $page_code = $self->_normalize_newsletter_page_code($page_code)
+        || $self->_build_newsletter_page_code($meta);
+    my $exists = $c->model('DBEncy')->resultset('Page')->search(
+        { sitename => $target_site, page_code => $page_code },
+        { rows => 1 },
+    )->single;
+    if ($exists) {
+        $page_code .= '-b' . int(rand(900) + 100);
+    }
+
+    return $c->model('DBEncy')->resultset('Page')->create({
+        sitename    => $target_site,
+        menu        => 'newsletter',
+        page_code   => $page_code,
+        page_type   => 'newsletter',
+        title       => $title,
+        body        => $a{body} // '',
+        description => $description,
+        keywords    => $self->_encode_newsletter_meta($meta),
+        status      => 'draft',
+        roles       => (defined $a{roles} && length $a{roles}) ? $a{roles} : 'public',
+        share_with  => $a{share_with} // '',
+        link_order  => 0,
+        created_by  => $a{created_by} // ($c->session->{username} || 'admin'),
+    });
 }
 
 # JSON: next version, title, slug, description for create form
@@ -2844,7 +2873,12 @@ sub _has_newsletter_admin_role {
     } elsif ($roles) {
         push @flat, grep { $_ ne '' } split /\s*,\s*/, $roles;
     }
-    return grep { /^(admin|editor)$/i } @flat;
+    my @match = grep { /^(admin|editor)$/i } @flat;
+    # AF-12 phase 1 (todo #2982): log-only comparison with Util::RoleCheck. Result unchanged
+    # (count in scalar context, the matching roles in list context, as before).
+    require Comserv::Util::RoleCheck;
+    Comserv::Util::RoleCheck::shadow($c, 'edit_newsletters', scalar(@match) ? 1 : 0, 'Newsletter::_has_newsletter_admin_role');
+    return wantarray ? @match : scalar(@match);
 }
 
 __PACKAGE__->meta->make_immutable;

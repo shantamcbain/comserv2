@@ -264,7 +264,8 @@ sub build_system_prompt {
     my $uname = eval { $c->session->{username} } || '';
     require Comserv::Model::AI2::ChatIntent;
     my $editor_agent = Comserv::Model::AI2::ChatIntent::is_editor_agent($args{agent_id})
-        || $args{skip_app_writes};
+        || $args{skip_app_writes}
+        || (lc($args{agent_id} // '') eq 'page_newsletter_helper');   # AF-11
     if ($uname && lc($uname) ne 'guest' && !$editor_agent) {
         my $hd_contract = eval {
             require Comserv::Model::AI2::HelpDeskTicketCreate;
@@ -551,14 +552,47 @@ sub process {
     push @thinking, 'agent_id=' . ($args{agent_id} // '(none)');
 
     require Comserv::Model::AI2::ChatIntent;
+    # AF-11: the Page & newsletter helper (agent page_newsletter_helper) is for
+    # content editors. Its chat must not be hijacked by the todo / ticket /
+    # invoice intercepts ("write a newsletter about the new invoice feature").
+    # Whether the caller may actually use it is checked below (agent_allowed).
+    my $helper_agent = eval {
+        require Comserv::Model::AI2::EditorTools;
+        Comserv::Model::AI2::EditorTools->is_helper_agent($args{agent_id});
+    } ? 1 : 0;
     my $editor_todo_skip = Comserv::Model::AI2::ChatIntent::is_editor_agent($args{agent_id})
-        || $args{skip_app_writes};
+        || $args{skip_app_writes} || $helper_agent;
 
     # Declare early so visible for both enrich skipping and the later editor
     # process trace append (the latter was causing the "Global symbol" compile error).
     my $surface   = $args{surface} || '';
     my $is_editor = ($surface eq 'editor')
         || Comserv::Model::AI2::ChatIntent::is_editor_agent($args{agent_id});
+
+    # AF-11: a pending Page / newsletter-draft preview waits for the user's own
+    # next message ("OK", "confirm CODE", "cancel"). The model cannot confirm
+    # for the user. Any other message discards the pending preview.
+    my $et_hit = eval {
+        require Comserv::Model::AI2::EditorTools;
+        my $etools = eval { $c->model('AI2::EditorTools') };
+        $etools = Comserv::Model::AI2::EditorTools->new if !$etools || !ref $etools;
+        $etools->try_chat_confirm($c, prompt => $prompt);
+    };
+    if ($@) {
+        $self->logging->log_with_details($c, 'error', __FILE__, __LINE__, 'process',
+            "EditorTools try_chat_confirm threw: $@");
+    }
+    if ($et_hit && $et_hit->{handled}) {
+        push @thinking, 'Handled by editor tools (no LLM)';
+        return {
+            success             => 1,
+            response            => $et_hit->{response} // '',
+            model               => $et_hit->{model} // '(editor-tools)',
+            provider            => $et_hit->{provider} // 'ai2-editor-tools',
+            editor_tool_action  => $et_hit->{editor_tool_action},
+            thinking            => \@thinking,
+        };
+    }
 
     # HelpDesk-ticket AGENT first — must beat TodoCreate when the prompt
     # mentions both "ticket" and "todo" (3180 / 6510 hijack).
@@ -826,6 +860,24 @@ sub process {
                 }
             }
         }
+    }
+
+    # AF-11: server-built context for the Page & newsletter helper (current site
+    # and the newsletters this editor may use). Only when agent_allowed kept the
+    # agent, i.e. the caller has the editor/admin/developer role on this site.
+    if ($helper_agent && lc($args{agent_id} // '') eq 'page_newsletter_helper') {
+        my $ctx = eval {
+            my $etools = eval { $c->model('AI2::EditorTools') };
+            $etools = Comserv::Model::AI2::EditorTools->new if !$etools || !ref $etools;
+            $etools->context_block($c);
+        };
+        if ($@) {
+            $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__, 'process',
+                "EditorTools context_block failed: $@");
+        }
+        $args{page_context} = join("\n\n", grep { defined $_ && length $_ } $args{page_context}, $ctx) if $ctx;
+        $args{_auto_enrich_done} = 1;     # no web enrich for page/newsletter drafting
+        delete $args{use_search};
     }
 
     my $messages = $self->build_messages($args{history}, $prompt);
@@ -1141,6 +1193,29 @@ sub process {
     # Skipped when the Router already ran it as the failover post-check.
     if ($gturn && $gturn->{enforce} && $resp && $resp->{success} && !$resp->{postchecked}) {
         $resp->{response} = $grounding->finish_turn($c, $gturn, $resp->{response} // '', \@thinking);
+    }
+
+    # AF-11: Page & newsletter helper. Strip the model's action block, check the
+    # role for this site, and replace it with a server-built preview (or the
+    # feature-guide list). Creates nothing; the user must reply OK.
+    my $editor_tool_action;
+    if ($helper_agent && $resp && $resp->{success}) {
+        my $pr = eval {
+            my $etools = eval { $c->model('AI2::EditorTools') };
+            $etools = Comserv::Model::AI2::EditorTools->new if !$etools || !ref $etools;
+            $etools->process_reply($c, agent_id => $args{agent_id}, response => $resp->{response} // '');
+        };
+        if ($@ || !$pr) {
+            $self->logging->log_with_details($c, 'error', __FILE__, __LINE__, 'process',
+                "EditorTools process_reply failed: " . ($@ || 'no result'));
+            # Fail closed: never show a raw action block.
+            $resp->{response} = Comserv::Model::AI2::EditorTools->strip_action_blocks($resp->{response} // '');
+        } else {
+            $resp->{response} = $pr->{response};
+            $editor_tool_action = $pr->{action};
+            push @thinking, 'Editor tool: ' . ($pr->{action}{tool} // '') . ' -> ' . ($pr->{action}{status} // '')
+                if $pr->{action};
+        }
     }
 
     # ── Auto-enrich when in-app context is insufficient (Shanta 2026-09-14) ──
@@ -1519,6 +1594,7 @@ sub process {
         all_exhausted   => $resp->{all_exhausted},
         finish_reason   => $resp->{finish_reason},
         reply_cut       => $resp->{reply_cut} ? 1 : 0,
+        ($editor_tool_action ? (editor_tool_action => $editor_tool_action) : ()),
         ($quota_msg ? (system_warning => $quota_msg, quota_switched => 1) : ()),
     };
 }
