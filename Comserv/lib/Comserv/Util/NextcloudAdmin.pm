@@ -507,4 +507,42 @@ sub set_quota {
     return { ok => 1, id => $id };
 }
 
+
+# Authenticated CalDAV request for the admin user's own calendars only. The
+# app password never leaves this package: callers pass a path and get back
+# { code, headers, body }. Paths outside /remote.php/dav/calendars/<admin>/
+# are refused so this cannot become a general Nextcloud proxy.
+sub dav_request {
+    my ($method, $path, %opt) = @_;
+    $method = uc($method // '');
+    return { ok => 0, code => 0, error => 'Unsupported DAV method.' }
+        unless $method =~ /\A(?:PROPFIND|REPORT|GET|PUT|DELETE)\z/;
+    my $user = admin_user();
+    my $home = '/remote.php/dav/calendars/' . $user . '/';
+    return { ok => 0, code => 0, error => 'DAV path is outside the admin calendar home.' }
+        unless defined $path && index($path, $home) == 0 && $path !~ /\.\.|[\r\n]/;
+    my $password = _load_password();
+    return { ok => 0, code => 0, error => 'No Nextcloud app password is stored.' }
+        unless length $password;
+    require HTTP::Request;
+    my $req = HTTP::Request->new($method => $BASE . $path);
+    $req->header('Depth' => $opt{depth}) if defined $opt{depth};
+    $req->header('Content-Type' => $opt{content_type}) if defined $opt{content_type};
+    $req->header('If-Match' => $opt{if_match}) if defined $opt{if_match};
+    $req->header('If-None-Match' => $opt{if_none_match}) if defined $opt{if_none_match};
+    $req->content($opt{body}) if defined $opt{body};
+    $req->authorization_basic($user, $password);
+    my $res = _ua()->request($req);
+    my $code = $res->code || 0;
+    $logging->log_with_details(undef, 'info', __FILE__, __LINE__, 'dav_request',
+        "Nextcloud DAV $method HTTP $code");
+    return {
+        ok      => ($code >= 200 && $code < 300) ? 1 : 0,
+        code    => $code,
+        etag    => scalar($res->header('ETag')),
+        body    => scalar($res->decoded_content // ''),
+        error   => ($code == 401 || $code == 403) ? 'Nextcloud rejected the app password.' : '',
+    };
+}
+
 1;

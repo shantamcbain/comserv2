@@ -307,7 +307,7 @@ sub _dbh_list_columns {
 # JSON slot / env admin user via a direct DBI connect so RemoteDB::_load_config
 # cannot discard an in-memory username override.
 sub _get_fresh_dbh {
-    my ($self, $c, $database) = @_;
+    my ($self, $c, $database, $require_admin) = @_;
     require Comserv::Model::RemoteDB;
     my $remote_db = Comserv::Model::RemoteDB->new();
     $remote_db->config({});
@@ -330,6 +330,7 @@ sub _get_fresh_dbh {
     my ($admin_user, $admin_pass, $admin_src) =
         $self->_resolve_admin_creds($all_conns, $database);
 
+    my $last_admin_err = '';
     if ($admin_user && $admin_pass) {
         for my $conn_name (@group_conns) {
             my $cfg = $all_conns->{$conn_name}{config} || {};
@@ -343,6 +344,13 @@ sub _get_fresh_dbh {
                 );
                 return $dbh;
             }
+            $last_admin_err = $DBI::errstr // '';
+        }
+        if ($require_admin) {
+            die "DDL refused to fall back from admin user '$admin_user' ($admin_src) "
+              . "for '$database'. Last connect error: "
+              . ($last_admin_err || 'none')
+              . ". The application user is not used for CREATE/ALTER.";
         }
         $self->logging->log_with_details(
             $c, 'warn', __FILE__, __LINE__, '_get_fresh_dbh',
@@ -350,6 +358,11 @@ sub _get_fresh_dbh {
         );
     }
     else {
+        if ($require_admin) {
+            die "DDL refused: no admin DB user configured for '$database' "
+              . "(DatabaseCredentials/env/JSON *_admin empty). "
+              . "The application user is not used for CREATE/ALTER.";
+        }
         $self->logging->log_with_details(
             $c, 'warn', __FILE__, __LINE__, '_get_fresh_dbh',
             "No admin DB user configured for '$database' (DatabaseCredentials/env/JSON *_admin empty); using ordinary connection"
@@ -1378,7 +1391,8 @@ sub create_table_from_result :Path('/schema-comparison/create_table_from_result'
             die "Invalid database: $database";
         }
 
-        my $dbh = $schema->storage->dbh;
+        # App schema handle is comserv_app, which has no CREATE. DDL uses admin.
+        my $dbh = $self->_get_fresh_dbh($c, $database, 1);
 
         # Get table name from the loaded Result class
         my $table_name = $class_name->table;
@@ -1429,8 +1443,9 @@ sub create_table_from_result :Path('/schema-comparison/create_table_from_result'
             } catch {
                 my $deploy_error = $_;
                 eval { $dbh->do('SET FOREIGN_KEY_CHECKS=1') };
-                if ($deploy_error =~ /access denied|permission/i) {
-                    die "Database user lacks CREATE TABLE privilege for '$table_name': $deploy_error";
+                if ($deploy_error =~ /access denied|command denied|permission/i) {
+                    my $ddl_user = $c->stash->{schema_compare_ddl_user} // '';
+                    die "Database user '$ddl_user' lacks CREATE TABLE privilege for '$table_name': $deploy_error";
                 } else {
                     die "Failed to deploy table '$table_name': $deploy_error";
                 }
@@ -1612,8 +1627,8 @@ sub remove_field_from_table :Path('/schema-comparison/remove_field_from_table') 
     }
 
     try {
-        my $model_name = $database eq 'ency' ? 'DBEncy' : 'DBForager';
-        my $dbh = $c->model($model_name)->schema->storage->dbh;
+        # Same rule as Create Table: DROP COLUMN must not use comserv_app.
+        my $dbh = $self->_get_fresh_dbh($c, $database, 1);
 
         my $sql = "ALTER TABLE `$safe_table` DROP COLUMN `$safe_field`";
         $dbh->do($sql);
