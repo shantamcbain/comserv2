@@ -34,6 +34,8 @@ like($cmd, qr/\bsetsid nohup '\/usr\/bin\/hermes' dashboard\b/, 'fallback still 
 like($cmd, qr{< /dev/null}, 'detached dashboard never reads the dev server terminal');
 like($cmd, qr/systemd-run --user --collect --no-block/, 'launch leaves the server cgroup via a user service');
 unlike($cmd, qr/--slice-inherit/, 'launch does not stay in the caller slice');
+unlike($cmd, qr/exec setsid/, 'systemd launch does not setsid; that exits the service at once');
+like($cmd, qr{-- '/usr/bin/hermes' dashboard --isolated}, 'systemd launch is hermes itself, so the unit stays up');
 unlike($cmd, qr/API_KEY|PASSWORD|SECRET/, 'launch command does not embed secrets');
 
 # --- lock: a second concurrent start is refused immediately ------------------

@@ -7,10 +7,21 @@ BEGIN { extends 'Catalyst::Controller'; }
 use Try::Tiny;
 use Comserv::Model::Site;
 use Comserv::Util::CloudflareManager;
+use File::Path qw(remove_tree);
 has 'logging' => (
     is => 'ro',
     default => sub { Comserv::Util::Logging->instance }
 );
+
+# CA-20261205-30: a site name is used as a path component (site directory delete).
+# Accept only a plain site identifier; anything else is refused before it can
+# escape root/. Returns 1 when safe, 0 when not.
+sub _is_safe_site_name {
+    my ($name) = @_;
+    return 0 unless defined $name;
+    return ($name =~ /^[A-Za-z0-9_-]{1,64}$/) ? 1 : 0;
+}
+
 sub index :Path :Args(0) {
     my ( $self, $c ) = @_;
 
@@ -476,6 +487,19 @@ sub delete :Path('delete') :Args(0) {
     
     # If we have a name but no ID, look up the site by name
     if (!$site_id && $site_name) {
+        # CA-20261205-30: the name arrives from the request and is later used as
+        # a path component. Refuse anything that is not a plain site identifier.
+        unless ($self->_is_safe_site_name($site_name)) {
+            $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__, 'delete',
+                "refused site_name: $site_name");
+            push @{$c->stash->{debug_errors}}, "Invalid site name.";
+            $c->stash(
+                template => 'site/error.tt',
+                title => 'Site Deletion Error',
+                error_message => 'Invalid site name.',
+            );
+            return;
+        }
         my $site = $c->model('Site')->get_site_details_by_name($c, $site_name);
         if ($site) {
             $site_id = $site->id;
@@ -543,11 +567,35 @@ sub delete :Path('delete') :Args(0) {
                         "Failed to delete controller file: $!");
                 }
                 
-                # Delete the site's template directory if it exists
-                my $template_dir = "/home/shanta/PycharmProjects/comserv/Comserv/root/$site_name";
-                if (-d $template_dir) {
-                    system("rm -rf $template_dir") == 0 or $self->logging->log_with_details($c, 'error', __FILE__, __LINE__, 'delete', 
-                        "Failed to delete template directory: $!");
+                # Delete the site's template directory if it exists.
+                # CA-20261205-30: names are validated before reaching here and are
+                # checked again before use as a path component. remove_tree() is
+                # in-process — no shell, so no quoting/injection surface — and is
+                # skipped if the name would resolve outside root/.
+                if ($self->_is_safe_site_name($site_name)) {
+                    my $template_dir;
+                    my $dir_ok = eval {
+                        $template_dir = $c->path_to('root', $site_name)->stringify;
+                        my $root_dir  = $c->path_to('root')->stringify;
+                        CORE::index("$template_dir/", "$root_dir/") == 0;   # must stay under root/
+                    };
+                    if ($dir_ok && $template_dir && -d $template_dir) {
+                        my ($errs, $removed) = remove_tree($template_dir, { error => \my $err });
+                        if ($err && @$err) {
+                            my $msg = join '; ', map { ($_->{error} || '') . " $_->{file}" } @$err;
+                            $self->logging->log_with_details($c, 'error', __FILE__, __LINE__, 'delete',
+                                "Failed to delete template directory $template_dir: $msg");
+                        } else {
+                            $self->logging->log_with_details($c, 'info', __FILE__, __LINE__, 'delete',
+                                "Removed template directory $template_dir ($removed entries)");
+                        }
+                    } elsif (!$dir_ok) {
+                        $self->logging->log_with_details($c, 'error', __FILE__, __LINE__, 'delete',
+                            "Refused template directory outside root/: $template_dir");
+                    }
+                } else {
+                    $self->logging->log_with_details($c, 'error', __FILE__, __LINE__, 'delete',
+                        "Skipped template directory delete for unsafe site name: " . ($site_name // 'none'));
                 }
                 
                 $self->logging->log_with_details($c, 'info', __FILE__, __LINE__, 'delete', 

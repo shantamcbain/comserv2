@@ -8,6 +8,7 @@ use Try::Tiny;
 use JSON qw(decode_json);
 use Comserv::Util::Logging;
 use Comserv::Util::AdminAuth;
+use Comserv::Util::SqlIdent;
 use Comserv::Util::DatabaseEnv;
 use Data::Dumper;
 use POSIX qw(WNOHANG);
@@ -306,7 +307,7 @@ sub _dbh_list_columns {
 # JSON slot / env admin user via a direct DBI connect so RemoteDB::_load_config
 # cannot discard an in-memory username override.
 sub _get_fresh_dbh {
-    my ($self, $c, $database) = @_;
+    my ($self, $c, $database, $require_admin) = @_;
     require Comserv::Model::RemoteDB;
     my $remote_db = Comserv::Model::RemoteDB->new();
     $remote_db->config({});
@@ -329,6 +330,7 @@ sub _get_fresh_dbh {
     my ($admin_user, $admin_pass, $admin_src) =
         $self->_resolve_admin_creds($all_conns, $database);
 
+    my $last_admin_err = '';
     if ($admin_user && $admin_pass) {
         for my $conn_name (@group_conns) {
             my $cfg = $all_conns->{$conn_name}{config} || {};
@@ -342,6 +344,13 @@ sub _get_fresh_dbh {
                 );
                 return $dbh;
             }
+            $last_admin_err = $DBI::errstr // '';
+        }
+        if ($require_admin) {
+            die "DDL refused to fall back from admin user '$admin_user' ($admin_src) "
+              . "for '$database'. Last connect error: "
+              . ($last_admin_err || 'none')
+              . ". The application user is not used for CREATE/ALTER.";
         }
         $self->logging->log_with_details(
             $c, 'warn', __FILE__, __LINE__, '_get_fresh_dbh',
@@ -349,6 +358,11 @@ sub _get_fresh_dbh {
         );
     }
     else {
+        if ($require_admin) {
+            die "DDL refused: no admin DB user configured for '$database' "
+              . "(DatabaseCredentials/env/JSON *_admin empty). "
+              . "The application user is not used for CREATE/ALTER.";
+        }
         $self->logging->log_with_details(
             $c, 'warn', __FILE__, __LINE__, '_get_fresh_dbh',
             "No admin DB user configured for '$database' (DatabaseCredentials/env/JSON *_admin empty); using ordinary connection"
@@ -680,6 +694,16 @@ sub sync_primary_key_to_table :Path('/schema-comparison/sync_primary_key_to_tabl
     my $table_name = $json_data->{table_name};
     my $database = $json_data->{database};
     
+    my $safe_table = Comserv::Util::SqlIdent::check($table_name);
+    unless (defined $safe_table) {
+        $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__, 'sync_primary_key_to_table',
+            "rejected identifier: " . ($table_name // 'undef'));
+        $c->response->status(400);
+        $c->stash(json => { success => 0, error => 'Invalid identifier: table_name must be a plain SQL identifier' });
+        $c->forward('View::JSON');
+        return;
+    }
+
     try {
         my $result_table_mapping = Comserv::Util::Schema::ResultParser->new->build_result_table_mapping($database, $c);
         my $table_key = lc($table_name);
@@ -695,10 +719,10 @@ sub sync_primary_key_to_table :Path('/schema-comparison/sync_primary_key_to_tabl
         my $dbh = $self->_get_fresh_dbh($c, $database);
         
         # Try to drop existing PK first, ignore error if none exists
-        eval { $dbh->do("ALTER TABLE $table_name DROP PRIMARY KEY") };
+        eval { $dbh->do("ALTER TABLE $safe_table DROP PRIMARY KEY") };
         
         # Add new PK
-        my $sql = "ALTER TABLE $table_name ADD PRIMARY KEY ($pk_list)";
+        my $sql = "ALTER TABLE $safe_table ADD PRIMARY KEY ($pk_list)";
         $dbh->do($sql);
         
         $c->stash(json => {
@@ -739,6 +763,16 @@ sub sync_unique_constraint_to_table :Path('/schema-comparison/sync_unique_constr
     my $database = $json_data->{database};
     my $constraint_name = $json_data->{constraint_name};
     
+    my $safe_table = Comserv::Util::SqlIdent::check($table_name);
+    unless (defined $safe_table) {
+        $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__, 'sync_unique_constraint_to_table',
+            "rejected identifier: " . ($table_name // 'undef'));
+        $c->response->status(400);
+        $c->stash(json => { success => 0, error => 'Invalid identifier: table_name must be a plain SQL identifier' });
+        $c->forward('View::JSON');
+        return;
+    }
+
     try {
         my $result_table_mapping = Comserv::Util::Schema::ResultParser->new->build_result_table_mapping($database, $c);
         my $table_key = lc($table_name);
@@ -753,11 +787,20 @@ sub sync_unique_constraint_to_table :Path('/schema-comparison/sync_unique_constr
         
         my $dbh = $self->_get_fresh_dbh($c, $database);
         
+        # Constraint name and columns come from Result files: validate before interpolating.
+        my $safe_constraint = Comserv::Util::SqlIdent::check($constraint_name);
+        my $safe_cols       = Comserv::Util::SqlIdent::check($cols_list);
+        unless (defined $safe_constraint && defined $safe_cols) {
+            $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__, 'sync_unique_constraint_to_table',
+                "rejected identifier: $table_name.$constraint_name ($cols_list)");
+            die "Invalid identifier: constraint name/columns must be plain SQL identifiers\n";
+        }
+
         # Try to drop existing index first, ignore error if none exists
-        eval { $dbh->do("ALTER TABLE $table_name DROP INDEX $constraint_name") };
+        eval { $dbh->do("ALTER TABLE $safe_table DROP INDEX $safe_constraint") };
         
         # Add new constraint
-        my $sql = "ALTER TABLE $table_name ADD CONSTRAINT $constraint_name UNIQUE ($cols_list)";
+        my $sql = "ALTER TABLE $safe_table ADD CONSTRAINT $safe_constraint UNIQUE ($safe_cols)";
         $dbh->do($sql);
         
         $c->stash(json => {
@@ -1313,15 +1356,30 @@ sub create_table_from_result :Path('/schema-comparison/create_table_from_result'
     try {
         # Load the Result class dynamically
         # result_name may contain '/' from scan_result_directory_recursive (subdir prefix);
-        # convert to '::' so the eval'd require is valid Perl
+        # convert to '::' so the class name is valid Perl.
+        # Validate it first: components of [A-Za-z0-9_] joined by single '/', no empty
+        # component, no leading/trailing slash, no '..'. (Comserv::Util::SqlIdent::check
+        # is a plain/dotted SQL identifier validator, not this slashed class path — do
+        # not "unify" them.)
+        unless (defined $result_name && length($result_name) <= 200
+                && $result_name =~ m{\A[A-Za-z0-9_]+(?:/[A-Za-z0-9_]+)*\z}) {
+            $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__, 'create_table_from_result',
+                "rejected result_name: $result_name");
+            die "Invalid result_name\n";
+        }
+
         my $namespace  = $database eq 'ency' ? 'Ency' : 'Forager';
         (my $result_path = $result_name) =~ s{/}{::}g;
         my $class_name = "Comserv::Model::Schema::${namespace}::Result::${result_path}";
 
-        eval "require $class_name";
-        if ($@) {
-            die "Could not load Result class '$class_name': $@";
-        }
+        # Require by file path (a lexical path require is not a string eval and cannot
+        # execute code coming from the request data).
+        (my $class_file = $class_name) =~ s{::}{/}g;
+        $class_file .= '.pm';
+        eval { require $class_file; 1 } or do {
+            my $e = $@ || 'unknown error';
+            die "Could not load Result class '$class_name': $e";
+        };
 
         # Get the schema / DBH
         my $schema;
@@ -1333,12 +1391,20 @@ sub create_table_from_result :Path('/schema-comparison/create_table_from_result'
             die "Invalid database: $database";
         }
 
-        my $dbh = $schema->storage->dbh;
+        # App schema handle is comserv_app, which has no CREATE. DDL uses admin.
+        my $dbh = $self->_get_fresh_dbh($c, $database, 1);
 
         # Get table name from the loaded Result class
         my $table_name = $class_name->table;
         unless ($table_name) {
             die "Could not retrieve table name from Result class '$class_name'";
+        }
+        # DROP TABLE / CREATE TABLE below are built from this name: validate it.
+        my $safe_table = Comserv::Util::SqlIdent::check($table_name);
+        unless (defined $safe_table) {
+            $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__, 'create_table_from_result',
+                "rejected identifier: $table_name");
+            die "Invalid identifier: table name must be a plain SQL identifier\n";
         }
 
         # Check if table exists
@@ -1348,7 +1414,7 @@ sub create_table_from_result :Path('/schema-comparison/create_table_from_result'
 
         # Handle force_recreate: drop the table if it exists but is empty
         if ($table_exists && $force_recreate) {
-            my ($row_count) = $dbh->selectrow_array("SELECT COUNT(*) FROM `$table_name`");
+            my ($row_count) = $dbh->selectrow_array("SELECT COUNT(*) FROM `$safe_table`");
             if ($row_count > 0) {
                 die "Cannot force-recreate table '$table_name' — it contains $row_count rows. "
                   . "Delete all rows first, or use the per-field sync buttons instead.";
@@ -1356,7 +1422,7 @@ sub create_table_from_result :Path('/schema-comparison/create_table_from_result'
             $self->logging->log_with_details($c, 'info', __FILE__, __LINE__, 'create_table_from_result',
                 "force_recreate: dropping empty table '$table_name'");
             $dbh->do("SET FOREIGN_KEY_CHECKS=0");
-            $dbh->do("DROP TABLE `$table_name`");
+            $dbh->do("DROP TABLE `$safe_table`");
             $dbh->do("SET FOREIGN_KEY_CHECKS=1");
             $table_exists = undef;  # proceed to creation below
         }
@@ -1377,8 +1443,9 @@ sub create_table_from_result :Path('/schema-comparison/create_table_from_result'
             } catch {
                 my $deploy_error = $_;
                 eval { $dbh->do('SET FOREIGN_KEY_CHECKS=1') };
-                if ($deploy_error =~ /access denied|permission/i) {
-                    die "Database user lacks CREATE TABLE privilege for '$table_name': $deploy_error";
+                if ($deploy_error =~ /access denied|command denied|permission/i) {
+                    my $ddl_user = $c->stash->{schema_compare_ddl_user} // '';
+                    die "Database user '$ddl_user' lacks CREATE TABLE privilege for '$table_name': $deploy_error";
                 } else {
                     die "Failed to deploy table '$table_name': $deploy_error";
                 }
@@ -1523,6 +1590,17 @@ sub remove_field_from_table :Path('/schema-comparison/remove_field_from_table') 
     my $database    = $json_data->{database};
     my $confirmed   = $json_data->{confirmed};
 
+    # P1 hardening: begin() only requires a logged-in account, but this action drops a
+    # column, so require a real admin on top of it (same helper as ::Admin::NetworkMap).
+    unless ($self->admin_auth->check_admin_access($c, 'remove_field_from_table')) {
+        $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__, 'remove_field_from_table',
+            "Access denied: user does not have admin access to drop column '$field_name' from '$table_name'");
+        $c->response->status(403);
+        $c->stash(json => { success => 0, error => 'Access denied' });
+        $c->forward('View::JSON');
+        return;
+    }
+
     unless ($table_name && $field_name && $database) {
         $c->response->status(400);
         $c->stash(json => { success => 0, error => 'Missing required parameters: table_name, field_name, database' });
@@ -1537,11 +1615,22 @@ sub remove_field_from_table :Path('/schema-comparison/remove_field_from_table') 
         return;
     }
 
-    try {
-        my $model_name = $database eq 'ency' ? 'DBEncy' : 'DBForager';
-        my $dbh = $c->model($model_name)->schema->storage->dbh;
+    my $safe_table = Comserv::Util::SqlIdent::check($table_name);
+    my $safe_field = Comserv::Util::SqlIdent::check($field_name);
+    unless (defined $safe_table && defined $safe_field) {
+        $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__, 'remove_field_from_table',
+            "rejected identifier: $table_name.$field_name");
+        $c->response->status(400);
+        $c->stash(json => { success => 0, error => 'Invalid identifier: table_name/field_name must be a plain SQL identifier' });
+        $c->forward('View::JSON');
+        return;
+    }
 
-        my $sql = "ALTER TABLE `$table_name` DROP COLUMN `$field_name`";
+    try {
+        # Same rule as Create Table: DROP COLUMN must not use comserv_app.
+        my $dbh = $self->_get_fresh_dbh($c, $database, 1);
+
+        my $sql = "ALTER TABLE `$safe_table` DROP COLUMN `$safe_field`";
         $dbh->do($sql);
 
         $self->logging->log_with_details($c, 'info', __FILE__, __LINE__, 'remove_field_from_table',
@@ -1563,10 +1652,18 @@ sub remove_field_from_table :Path('/schema-comparison/remove_field_from_table') 
 sub get_table_field_info {
     my ($self, $c, $table_name, $field_name, $database) = @_;
 
+    my $safe_table = Comserv::Util::SqlIdent::check($table_name);
+    my $safe_field = Comserv::Util::SqlIdent::check($field_name);
+    unless (defined $safe_table && defined $safe_field) {
+        $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__, 'get_table_field_info',
+            "rejected identifier: $table_name.$field_name");
+        die "Invalid identifier: table_name/field_name must be a plain SQL identifier";
+    }
+
     # Use RemoteDB for fresh connection — avoids stale cached model handles
     my $dbh = $self->_get_fresh_dbh($c, $database);
     
-    my $sth = $dbh->prepare("DESCRIBE $table_name $field_name");
+    my $sth = $dbh->prepare("DESCRIBE $safe_table $safe_field");
     $sth->execute();
     my $row = $sth->fetchrow_hashref;
     
@@ -1821,7 +1918,16 @@ sub _insert_result_field_block {
 
 sub update_table_field_from_result {
     my ($self, $c, $table_name, $field_name, $database, $result_field_info) = @_;
-    
+
+    # table/column names reach this DDL unquoted and unparameterised: validate first.
+    my $safe_table = Comserv::Util::SqlIdent::check($table_name);
+    my $safe_field = Comserv::Util::SqlIdent::check_column_def($field_name);
+    unless (defined $safe_table && defined $safe_field) {
+        $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__, 'update_table_field_from_result',
+            "rejected identifier: " . ($table_name // 'undef') . "." . ($field_name // 'undef'));
+        die "Invalid identifier: table_name/field_name must be a plain SQL identifier\n";
+    }
+
     my $data_type = $result_field_info->{data_type};
     
     # Map DBIx::Class types to MariaDB types
@@ -1844,6 +1950,9 @@ sub update_table_field_from_result {
     }
     
     my $nullable = $result_field_info->{is_nullable} ? "NULL" : "NOT NULL";
+
+    my $dbh = $self->_get_fresh_dbh($c, $database);
+
     my $default = "";
     if (defined $result_field_info->{default_value}) {
         my $def_val = $result_field_info->{default_value};
@@ -1851,23 +1960,19 @@ sub update_table_field_from_result {
         if (ref($def_val) eq 'SCALAR') {
             $def_val = $$def_val;
         }
-        # Check if this is a SQL literal (CURRENT_TIMESTAMP, NOW(), etc) - these don't need quotes
-        if ($def_val =~ /^(CURRENT_TIMESTAMP|NOW\(\)|CURRENT_DATE|CURRENT_TIME|NULL)$/i) {
-            $default = "DEFAULT $def_val";
-        } else {
-            $default = "DEFAULT '$def_val'";
-        }
+        # SQL literals (CURRENT_TIMESTAMP, NOW(), ...) are whitelisted unquoted by
+        # sql_literal(); everything else is quoted through the handle so a default
+        # value can never terminate the SQL string.
+        $default = "DEFAULT " . Comserv::Util::SqlIdent::sql_literal($dbh, $def_val);
     }
     
     my $extra = "";
     $extra = "AUTO_INCREMENT" if $result_field_info->{is_auto_increment};
     
-    my $dbh = $self->_get_fresh_dbh($c, $database);
-
     # Check if column exists to determine if we should use ADD or MODIFY
     my $column_exists = 0;
     try {
-        my $sth = $dbh->prepare("SHOW COLUMNS FROM $table_name LIKE ?");
+        my $sth = $dbh->prepare("SHOW COLUMNS FROM $safe_table LIKE ?");
         $sth->execute($field_name);
         $column_exists = 1 if $sth->fetchrow_hashref;
     } catch {
@@ -1875,7 +1980,7 @@ sub update_table_field_from_result {
     };
 
     my $action = $column_exists ? "MODIFY COLUMN" : "ADD COLUMN";
-    my $sql = "ALTER TABLE $table_name $action $field_name $data_type $nullable $default $extra";
+    my $sql = "ALTER TABLE $safe_table $action $safe_field $data_type $nullable $default $extra";
     
     $self->logging->log_with_details($c, 'info', __FILE__, __LINE__, 'update_table_field_from_result',
         "Executing SQL ($action): $sql");
@@ -1903,10 +2008,10 @@ sub update_table_field_from_result {
                     my $engine_check = $dbh->selectrow_hashref("SELECT ENGINE FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='$table_name'");
                     if ($engine_check && $engine_check->{ENGINE} =~ /innodb/i) {
                         # InnoDB: rebuild with ALTER TABLE ... FORCE
-                        $dbh->do("ALTER TABLE `$table_name` FORCE");
+                        $dbh->do("ALTER TABLE `$safe_table` FORCE");
                     } else {
                         # MyISAM: use REPAIR TABLE
-                        $dbh->do("REPAIR TABLE `$table_name`");
+                        $dbh->do("REPAIR TABLE `$safe_table`");
                     }
                     $index_repaired = 1;
                     $attempt++;
@@ -1949,7 +2054,7 @@ sub update_table_field_from_result {
     }
     
     # Verify the column now matches the expected definition
-    my $verify_sth = $dbh->prepare("DESCRIBE $table_name $field_name");
+    my $verify_sth = $dbh->prepare("DESCRIBE $safe_table $safe_field");
     $verify_sth->execute();
     my $row = $verify_sth->fetchrow_hashref;
     if (!$row) {
@@ -2096,6 +2201,13 @@ sub scan_result_directory_recursive {
 sub get_ency_table_schema {
     my ($self, $c, $table_name) = @_;
 
+    my $safe_table = Comserv::Util::SqlIdent::check($table_name);
+    unless (defined $safe_table) {
+        $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__, 'get_ency_table_schema',
+            "rejected identifier: " . ($table_name // 'undef'));
+        die "Invalid identifier: table_name must be a plain SQL identifier\n";
+    }
+
     my $schema_info = {
         columns => {},
         primary_keys => [],
@@ -2107,7 +2219,7 @@ sub get_ency_table_schema {
     try {
         my $dbh = $self->_get_fresh_dbh($c, 'ency');
         
-        my $sth = $dbh->prepare("DESCRIBE $table_name");
+        my $sth = $dbh->prepare("DESCRIBE $safe_table");
         $sth->execute();
         
         while (my $row = $sth->fetchrow_hashref()) {
@@ -2174,6 +2286,13 @@ sub get_ency_table_schema {
 
 sub get_forager_table_schema {
     my ($self, $c, $table_name) = @_;
+
+    my $safe_table = Comserv::Util::SqlIdent::check($table_name);
+    unless (defined $safe_table) {
+        $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__, 'get_forager_table_schema',
+            "rejected identifier: " . ($table_name // 'undef'));
+        die "Invalid identifier: table_name must be a plain SQL identifier\n";
+    }
     
     my $schema_info = {
         columns => {},
@@ -2186,7 +2305,7 @@ sub get_forager_table_schema {
     try {
         my $dbh = $c->model('DBForager')->schema->storage->dbh;
         
-        my $sth = $dbh->prepare("DESCRIBE $table_name");
+        my $sth = $dbh->prepare("DESCRIBE $safe_table");
         $sth->execute();
         
         while (my $row = $sth->fetchrow_hashref()) {

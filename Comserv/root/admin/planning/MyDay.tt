@@ -4,8 +4,8 @@
    roles = "admin,developer,devops,editor,user,normal"
    TemplateType = "Application"
    category = "planning"
-   page_version = "1.0"
-   last_updated = "2026-11-27"
+   page_version = "1.1"
+   last_updated = "2026-12-09"
 %]
 
 <link rel="stylesheet" href="/static/css/planning/daily-plan.css">
@@ -36,37 +36,66 @@
         [% END %]
     </p>
 
-    [% IF my_day_items.size %]
-    <ol class="my-day-list">
-        [% FOREACH item IN my_day_items %]
-        <li class="my-day-item[% IF item.is_personal %] my-day-item--personal[% END %]"[% IF item.todo_type %] data-todo-type="[% item.todo_type | html %]"[% END %]>
-            <span class="my-day-time">[% IF item.time_lbl %][% item.time_lbl | html %][% ELSE %]—[% END %]</span>
-            <span class="my-day-site" title="Site">[% item.sitename | html %]</span>
-            <a class="my-day-subject" href="[% item.url | html %]">[% item.subject | html %]</a>
-            [% IF item.is_personal %]<span class="my-day-flag">personal</span>[% END %]
-            [% IF item.hk_slot %]
-            <span class="my-day-hk[% IF item.hk_done %] my-day-hk--done[% ELSIF item.hk_started %] my-day-hk--started[% END %]"
-                  data-slot="[% item.hk_slot | html %]"
-                  data-sitename="[% item.sitename | html %]"
-                  data-record-id="[% item.record_id | html %]">
-                <span class="my-day-hk-state">
-                    [% IF item.hk_done %]
-                        Done[% IF item.hk_started %] [% item.hk_started | html %][% IF item.hk_ended %]-[% item.hk_ended | html %][% END %][% END %]
-                    [% ELSIF item.hk_started %]
-                        Started [% item.hk_started | html %]
-                    [% ELSE %]
-                        Not started
+    [%# Same sections, same order and same items as the daily agenda email
+        (Comserv::Util::DailyAgenda->build, full form). Every item is the shared
+        todo/todo_card.tt, so Start / Stop / Done match the /todo list. %]
+    [% BLOCK md_cards %]
+    <div class="todo-card-list my-day-cards">
+        [% FOREACH item IN md_items %]
+        [% SET md_row = my_day_todo_rows.${item.record_id} %]
+        [% SET md_tc  = md_row ? md_row : item %]
+        [% SET md_wrap = "data-todo-id='" _ item.record_id _ "'" %]
+        <div class="my-day-card-row[% IF item.is_personal %] my-day-card-row--personal[% END %]" style="display:flex;gap:.5em;align-items:flex-start;">
+            <span class="my-day-time" style="min-width:5.5em;padding-top:.6em;">[% IF item.time_lbl %][% item.time_lbl | html %][% ELSE %]—[% END %]</span>
+            <div style="flex:1 1 auto;min-width:0;">
+                [% INCLUDE 'todo/todo_card.tt'
+                    tc               = md_tc
+                    tc_show_done     = (item.hk_slot ? 0 : 1)
+                    tc_wrapper_extra = md_wrap
+                %]
+                [% IF item.hk_slot %]
+                <span class="my-day-hk[% IF item.hk_done %] my-day-hk--done[% ELSIF item.hk_started %] my-day-hk--started[% END %]"
+                      data-slot="[% item.hk_slot | html %]"
+                      data-sitename="[% item.sitename | html %]"
+                      data-record-id="[% item.record_id | html %]">
+                    <span class="my-day-hk-state">
+                        [% IF item.hk_done %]
+                            Done[% IF item.hk_started %] [% item.hk_started | html %][% IF item.hk_ended %]-[% item.hk_ended | html %][% END %][% END %]
+                        [% ELSIF item.hk_started %]
+                            Started [% item.hk_started | html %]
+                        [% ELSE %]
+                            Not started
+                        [% END %]
+                    </span>
+                    [% UNLESS item.hk_done %]
+                    <button type="button" class="my-day-hk-btn" data-action="start" data-slot="[% item.hk_slot | html %]"[% IF item.hk_started %] disabled="disabled"[% END %]>Start</button>
+                    <button type="button" class="my-day-hk-btn" data-action="done" data-slot="[% item.hk_slot | html %]">Done</button>
                     [% END %]
                 </span>
-                [% UNLESS item.hk_done %]
-                <button type="button" class="my-day-hk-btn" data-action="start" data-slot="[% item.hk_slot | html %]"[% IF item.hk_started %] disabled="disabled"[% END %]>Start</button>
-                <button type="button" class="my-day-hk-btn" data-action="done" data-slot="[% item.hk_slot | html %]">Done</button>
                 [% END %]
-            </span>
-            [% END %]
-        </li>
+            </div>
+        </div>
         [% END %]
-    </ol>
+    </div>
+    [% END %]
+
+    [% IF my_day_items.size %]
+    <h2 class="my-day-section">Personal and HealthKitchen</h2>
+    [% IF my_day_agenda.personal.size %][% INCLUDE md_cards md_items = my_day_agenda.personal %][% ELSE %]<p class="my-day-empty">(none)</p>[% END %]
+
+    <h2 class="my-day-section">Priority and blocking work</h2>
+    [% IF my_day_agenda.work_groups.size %]
+        [% FOREACH g IN my_day_agenda.work_groups %]
+        <h3 class="my-day-group">[% (g.label || g.key || 'Work') | html %]</h3>
+        [% INCLUDE md_cards md_items = g.items %]
+        [% END %]
+    [% ELSE %]<p class="my-day-empty">(none)</p>[% END %]
+
+    <h2 class="my-day-section">Data entry</h2>
+    [% IF my_day_agenda.data_entry.size %][% INCLUDE md_cards md_items = my_day_agenda.data_entry %][% ELSE %]<p class="my-day-empty">(none)</p>[% END %]
+
+    <h2 class="my-day-section">Other (P8 and lower)</h2>
+    [% IF my_day_agenda.other.size %][% INCLUDE md_cards md_items = my_day_agenda.other %][% ELSE %]<p class="my-day-empty">(none)</p>[% END %]
     [% ELSE %]
     <p class="my-day-empty">No todos for this day across your sites.</p>
     [% END %]

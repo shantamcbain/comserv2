@@ -615,10 +615,13 @@ sub daily :Path('/planning/daily') :Args {
             if ($h{project_id}) {
                 unless (exists $proj_cache{$h{project_id}}) {
                     my $p = eval { $c->model('DBEncy')->resultset('Project')->find($h{project_id}) };
-                    $proj_cache{$h{project_id}} = $p ? { name => $p->name, parent_id => ($p->parent_id || '') } : { name => '', parent_id => '' };
+                    $proj_cache{$h{project_id}} = $p
+                        ? { name => $p->name, parent_id => ($p->parent_id || ''), priority => $p->priority }
+                        : { name => '', parent_id => '', priority => undef };
                 }
                 $h{project_name} = $proj_cache{$h{project_id}}{name};
                 $h{project_parent_id} = $proj_cache{$h{project_id}}{parent_id} || '';
+                $h{project_priority} = $proj_cache{$h{project_id}}{priority};
                 $ap_projects_seen{$h{project_id}} //= {
                     project_id   => $h{project_id},
                     project_name => $proj_cache{$h{project_id}}{name} || $h{project_code} || "Project #$h{project_id}",
@@ -1359,16 +1362,34 @@ sub my_day :Path('/planning/my_day') :Args {
         roles    => $user_row ? (scalar(eval { $user_row->get_column('roles') }) // '') : join(',', @$user_roles),
     };
     my $visible = $uid ? eval { Comserv::Util::UserPreferences->new->get($c, $uid, 'calendar.visible_sites') } : undef;
-    my $out = { date => $selected_date, sites => [], items => [] };
+    # One shared source with the daily agenda email: DailyAgenda->build_for_user
+    # runs CalendarFeed::my_day_items and groups the result (full form: every
+    # item, no group cap). The email and this page render the same structure.
+    my $out = { date => $selected_date, sites => [], items => [], agenda => {} };
     eval {
-        $out = Comserv::Util::CalendarFeed->my_day_items(
-            $schema, user => $user, scope => undef, visible => $visible, date => $selected_date,
+        require Comserv::Util::DailyAgenda;
+        $out = Comserv::Util::DailyAgenda->build_for_user(
+            $schema, $user, $selected_date, visible => $visible, full => 1,
         );
         1;
     } or do {
         $self->logging->log_with_details($c, 'error', __FILE__, __LINE__, 'my_day',
-            "my_day_items failed: $@");
+            "build_for_user failed: $@");
     };
+
+    # Real Todo rows so the shared todo/todo_card.tt (same card as /todo) shows
+    # identical fields and Start / Stop / Done. HealthKitchen slot items keep
+    # their own widget and fall back to the item hash.
+    my %todo_rows;
+    my @todo_ids = grep { defined $_ && /^\d+$/ } map { $_->{record_id} } @{ $out->{items} || [] };
+    if (@todo_ids) {
+        eval {
+            my @rows = $schema->resultset('Todo')->search({ record_id => { -in => \@todo_ids } })->all;
+            $todo_rows{ $_->record_id } = $_ for @rows;
+            1;
+        } or $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__, 'my_day',
+            "todo rows for cards failed: $@");
+    }
 
     $c->stash(
         selected_date    => $selected_date,
@@ -1378,6 +1399,9 @@ sub my_day :Path('/planning/my_day') :Args {
         display_date     => $display_date,
         my_day_sites     => $out->{sites} || [],
         my_day_items     => $out->{items} || [],
+        my_day_agenda    => $out->{agenda} || {},
+        my_day_todo_rows => \%todo_rows,
+        needs_todo_card_js => 1,
         my_day_mode      => 1,
         template         => 'admin/planning/MyDay.tt',
         additional_css   => [ '/static/css/planning/daily-plan.css?v=' . time() ],
@@ -1692,6 +1716,15 @@ sub daily_impl :Private {
             site_filtered   => $is_csc_admin ? 0 : 1,
             checked_sites   => { $sitename => 1 },
         );
+        my $impl_pp = eval {
+            Comserv::Util::TodoRanking::load_project_priorities($c->model('DBEncy'));
+        };
+        if ($@) {
+            $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__, 'daily_impl',
+                "Project priority map failed, overall order uses default 5: $@");
+            $impl_pp = {};
+        }
+        $impl_pp ||= {};
         for my $t (@_focus_all) {
             my $h = $row_by_id{ $t->record_id };
             next if Comserv::Util::TodoTypes::is_calendar_fixture($h);
@@ -1700,6 +1733,8 @@ sub daily_impl :Private {
                 $h->{project_name} // '', $h->{project_code} // '', $h->{subject} // ''
             );
             next unless Comserv::Util::FocusRanking::passes_filters($h, \%impl_filter_ctx);
+            $h->{project_priority} = $impl_pp->{$h->{project_id}}
+                if $h->{project_id} && exists $impl_pp->{$h->{project_id}};
             Comserv::Util::TodoRanking::score_todo($h, { now_epoch => $now_epoch });
             my $tod       = $h->{time_of_day} // '';
             my $time_min  = 9 * 60;   # default when no time set (matches _reschedule_time_min)

@@ -18,6 +18,20 @@
         executeAIAction = ctx && ctx.executeAIAction;
     }
 
+    function esc(value) {
+        return String(value == null ? '' : value)
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;')
+            .replace(/'/g, '&#39;');
+    }
+    function safeHref(url) {
+        var s = String(url || '').trim();
+        if (!/^https?:\/\//i.test(s)) return '';
+        return esc(s);
+    }
+
     function _makeWizardForm(fields, onConfirm) {
         var form = document.createElement('form');
         form.onsubmit = function(e) { e.preventDefault(); onConfirm(form); };
@@ -51,8 +65,9 @@
         .then(function(r) { return r.json(); })
         .then(function(result) {
             if (result.success) {
-                msgEl.innerHTML = '✅ ' + (result.message || 'Saved') +
-                    (result.url ? ' <a href="' + result.url + '" target="_blank" style="color:var(--accent-color, #0077cc);font-weight:bold;">View →</a>' : '');
+                var href = safeHref(result.url);
+                msgEl.innerHTML = '✅ ' + esc(result.message || 'Saved') +
+                    (href ? ' <a href="' + href + '" target="_blank" style="color:var(--accent-color, #0077cc);font-weight:bold;">View →</a>' : '');
             } else {
                 msgEl.textContent = '⚠️ ' + (result.error || 'Save failed');
             }
@@ -200,14 +215,14 @@
             '<p style="margin:4px 0 8px;color:var(--text-color,#555);font-size:0.9em">Review AI-extracted data below, edit any fields, then click Save.</p>' +
             '<form id="ai-insp-form" style="display:flex;flex-direction:column;gap:5px;">' +
                 '<div style="display:grid;grid-template-columns:1fr 1fr;gap:5px;">' +
-                    '<div><label style="' + lblStyle + '">Hive ID *</label><input name="hive_id" type="number" required value="' + (p.hive_id || '') + '" style="' + inpStyle + '"></div>' +
-                    '<div><label style="' + lblStyle + '">Date *</label><input name="inspection_date" type="date" required value="' + (p.inspection_date || today) + '" style="' + inpStyle + '"></div>' +
+                    '<div><label style="' + lblStyle + '">Hive ID *</label><input name="hive_id" type="number" required value="' + esc(p.hive_id || '') + '" style="' + inpStyle + '"></div>' +
+                    '<div><label style="' + lblStyle + '">Date *</label><input name="inspection_date" type="date" required value="' + esc(p.inspection_date || today) + '" style="' + inpStyle + '"></div>' +
                     '<div><label style="' + lblStyle + '">Population</label><select name="population_estimate" style="' + selStyle + '">' + popOpts + '</select></div>' +
                     '<div><label style="' + lblStyle + '">Temperament</label><select name="temperament" style="' + selStyle + '">' + tempOpts + '</select></div>' +
                     '<div><label style="' + lblStyle + '">Overall Status</label><select name="overall_status" style="' + selStyle + '">' + statusOpts + '</select></div>' +
-                    '<div><label style="' + lblStyle + '">Weather</label><input name="weather_conditions" type="text" value="' + (p.weather_conditions || '') + '" placeholder="sunny, cloudy…" style="' + inpStyle + '"></div>' +
-                    '<div><label style="' + lblStyle + '">Temperature (°C)</label><input name="temperature" type="number" step="0.5" value="' + (p.temperature != null ? p.temperature : '') + '" style="' + inpStyle + '"></div>' +
-                    '<div><label style="' + lblStyle + '">Inspector</label><input name="inspector" type="text" value="' + (p.inspector || '') + '" style="' + inpStyle + '"></div>' +
+                    '<div><label style="' + lblStyle + '">Weather</label><input name="weather_conditions" type="text" value="' + esc(p.weather_conditions || '') + '" placeholder="sunny, cloudy…" style="' + inpStyle + '"></div>' +
+                    '<div><label style="' + lblStyle + '">Temperature (°C)</label><input name="temperature" type="number" step="0.5" value="' + esc(p.temperature != null ? p.temperature : '') + '" style="' + inpStyle + '"></div>' +
+                    '<div><label style="' + lblStyle + '">Inspector</label><input name="inspector" type="text" value="' + esc(p.inspector || '') + '" style="' + inpStyle + '"></div>' +
                 '</div>' +
                 '<div style="display:flex;flex-wrap:wrap;gap:8px;margin:4px 0;color:var(--text-color,#333);">' +
                     '<label><input type="checkbox" name="queen_seen" ' + qs_yes + '> Queen seen</label>' +
@@ -218,14 +233,14 @@
                     '<label><input type="checkbox" name="feeding_done" ' + fd_yes + '> Feeding done</label>' +
                 '</div>' +
                 '<div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:5px;">' +
-                    '<div><label style="' + lblStyle + '">Swarm cells</label><input name="swarm_cells" type="number" min="0" value="' + (p.swarm_cells || 0) + '" style="' + inpStyle + '"></div>' +
-                    '<div><label style="' + lblStyle + '">Queen cells</label><input name="queen_cells" type="number" min="0" value="' + (p.queen_cells || 0) + '" style="' + inpStyle + '"></div>' +
-                    '<div><label style="' + lblStyle + '">Supersedure</label><input name="supersedure_cells" type="number" min="0" value="' + (p.supersedure_cells || 0) + '" style="' + inpStyle + '"></div>' +
+                    '<div><label style="' + lblStyle + '">Swarm cells</label><input name="swarm_cells" type="number" min="0" value="' + esc(p.swarm_cells || 0) + '" style="' + inpStyle + '"></div>' +
+                    '<div><label style="' + lblStyle + '">Queen cells</label><input name="queen_cells" type="number" min="0" value="' + esc(p.queen_cells || 0) + '" style="' + inpStyle + '"></div>' +
+                    '<div><label style="' + lblStyle + '">Supersedure</label><input name="supersedure_cells" type="number" min="0" value="' + esc(p.supersedure_cells || 0) + '" style="' + inpStyle + '"></div>' +
                 '</div>' +
-                '<div><label style="' + lblStyle + '">General notes</label><textarea name="general_notes" rows="3" style="' + inpStyle + 'resize:vertical;">' + (p.general_notes || '') + '</textarea></div>' +
-                '<div><label style="' + lblStyle + '">Action required</label><textarea name="action_required" rows="2" style="' + inpStyle + 'resize:vertical;">' + (p.action_required || '') + '</textarea></div>' +
-                '<div><label style="' + lblStyle + '">Feed type</label><input name="feed_type" type="text" value="' + (p.feed_type || '') + '" placeholder="syrup, fondant…" style="' + inpStyle + '"></div>' +
-                '<div><label style="' + lblStyle + '">Feed amount</label><input name="feed_amount" type="text" value="' + (p.feed_amount || '') + '" placeholder="1L, 500g…" style="' + inpStyle + '"></div>' +
+                '<div><label style="' + lblStyle + '">General notes</label><textarea name="general_notes" rows="3" style="' + inpStyle + 'resize:vertical;">' + esc(p.general_notes || '') + '</textarea></div>' +
+                '<div><label style="' + lblStyle + '">Action required</label><textarea name="action_required" rows="2" style="' + inpStyle + 'resize:vertical;">' + esc(p.action_required || '') + '</textarea></div>' +
+                '<div><label style="' + lblStyle + '">Feed type</label><input name="feed_type" type="text" value="' + esc(p.feed_type || '') + '" placeholder="syrup, fondant…" style="' + inpStyle + '"></div>' +
+                '<div><label style="' + lblStyle + '">Feed amount</label><input name="feed_amount" type="text" value="' + esc(p.feed_amount || '') + '" placeholder="1L, 500g…" style="' + inpStyle + '"></div>' +
                 '<div id="ai-insp-status" style="display:none;font-style:italic;font-size:0.85em;color:var(--text-color,#555);"></div>' +
                 '<div style="display:flex;gap:8px;margin-top:4px;">' +
                     '<button type="submit" style="padding:5px 14px;background:var(--button-bg,#0077cc);color:var(--button-text,#000);border:1px solid var(--button-border,#ccc);border-radius:4px;cursor:pointer;font-size:.88em">Save Inspection</button>' +
@@ -303,7 +318,7 @@
             '<strong style="font-size:1.05em">📋 New Project Wizard</strong>' +
             '<form id="ai-wizard-form" style="margin-top:8px;display:flex;flex-direction:column;gap:6px;">' +
                 '<label style="font-size:.85em;font-weight:600">Project name</label>' +
-                '<input id="wiz-name" type="text" required style="padding:4px 6px;border:1px solid var(--border-color, #ccc);border-radius:4px;" value="' + (prefillTitle || '').replace(/"/g, '&quot;') + '">' +
+                '<input id="wiz-name" type="text" required style="padding:4px 6px;border:1px solid var(--border-color, #ccc);border-radius:4px;" value="' + esc(prefillTitle) + '">' +
                 '<label style="font-size:.85em;font-weight:600">Description</label>' +
                 '<textarea id="wiz-desc" rows="2" style="padding:4px 6px;border:1px solid var(--border-color, #ccc);border-radius:4px;resize:vertical;"></textarea>' +
                 '<label style="font-size:.85em;font-weight:600">Due date</label>' +

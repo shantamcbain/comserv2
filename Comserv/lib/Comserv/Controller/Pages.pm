@@ -483,10 +483,12 @@ sub edit :Path('/pages/edit') :Args(1) {
 # Check if user can create/edit/AI-draft pages (editor or above).
 sub _check_admin_access {
     my ($self, $c) = @_;
-    return 1 if $self->_user_has_role($c, 'admin');
-    return 1 if $self->_user_has_role($c, 'developer');
-    return 1 if $self->_user_has_role($c, 'editor');
-    return 0;
+    my $allowed = ($self->_user_has_role($c, 'admin')
+        || $self->_user_has_role($c, 'developer')
+        || $self->_user_has_role($c, 'editor')) ? 1 : 0;
+    # AF-12 phase 1 (todo #2982): log-only comparison with Util::RoleCheck. Returns $allowed unchanged.
+    require Comserv::Util::RoleCheck;
+    return Comserv::Util::RoleCheck::shadow($c, 'edit_pages', $allowed, 'Pages::_check_admin_access');
 }
 
 # Normalize session/stash roles to a lowercase list.

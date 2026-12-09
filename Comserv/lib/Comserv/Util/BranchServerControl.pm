@@ -568,9 +568,11 @@ sub open_or_start_hermes {
 # app.slice, not inside the comserv unit. --no-block returns at once; scope
 # mode refuses --no-block. Do not copy the Catalyst environment into this
 # command (it carries API keys, and this string is written to the console log).
-# The shell expands PATH/HOME at launch. If the user bus is missing, fall back
-# to the session detach so a hand-started -r server's Ctrl-C still does not
-# kill the dashboard.
+# setsid must not be the systemd service itself. setsid forks and the parent
+# exits, so Type=simple marks the unit successful and then kills the child.
+# That is why a Git-screen start logged the command and never printed
+# HERMES_DASHBOARD_READY. The unit already has its own cgroup; exec hermes
+# directly. setsid/nohup stays only on the no-bus fallback.
 sub hermes_launch_command {
     my ($self, $branch, $cwd, $bin, $hport) = @_;
     my $log = "$HERMES_LOG_DIR/hermes-dash-$branch.log";
@@ -594,7 +596,7 @@ sub hermes_launch_command {
         . ' --setenv=LANG="${LANG:-C.UTF-8}"'
         . ' --setenv=SHELL="${SHELL:-/bin/bash}"'
         . " --setenv=TERMINAL_CWD='$cwd'"
-        . " -- /bin/bash -c \"exec setsid '$bin' dashboard --isolated --host 0.0.0.0 --port $hport --no-open --skip-build\";"
+        . " -- '$bin' dashboard --isolated --host 0.0.0.0 --port $hport --no-open --skip-build >> '$log' 2>&1;"
         . " else $fallback & fi";
 }
 

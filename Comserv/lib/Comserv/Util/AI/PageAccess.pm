@@ -47,9 +47,12 @@ sub tier {
         $flag = 1 if $c->session && $c->session->{is_admin};
         $flag = 1 if $c->stash   && $c->stash->{is_admin};
     };
-    return 'admin' if $flag;
-    return 'admin' if grep { /^(?:admin|developer)$/ } _session_roles($c);
-    return 'member';
+    my $tier = ($flag || grep { /^(?:admin|developer)$/ } _session_roles($c)) ? 'admin' : 'member';
+    # AF-12 phase 1 (todo #2982): log-only comparison with Util::RoleCheck
+    # (capability view_admin_pages). The tier is returned unchanged.
+    require Comserv::Util::RoleCheck;
+    Comserv::Util::RoleCheck::shadow($c, 'view_admin_pages', $tier eq 'admin' ? 1 : 0, 'PageAccess::tier');
+    return $tier;
 }
 
 # Roles used to match Documentation metadata (same idea as Controller::Documentation).

@@ -143,6 +143,7 @@ body = HTML. No git or file paths. description = one plain sentence.' %]
                 <select name="roles" id="roles">
                     <option value="public" [% IF form_data.roles == 'public' || !form_data.roles %]selected[% END %]>Public — anyone</option>
                     <option value="member" [% IF form_data.roles == 'member' %]selected[% END %]>Members only</option>
+                    <option value="editor,admin" [% IF form_data.roles == 'editor,admin' %]selected[% END %]>Editors and admins</option>
                     <option value="admin"  [% IF form_data.roles == 'admin'  %]selected[% END %]>Admins only</option>
                 </select>
             </div>

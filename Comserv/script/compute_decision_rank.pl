@@ -116,6 +116,20 @@ my @rows = grep { my $s = $_->{status} // '';
 die "no open todos to score\n" unless @rows;
 
 my $now = time;
+{
+    my %project_priority = map {
+        my $id  = $_->{id} // $_->{project_id};
+        my $pri = $_->{priority};
+        defined $id
+            ? ($id => (defined $pri && $pri =~ /^\d+$/ && $pri >= 1 && $pri <= 10) ? int($pri) : 5)
+            : ()
+    } @$projects;
+    for my $row (@rows) {
+        my $pid = $row->{project_id};
+        $row->{project_priority} = $project_priority{$pid}
+            if defined $pid && exists $project_priority{$pid};
+    }
+}
 Comserv::Util::TodoRanking::score_todo($_, { now_epoch => $now }) for @rows;
 
 # Order EXACTLY like the branch view: cmp_branch_focus, then take the window

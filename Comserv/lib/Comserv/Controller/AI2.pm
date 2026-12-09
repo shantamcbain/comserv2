@@ -652,10 +652,14 @@ sub _ai2_require_editor_role {
     my ($self, $c) = @_;
     # Content "editor" is a site/content role, not code-editor access.
     # Shanta's rule: the AI editor is available only to developer and admin.
-    return 1 if $c->session->{username}
+    my $allowed = ($c->session->{username}
         && grep { $_ =~ /^(admin|developer)$/i }
                (ref($c->session->{roles}) ? @{$c->session->{roles}}
-                : split(/\s*,\s*/, $c->session->{roles} || ''));
+                : split(/\s*,\s*/, $c->session->{roles} || ''))) ? 1 : 0;
+    # AF-12 phase 1 (todo #2982): log-only comparison with Util::RoleCheck. Returns $allowed unchanged.
+    require Comserv::Util::RoleCheck;
+    Comserv::Util::RoleCheck::shadow($c, 'ai_editor', $allowed, 'AI2::_ai2_require_editor_role');
+    return 1 if $allowed;
     $c->res->status(403);
     $c->res->content_type('application/json');
     $c->res->body(encode_json({ success => 0, error => 'Editor access required' }));
@@ -1651,7 +1655,8 @@ sub chat :Local :Args(0) {
     # UI button uses) so the question is answerable from Chat-with-AI too.
     # Triggered by the 'focustune' agent_id OR a natural-language intent.
     # Programming/coding agents in AI Editor must not divert to FocusTune on plan/build words.
-    my $editor_prog = Comserv::Model::AI2::ModelPick->is_editor_agent($agent_id) ? 1 : 0;
+    # AF-11: the Page & newsletter helper (editor role) is not a Focus-Tune agent either.
+    my $editor_prog = (Comserv::Model::AI2::ModelPick->is_editor_agent($agent_id) || lc($agent_id) eq 'page_newsletter_helper') ? 1 : 0;
     # Admin tool: FocusTune reads the todo queue; Guests never get it.
     my $is_focus = (!$is_guest_chat) && (!$editor_prog) && ((lc($agent_id) eq 'focustune')
         || ($prompt =~ /\b(top\s*5|top five|most important|should i (do|work on|tackle)|what (todo|todos) (should|to) i|priorit)/i
