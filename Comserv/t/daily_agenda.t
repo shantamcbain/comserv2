@@ -112,6 +112,46 @@ ok(!$A->is_work_item({ priority => 10 }), 'P10 recurring is not work');
     ok($p >= 0 && $w > $p && $d > $w, 'html section order is personal, work, data entry');
 }
 
+# Full form (todo 2992): My day and the email share one agenda with nothing
+# dropped: no 4-group cap and P8+ kept in `other`.
+{
+    my @items = (
+        (map { +{ record_id => 100 + $_, subject => "Work $_", priority => 2,
+                  worktree => "wt$_", sitename => 'CSC' } } 1 .. 6),
+        { record_id => 200, subject => 'Someday rewrite', priority => 8, sitename => 'CSC' },
+        { record_id => 201, subject => 'Daily standup residual', priority => 10, sitename => 'CSC' },
+        { record_id => 202, subject => 'Enter receipts', priority => 6, sitename => 'CSC' },
+    );
+    my $short = $A->build([ map { +{%$_} } @items ], no_enrich => 1, worktree_map => {});
+    is(scalar @{ $short->{work_groups} }, 4, 'short form still caps at 4 groups');
+    is(scalar @{ $short->{other} }, 0, 'short form leaves other empty');
+    ok(!$short->{full}, 'short form is not flagged full');
+
+    my $full = $A->build([ map { +{%$_} } @items ], no_enrich => 1, worktree_map => {}, full => 1);
+    is(scalar @{ $full->{work_groups} }, 6, 'full form keeps all 6 work groups');
+    is($full->{work_overflow_groups}, 0, 'full form has no overflow');
+    is(scalar @{ $full->{other} }, 2, 'full form keeps the P8 and P10 items in other');
+    is(scalar @{ $full->{data_entry} }, 1, 'full form keeps data entry');
+    ok($full->{full}, 'full form is flagged');
+
+    my $n = 0;
+    $n += @{ $full->{personal} } + @{ $full->{data_entry} } + @{ $full->{other} };
+    $n += @{ $_->{items} } for @{ $full->{work_groups} };
+    is($n, scalar @items, 'full form accounts for every input item (nothing dropped)');
+
+    my $text = $A->render_text($full, date_label => 'Wednesday, December 09, 2026');
+    like($text, qr/Other \(P8 and lower\)/, 'full text has the other section');
+    like($text, qr/Someday rewrite/, 'full text lists the P8 item');
+    like($text, qr/Work 6/, 'full text lists the sixth group item');
+    unlike($text, qr/more work group/, 'full text has no overflow note');
+    my $html = $A->render_html($full, date_label => 'Wednesday, December 09, 2026');
+    like($html, qr/<h2[^>]*>Other \(P8 and lower\)<\/h2>/, 'full html has the other heading');
+    like($html, qr/Daily standup residual/, 'full html lists the P10 item');
+
+    # The short render is unchanged: no other section.
+    unlike($A->render_text($short), qr/Other \(P8/, 'short text has no other section');
+}
+
 # Group by project name when no worktree is set.
 {
     my $ag = $A->build([

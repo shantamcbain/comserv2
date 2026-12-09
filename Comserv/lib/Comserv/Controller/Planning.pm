@@ -1362,16 +1362,34 @@ sub my_day :Path('/planning/my_day') :Args {
         roles    => $user_row ? (scalar(eval { $user_row->get_column('roles') }) // '') : join(',', @$user_roles),
     };
     my $visible = $uid ? eval { Comserv::Util::UserPreferences->new->get($c, $uid, 'calendar.visible_sites') } : undef;
-    my $out = { date => $selected_date, sites => [], items => [] };
+    # One shared source with the daily agenda email: DailyAgenda->build_for_user
+    # runs CalendarFeed::my_day_items and groups the result (full form: every
+    # item, no group cap). The email and this page render the same structure.
+    my $out = { date => $selected_date, sites => [], items => [], agenda => {} };
     eval {
-        $out = Comserv::Util::CalendarFeed->my_day_items(
-            $schema, user => $user, scope => undef, visible => $visible, date => $selected_date,
+        require Comserv::Util::DailyAgenda;
+        $out = Comserv::Util::DailyAgenda->build_for_user(
+            $schema, $user, $selected_date, visible => $visible, full => 1,
         );
         1;
     } or do {
         $self->logging->log_with_details($c, 'error', __FILE__, __LINE__, 'my_day',
-            "my_day_items failed: $@");
+            "build_for_user failed: $@");
     };
+
+    # Real Todo rows so the shared todo/todo_card.tt (same card as /todo) shows
+    # identical fields and Start / Stop / Done. HealthKitchen slot items keep
+    # their own widget and fall back to the item hash.
+    my %todo_rows;
+    my @todo_ids = grep { defined $_ && /^\d+$/ } map { $_->{record_id} } @{ $out->{items} || [] };
+    if (@todo_ids) {
+        eval {
+            my @rows = $schema->resultset('Todo')->search({ record_id => { -in => \@todo_ids } })->all;
+            $todo_rows{ $_->record_id } = $_ for @rows;
+            1;
+        } or $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__, 'my_day',
+            "todo rows for cards failed: $@");
+    }
 
     $c->stash(
         selected_date    => $selected_date,
@@ -1381,6 +1399,9 @@ sub my_day :Path('/planning/my_day') :Args {
         display_date     => $display_date,
         my_day_sites     => $out->{sites} || [],
         my_day_items     => $out->{items} || [],
+        my_day_agenda    => $out->{agenda} || {},
+        my_day_todo_rows => \%todo_rows,
+        needs_todo_card_js => 1,
         my_day_mode      => 1,
         template         => 'admin/planning/MyDay.tt',
         additional_css   => [ '/static/css/planning/daily-plan.css?v=' . time() ],
