@@ -1,0 +1,251 @@
+[% META
+   title = "Newsletter workflow"
+   description = "Current newsletter and issue workflow: routes, roles, AI assist, and CSC SiteName. Matches the mailnewletter working tree as of 2026-12-05."
+   roles = "admin,editor,developer"
+   TemplateType = "Documentation"
+   category = "mail"
+   page_version = "0.01"
+   last_updated = "2026-12-05"
+   site_specific = "false"
+   project_id = "44"
+   project_code = "MailSystem"
+%]
+[% PageVersion = 'Documentation/NewsletterWorkflow.tt,v 0.01 2026/12/05 shanta Exp shanta ' %]
+[% IF c.session.debug_mode == 1 %][% PageVersion %][% END %]
+
+<div class="container">
+    [% INCLUDE 'admin/documentation/_doc_header.tt'
+        page_title   = 'Newsletter workflow'
+        site_name    = site_name
+        user_role    = user_role
+        last_updated = '2026-12-05'
+        page_name    = 'NewsletterWorkflow'
+        doc_project_id   = project_id || '44'
+        doc_project_code = project_code || 'MailSystem' %]
+
+    <div id="toc" class="row doc-toc">
+        <div class="col-100">
+            <h2 class="doc-h2">Quick Navigation</h2>
+            <p class="doc-muted">Jump to section:</p>
+            <div class="doc-navrow">
+                <a href="#now" class="doc-navlink">Now</a>
+                <a href="#words" class="doc-navlink">Words</a>
+                <a href="#routes" class="doc-navlink">Routes</a>
+                <a href="#roles" class="doc-navlink">Who can do what</a>
+                <a href="#ai" class="doc-navlink">AI assist</a>
+                <a href="#sitename" class="doc-navlink">SiteName</a>
+                <a href="#reading" class="doc-navlink">Reading an issue</a>
+                <a href="#not-built" class="doc-navlink">Not built</a>
+                <a href="#project-tracking" class="doc-navlink">Project tracking</a>
+                <a href="#see-also" class="doc-navlink">See also</a>
+            </div>
+        </div>
+    </div>
+
+    <div class="row">
+        <div class="col-100">
+            <h2 id="now" class="doc-h2">Now</h2>
+            <p class="doc-body"><strong>Current.</strong> The editor workflow below is in the <code>mailnewletter</code> working tree. It is not committed. The server on port 4013 was started without reload, so it still shows the old screens until that server is restarted. Do not restart it from an agent session.</p>
+            <p class="doc-body"><strong>Blocked by.</strong> A restart of port 4013, then a CSC save on Edit Newsletter if a row was stored under the wrong SiteName. Hosting News (page 84, code <code>nl-pub-hosting</code>) is still stored as SiteName <code>3d</code>. Its description still says "the 3d site". Its list (id 24) is still on site id 13. Nothing in the database was moved.</p>
+            <p class="doc-body"><strong>Next.</strong> Restart 4013, confirm the screens match this page, move Hosting News to CSC if that is the intended site, then write the issue. Content todos are still open: CSC release draft <a href="[% c.uri_for('/todo/details') %]?record_id=2931">#2931</a> (do not send), Beemaster current issue <a href="[% c.uri_for('/todo/details') %]?record_id=2922">#2922</a> (not started). Which issue to write first is Shanta's choice.</p>
+            <p class="doc-backtop"><a href="#toc">&#8593; Back to Top</a></p>
+        </div>
+    </div>
+
+    <div class="row">
+        <div class="col-100">
+            <h2 id="words" class="doc-h2">Words</h2>
+            <table class="doc-table">
+                <tr>
+                    <th class="doc-th">Word</th>
+                    <th class="doc-th">What it is</th>
+                    <th class="doc-th">Page</th>
+                </tr>
+                <tr>
+                    <td class="doc-td">Newsletter</td>
+                    <td class="doc-td">The named publication people subscribe to. It has a name, a description, a SiteName, and a subscription list.</td>
+                    <td class="doc-td">Create Newsletter</td>
+                </tr>
+                <tr>
+                    <td class="doc-td">Issue</td>
+                    <td class="doc-td">One edition. Saved as a page. Email sends a link to that page.</td>
+                    <td class="doc-td">Create Issue</td>
+                </tr>
+            </table>
+            <p class="doc-body">There is no New Series button. That label was removed.</p>
+            <p class="doc-backtop"><a href="#toc">&#8593; Back to Top</a></p>
+        </div>
+    </div>
+
+    <div class="row">
+        <div class="col-100">
+            <h2 id="routes" class="doc-h2">Routes</h2>
+            <p class="doc-body">These paths are the <code>Path</code> attributes on <code>Comserv::Controller::Newsletter</code>. The management button <strong>+ New Newsletter</strong> opens Create Issue, not Create Newsletter. Create Issue has the button <strong>Create a new newsletter</strong>.</p>
+            <table class="doc-table">
+                <tr>
+                    <th class="doc-th">What</th>
+                    <th class="doc-th">Path</th>
+                </tr>
+                <tr>
+                    <td class="doc-td">Public archive</td>
+                    <td class="doc-td"><code>/newsletters</code></td>
+                </tr>
+                <tr>
+                    <td class="doc-td">Management (admin or editor)</td>
+                    <td class="doc-td"><code>/mail/newsletters</code></td>
+                </tr>
+                <tr>
+                    <td class="doc-td">Create issue, and the place that offers a new newsletter</td>
+                    <td class="doc-td"><code>/mail/newsletter/create</code></td>
+                </tr>
+                <tr>
+                    <td class="doc-td">Create the named newsletter</td>
+                    <td class="doc-td"><code>/mail/newsletter/publication/create</code></td>
+                </tr>
+                <tr>
+                    <td class="doc-td">Edit newsletter</td>
+                    <td class="doc-td"><code>/mail/newsletter/publication/edit/{page_code}</code></td>
+                </tr>
+                <tr>
+                    <td class="doc-td">New issue under one newsletter</td>
+                    <td class="doc-td"><code>/mail/newsletter/issue/create?pub={id}</code></td>
+                </tr>
+                <tr>
+                    <td class="doc-td">Edit issue</td>
+                    <td class="doc-td"><code>/mail/newsletter/edit/{page_code}</code></td>
+                </tr>
+                <tr>
+                    <td class="doc-td">Email subscribers</td>
+                    <td class="doc-td"><code>/mail/newsletter/send/{id}</code></td>
+                </tr>
+                <tr>
+                    <td class="doc-td">Read a public issue</td>
+                    <td class="doc-td"><code>/page/{page_code}</code></td>
+                </tr>
+            </table>
+            <p class="doc-backtop"><a href="#toc">&#8593; Back to Top</a></p>
+        </div>
+    </div>
+
+    <div class="row">
+        <div class="col-100">
+            <h2 id="roles" class="doc-h2">Who can do what</h2>
+            <ul class="doc-body">
+                <li>Guest and member: public archive, subscribe, and (if signed in) my subscriptions.</li>
+                <li>Editor: management, create issue, create newsletter, edit, and send. Member → Newsletters goes to management. A second item, Public archive, stays on the reader list.</li>
+                <li>Admin: the same, plus Manage Lists. Editors do not get Manage Lists.</li>
+                <li>No new role was added. Access uses the existing admin and editor roles.</li>
+            </ul>
+            <p class="doc-body">Mail home shows Manage Newsletters to admin and editor. It shows Manage Lists to admin only.</p>
+            <p class="doc-backtop"><a href="#toc">&#8593; Back to Top</a></p>
+        </div>
+    </div>
+
+    <div class="row">
+        <div class="col-100">
+            <h2 id="ai" class="doc-h2">AI assist</h2>
+            <p class="doc-body">Both create forms use the shared assistant partial. Do not fork a newsletter-only fill endpoint. The panel is for admin, editor, or developer.</p>
+            <ul class="doc-body">
+                <li>Create Newsletter fills <code>title</code> and <code>description</code> only. It must not write an issue body or a month.</li>
+                <li>Create Issue fills <code>title</code>, <code>description</code>, <code>body</code>, and <code>page_code</code>. The panel sits above the form.</li>
+                <li>Ask AI reads the application-data block at click time, not at page load. Feature guides fetched after load are included.</li>
+                <li>Empty fields fill in. A field that already has text is staged until override is ticked.</li>
+                <li>Prompt chips fill the question box. They are not saved content.</li>
+                <li>The assistant must copy feature-guide steps and links. It must not invent Site Tools, Marketing, or schedule-send.</li>
+            </ul>
+            <p class="doc-backtop"><a href="#toc">&#8593; Back to Top</a></p>
+        </div>
+    </div>
+
+    <div class="row">
+        <div class="col-100">
+            <h2 id="sitename" class="doc-h2">SiteName</h2>
+            <p class="doc-body">CSC may choose SiteName on create and on edit. Other sites cannot post a different SiteName. The choice list puts the session site first, because an unselected list submits its first option and <code>3d</code> sorts before <code>CSC</code>.</p>
+            <p class="doc-body">Saving a new SiteName from CSC moves the newsletter row, the issues linked to it, and the subscription list. If the target site already has a list of the same name, the newsletter points at that list instead of moving the old one.</p>
+            <p class="doc-body">workstation.local does not lock SiteName to a host site. The stored SiteName is the form value. Page header chrome follows the session site, not the newsletter row.</p>
+            <p class="doc-body">The From address on a send comes from the session site's mail settings, not from the newsletter SiteName.</p>
+            <p class="doc-body">Hosting News was saved as <code>3d</code> on 2026-12-05. After the server reload, open Edit Newsletter as CSC, choose CSC, fix the description, and save. That is the move. Do not edit the database by hand.</p>
+            <p class="doc-backtop"><a href="#toc">&#8593; Back to Top</a></p>
+        </div>
+    </div>
+
+    <div class="row">
+        <div class="col-100">
+            <h2 id="reading" class="doc-h2">Reading an issue</h2>
+            <p class="doc-body">Archive cards show the stored title. They do not label an issue with the current month.</p>
+            <p class="doc-body">If the normal public page lookup misses, a row with <code>page_type</code> newsletter and <code>roles</code> public is still opened by <code>page_code</code>. That lookup is in the working tree. It is not live until port 4013 is restarted, and it is not on other branches until this branch is merged.</p>
+            <p class="doc-backtop"><a href="#toc">&#8593; Back to Top</a></p>
+        </div>
+    </div>
+
+    <div class="row">
+        <div class="col-100">
+            <h2 id="not-built" class="doc-h2">Not built</h2>
+            <ul class="doc-body">
+                <li>Location-aware issues (different copy per subscriber place) — todo <a href="[% c.uri_for('/todo/details') %]?record_id=2944">#2944</a>, awaiting approval. Nothing built.</li>
+                <li>Automated weekly release newsletter — parent todo <a href="[% c.uri_for('/todo/details') %]?record_id=2939">#2939</a>. Not this session.</li>
+                <li>The SQL design in <a href="[% c.uri_for('/Documentation/Mailing_List_System_Plan') %]">Mailing List System Plan</a> is a 2025 note. It is not the live schema. Do not run it.</li>
+            </ul>
+            <p class="doc-backtop"><a href="#toc">&#8593; Back to Top</a></p>
+        </div>
+    </div>
+
+    <div class="row">
+        <div class="col-100">
+            <h2 id="project-tracking" class="doc-h2">Project tracking</h2>
+            <div class="doc-info">
+                <p class="doc-body">
+                    <a href="[% c.uri_for('/project/details') %]?project_id=44">Project #44 MailSystem</a>
+                    · <a href="[% c.uri_for('/todo') %]?project_id=44">Todos</a>
+                    · <a href="[% c.uri_for('/project') %]">All projects</a>
+                </p>
+            </div>
+            <table class="doc-table">
+                <tr>
+                    <th class="doc-th">Work</th>
+                    <th class="doc-th">Todo</th>
+                    <th class="doc-th">State on 2026-12-05</th>
+                </tr>
+                <tr>
+                    <td class="doc-td">Re-audit this page against the routes</td>
+                    <td class="doc-td"><a href="[% c.uri_for('/todo/details') %]?record_id=2967">#2967</a></td>
+                    <td class="doc-td">New. Recurring quarterly. Not started.</td>
+                </tr>
+                <tr>
+                    <td class="doc-td">CSC release newsletter draft</td>
+                    <td class="doc-td"><a href="[% c.uri_for('/todo/details') %]?record_id=2931">#2931</a></td>
+                    <td class="doc-td">In Progress. Not sent. Needs the update live and Shanta's approval.</td>
+                </tr>
+                <tr>
+                    <td class="doc-td">Beemaster current issue</td>
+                    <td class="doc-td"><a href="[% c.uri_for('/todo/details') %]?record_id=2922">#2922</a></td>
+                    <td class="doc-td">New. Not started. Stored titles are not "November 2026".</td>
+                </tr>
+                <tr>
+                    <td class="doc-td">Weekly release pipeline</td>
+                    <td class="doc-td"><a href="[% c.uri_for('/todo/details') %]?record_id=2939">#2939</a></td>
+                    <td class="doc-td">In Progress as a plan. Not built here.</td>
+                </tr>
+                <tr>
+                    <td class="doc-td">Location-aware builder</td>
+                    <td class="doc-td"><a href="[% c.uri_for('/todo/details') %]?record_id=2944">#2944</a></td>
+                    <td class="doc-td">Pending. Awaiting approval. Nothing built.</td>
+                </tr>
+            </table>
+            <p class="doc-body">Beemaster content is project <a href="[% c.uri_for('/project/details') %]?project_id=319">#319 BMNEWS</a>. The editor code stays on MailSystem.</p>
+            <p class="doc-backtop"><a href="#toc">&#8593; Back to Top</a></p>
+        </div>
+    </div>
+
+    <div class="row">
+        <div class="col-100">
+            <h2 id="see-also" class="doc-h2">See also</h2>
+            <ul class="doc-body">
+                <li><a href="[% c.uri_for('/Documentation/newsletters-how-to-use') %]">Newsletters: how to read, subscribe, and publish</a></li>
+                <li><a href="[% c.uri_for('/Documentation/Mailing_List_System_Plan') %]">Mailing list system plan</a> (2025 design note, not live schema)</li>
+                <li><a href="[% c.uri_for('/Documentation/newsletter_feature_guide_workflow') %]">Where documentation goes</a></li>
+            </ul>
+            <p class="doc-footer">Branch <code>mailnewletter</code>, port 4013. Route <code>/Documentation/NewsletterWorkflow</code> is the bare filename under <code>Path('/Documentation')</code> with one argument. A new file is not in the doc index until a rescan.</p>
+        </div>
+    </div>
+</div>

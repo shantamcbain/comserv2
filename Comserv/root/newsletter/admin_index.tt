@@ -1,3 +1,5 @@
+[% PageVersion = 'newsletter/admin_index.tt,v 0.03 2026/12/05 shanta Exp shanta ' %]
+[% IF c.session.debug_mode == 1 %][% PageVersion %][% END %]
 [% META title = 'Newsletter Management' %]
 
 <div class="admin-content">
@@ -13,9 +15,7 @@
             </p>
         </div>
         <div style="display:flex;gap:8px;flex-wrap:wrap;">
-            [% IF is_csc %]
-            <a href="[% c.uri_for('/mail/newsletter/publication/create') %]" class="btn btn-primary">+ New Newsletter</a>
-            [% END %]
+            <a href="[% c.uri_for('/mail/newsletter/create') %]" class="btn btn-primary">+ New Newsletter</a>
             <a href="[% c.uri_for('/newsletters') %]" class="btn btn-secondary">Public Archive</a>
             <a href="[% c.uri_for('/mail/mass_email') %]" class="btn btn-warning">Site Mailout</a>
         </div>
@@ -120,9 +120,7 @@
     [% ELSE %]
     <p style="padding:24px;text-align:center;border:2px dashed var(--border-color,#ddd);border-radius:6px;">
         No newsletters available.
-        [% IF is_csc %]
-        <a href="[% c.uri_for('/mail/newsletter/publication/create') %]">Create a newsletter</a>.
-        [% END %]
+        <a href="[% c.uri_for('/mail/newsletter/create') %]">New newsletter</a>.
     </p>
     [% END %]
 

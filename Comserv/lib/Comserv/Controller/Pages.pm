@@ -553,6 +553,47 @@ sub _resolve_public_page {
         )->single;
     }
 
+    if (!$page) {
+        # Public newsletter issue opened by page_code. page_code is unique only
+        # WITHIN a site, so look in the active site first. Only the CSC host (which
+        # the site-access check below already lets read any site) may fall back to
+        # an issue hosted on another site. Published or active issues only, so a
+        # draft or retired issue is never served; newest first so "rows => 1" is
+        # deterministic. A DB error falls through to the 404 below.
+        my @scopes = ($sitename);
+        push @scopes, undef if lc($sitename) eq 'csc';
+        for my $scope (@scopes) {
+            my $crit = {
+                page_code => $page_code,
+                page_type => 'newsletter',
+                roles     => 'public',
+                status    => { -in => [qw/active published/] },
+            };
+            $crit->{sitename} = $scope if defined $scope;
+            my $found = eval {
+                $c->model('DBEncy')->resultset('Page')->search(
+                    $crit,
+                    { rows => 1, order_by => { -desc => 'updated_at' } }
+                )->single;
+            };
+            if ($@) {
+                $self->logging->log_with_details($c, 'error', __FILE__, __LINE__, $log_action,
+                    "Newsletter page_code lookup failed for $page_code: $@");
+                last;
+            }
+            if ($found) {
+                $page = $found;
+                last;
+            }
+        }
+        if ($page) {
+            $self->logging->log_with_details(
+                $c, 'info', __FILE__, __LINE__, $log_action,
+                "Opened public newsletter issue $page_code hosted by " . ($page->sitename // '')
+            );
+        }
+    }
+
     unless ($page) {
         $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__, $log_action, "Page not found: $page_code");
         $c->response->status(404);

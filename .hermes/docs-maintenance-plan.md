@@ -226,3 +226,16 @@ confidence at 0.30 with a note whenever the model hands back only a total. Grok 
 `GROK_API_KEY` or `/run/secrets/grok_api_key` exists. Docs: `Inventory/consignment.tt` section 8
 "Counting a Container" (new, page 1.01) and changelog `2026-11-30-consignment-count-doc.inc` plus the four
 code fragments of 2026-11-29/30. Todo #2666 done with its clock closed.
+
+---
+
+## 12. Recent session — newsletter editor workflow docs (2026-12-05, mailnewletter)
+
+The member guide and a new workflow plan now match the code: a newsletter is the named
+publication, an issue is one edition, management opens Create Issue, and that page creates
+a newsletter. CSC can change SiteName. Ask AI is on both create forms. Docs:
+`NewsletterWorkflow.tt`, `guides/newsletters-how-to-use.tt`, a current-state banner on
+`Mailing_List_System_Plan.tt` (its SQL stays a 2025 design note), changelog
+`2026-12-05-newsletter-workflow-docs.inc`. Todo #2967 filed as the quarterly re-audit
+(status 1, not started). Content todos #2931 and #2922 left open. Location-aware #2944
+not approved. Not live: port 4013 has no `-r`. Hosting News page 84 is still SiteName `3d`.

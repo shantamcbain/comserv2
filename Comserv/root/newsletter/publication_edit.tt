@@ -91,8 +91,17 @@
     <div class="admin-card">
         <form method="POST" action="[% c.uri_for('/mail/newsletter/publication/edit', publication.page_code) %]">
             <div class="form-group">
-                <label>SiteName</label>
-                <input type="text" disabled class="form-control" value="[% publication.sitename | html %]">
+                <label for="sitename">SiteName</label>
+                [% IF is_csc %]
+                <select name="sitename" id="sitename" class="form-control" required>
+                    [% FOREACH site IN available_sites %]
+                    <option value="[% site | html %]" [% IF site == publication.sitename %]selected[% END %]>[% site | html %]</option>
+                    [% END %]
+                </select>
+                <small>You are on CSC, so you can move this newsletter to another SiteName. Its subscription list moves with it.</small>
+                [% ELSE %]
+                <input type="text" id="sitename" disabled class="form-control" value="[% publication.sitename | html %]">
+                [% END %]
             </div>
 
             <div class="form-group">
