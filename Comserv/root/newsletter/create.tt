@@ -1,4 +1,6 @@
-[% META title = 'Create Newsletter' %]
+[% PageVersion = 'newsletter/create.tt,v 0.03 2026/12/05 shanta Exp shanta ' %]
+[% IF c.session.debug_mode == 1 %][% PageVersion %][% END %]
+[% META title = 'Create Issue' %]
 
 <div class="admin-content">
     <div class="admin-header">
@@ -18,11 +20,47 @@
             Content is saved as a page — the permanent online record. After sending, subscribers get a link to read it.
         </p>
 
+        <p style="margin-bottom:16px;">
+            <a href="[% c.uri_for('/mail/newsletter/publication/create') %]" class="btn btn-secondary">Create a new newsletter</a>
+        </p>
+        <p style="color:var(--text-muted-color);margin-top:-8px;">
+            Use that when the newsletter does not exist yet. To add an issue, pick a newsletter below.
+        </p>
+
+        [% SET nl_ai_system = 'You draft a Comserv newsletter issue for SITE OWNERS. Return ONLY raw JSON: title, description, body, page_code.
+PRIMARY SOURCE: FEATURE GUIDES section in APPLICATION DATA — copy/adapt member how-to HTML and keep every <a href> link.
+Do NOT invent features from git when guides are present. One h2 per included GUIDE; use steps and links from GUIDE BODY HTML.
+FORBIDDEN: Site Tools, Marketing, templates, schedule-send — not in this app.
+If no guides in context, write a short intro only — do not guess improvements.
+body = HTML. No git or file paths. description = one plain sentence.' %]
+
+        [% PROCESS 'ai/partials/ai_form_assistant.tt'
+           ai_form_entity_label = 'newsletter issue'
+           ai_form_context      = 'one edition of an existing newsletter — permanent online record plus email teaser'
+           ai_form_fields       = 'title, description, body, page_code'
+           ai_form_system       = nl_ai_system
+        %]
+
+        <div style="margin:0 0 16px;font-size:0.85em;color:var(--text-muted-color);">
+            <strong>Try:</strong>
+            <span class="nl-ai-prompt" role="button" tabindex="0"
+                  style="cursor:pointer;margin:0 6px;text-decoration:underline;"
+                  data-prompt="Format the selected FEATURE GUIDES from APPLICATION DATA into newsletter sections. Keep all links. Do not invent features.">format selected feature guides</span>
+            ·
+            <span class="nl-ai-prompt" role="button" tabindex="0"
+                  style="cursor:pointer;margin:0 6px;text-decoration:underline;"
+                  data-prompt="Write a section about Planning tab and calendar improvements: what members see at /planning/daily and how to use the daily log">planning and calendar guide</span>
+            ·
+            <span class="nl-ai-prompt" role="button" tabindex="0"
+                  style="cursor:pointer;margin:0 6px;text-decoration:underline;"
+                  data-prompt="Write a section about the Newsletters feature: reading at /newsletters, subscribing, creating issues, and using AI to draft — for site owners not developers">newsletters how-to</span>
+        </div>
+
         [% UNLESS publications && publications.size %]
         <div class="alert alert-warning">
-            No newsletters defined yet.
-            <a href="[% c.uri_for('/mail/newsletter/publication/create') %]">Create a newsletter first</a>
-            (name + description), then add issues.
+            No newsletter yet.
+            <a href="[% c.uri_for('/mail/newsletter/publication/create') %]">Create a newsletter first</a>,
+            then come back to add an issue.
         </div>
         [% END %]
 
@@ -53,7 +91,7 @@
                     </option>
                     [% END %]
                 </select>
-                <small>Issues belong under a newsletter container — not as standalone “newsletters”.</small>
+                <small>An issue is one edition of a newsletter that already exists.</small>
             </div>
             <input type="hidden" name="nl_series" id="nl_series" value="[% form_data.nl_series | html %]">
 
@@ -123,35 +161,6 @@
                 <a href="[% c.uri_for('/mail/newsletters') %]" class="btn btn-secondary">Cancel</a>
             </div>
         </form>
-
-        [% SET nl_ai_system = 'You draft a Comserv newsletter for SITE OWNERS. Return ONLY raw JSON: title, description, body, page_code.
-PRIMARY SOURCE: FEATURE GUIDES section in APPLICATION DATA — copy/adapt member how-to HTML and keep every <a href> link.
-Do NOT invent features from git when guides are present. One h2 per included GUIDE; use steps and links from GUIDE BODY HTML.
-FORBIDDEN: Site Tools, Marketing, templates, schedule-send — not in this app.
-If no guides in context, write a short intro only — do not guess improvements.
-body = HTML. No git or file paths. description = one plain sentence.' %]
-
-        [% PROCESS 'ai/partials/ai_form_assistant.tt'
-           ai_form_entity_label = 'newsletter issue'
-           ai_form_context      = 'page-backed newsletter for SiteName — permanent online record + email teaser'
-           ai_form_fields       = 'title, description, body, page_code'
-           ai_form_system       = nl_ai_system
-        %]
-
-        <div style="margin-top:10px;font-size:0.85em;color:var(--text-muted-color);">
-            <strong>Try the AI Form Assistant:</strong>
-            <span class="nl-ai-prompt" role="button" tabindex="0"
-                  style="cursor:pointer;margin:0 6px;text-decoration:underline;"
-                  data-prompt="Format the selected FEATURE GUIDES from APPLICATION DATA into newsletter sections. Keep all links. Do not invent features.">format selected feature guides</span>
-            ·
-            <span class="nl-ai-prompt" role="button" tabindex="0"
-                  style="cursor:pointer;margin:0 6px;text-decoration:underline;"
-                  data-prompt="Write a section about Planning tab and calendar improvements: what members see at /planning/daily and how to use the daily log">planning &amp; calendar guide</span>
-            ·
-            <span class="nl-ai-prompt" role="button" tabindex="0"
-                  style="cursor:pointer;margin:0 6px;text-decoration:underline;"
-                  data-prompt="Write a section about the new Newsletters feature: reading at /newsletters, subscribing, creating issues, and using AI to draft — for site owners not developers">newsletters how-to</span>
-        </div>
 
         <script>
         (function() {

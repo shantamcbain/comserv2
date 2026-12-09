@@ -7,7 +7,7 @@
    page_version = "1.0"
    last_updated = "2026-05-08"
 %]
-[% PageVersion = 'mail/MySubscriptions.tt,v 1.0 2026/05/08 shanta Exp shanta' %]
+[% PageVersion = 'mail/MySubscriptions.tt,v 1.01 2026/12/05 shanta Exp shanta' %]
 [% IF debug_mode == 1 %][% PageVersion %][% END %]
 
 <div class="app-container">
@@ -78,6 +78,12 @@
                     </ol>
                     <p style="text-align:center;margin-bottom:0;">
                         <a href="[% c.uri_for('/mail/lists/create') %]" class="btn btn-primary">Create Public List</a>
+                        <a href="[% c.uri_for('/mail/newsletters') %]" class="btn btn-secondary">Manage Newsletters</a>
+                    </p>
+                    [% ELSIF c.check_user_roles('editor') %]
+                    <p>Add an issue to a newsletter this site already has, or create a newsletter from that page.</p>
+                    <p>
+                        <a href="[% c.uri_for('/mail/newsletter/create') %]" class="btn btn-primary">New Newsletter</a>
                         <a href="[% c.uri_for('/mail/newsletters') %]" class="btn btn-secondary">Manage Newsletters</a>
                     </p>
                     [% ELSE %]
