@@ -113,6 +113,7 @@
             <select name="roles" id="roles">
                 <option value="public" [% IF form_data.roles == 'public' %]selected[% END %]>Public</option>
                 <option value="member" [% IF form_data.roles == 'member' %]selected[% END %]>Member</option>
+                <option value="editor,admin" [% IF form_data.roles == 'editor,admin' %]selected[% END %]>Editors and admins</option>
                 <option value="admin" [% IF form_data.roles == 'admin' %]selected[% END %]>Admin</option>
             </select>
         </div>

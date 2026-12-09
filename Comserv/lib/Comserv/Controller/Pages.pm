@@ -483,10 +483,12 @@ sub edit :Path('/pages/edit') :Args(1) {
 # Check if user can create/edit/AI-draft pages (editor or above).
 sub _check_admin_access {
     my ($self, $c) = @_;
-    return 1 if $self->_user_has_role($c, 'admin');
-    return 1 if $self->_user_has_role($c, 'developer');
-    return 1 if $self->_user_has_role($c, 'editor');
-    return 0;
+    my $allowed = ($self->_user_has_role($c, 'admin')
+        || $self->_user_has_role($c, 'developer')
+        || $self->_user_has_role($c, 'editor')) ? 1 : 0;
+    # AF-12 phase 1 (todo #2982): log-only comparison with Util::RoleCheck. Returns $allowed unchanged.
+    require Comserv::Util::RoleCheck;
+    return Comserv::Util::RoleCheck::shadow($c, 'edit_pages', $allowed, 'Pages::_check_admin_access');
 }
 
 # Normalize session/stash roles to a lowercase list.
@@ -551,6 +553,47 @@ sub _resolve_public_page {
             },
             { rows => 1 }
         )->single;
+    }
+
+    if (!$page) {
+        # Public newsletter issue opened by page_code. page_code is unique only
+        # WITHIN a site, so look in the active site first. Only the CSC host (which
+        # the site-access check below already lets read any site) may fall back to
+        # an issue hosted on another site. Published or active issues only, so a
+        # draft or retired issue is never served; newest first so "rows => 1" is
+        # deterministic. A DB error falls through to the 404 below.
+        my @scopes = ($sitename);
+        push @scopes, undef if lc($sitename) eq 'csc';
+        for my $scope (@scopes) {
+            my $crit = {
+                page_code => $page_code,
+                page_type => 'newsletter',
+                roles     => 'public',
+                status    => { -in => [qw/active published/] },
+            };
+            $crit->{sitename} = $scope if defined $scope;
+            my $found = eval {
+                $c->model('DBEncy')->resultset('Page')->search(
+                    $crit,
+                    { rows => 1, order_by => { -desc => 'updated_at' } }
+                )->single;
+            };
+            if ($@) {
+                $self->logging->log_with_details($c, 'error', __FILE__, __LINE__, $log_action,
+                    "Newsletter page_code lookup failed for $page_code: $@");
+                last;
+            }
+            if ($found) {
+                $page = $found;
+                last;
+            }
+        }
+        if ($page) {
+            $self->logging->log_with_details(
+                $c, 'info', __FILE__, __LINE__, $log_action,
+                "Opened public newsletter issue $page_code hosted by " . ($page->sitename // '')
+            );
+        }
     }
 
     unless ($page) {

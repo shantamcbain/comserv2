@@ -1,38 +1,52 @@
-[% PageVersion = 'Documentation/guides/newsletters-how-to-use.tt,v 1.00 2026/06/13 shanta Exp' %]
+[% PageVersion = 'Documentation/guides/newsletters-how-to-use.tt,v 1.01 2026/12/05 shanta Exp shanta ' %]
 [% IF c.session.debug_mode == 1 %][% PageVersion %][% END %]
 
 [% META title = 'Newsletters: How to Read, Subscribe, and Publish' %]
-[% META description = 'Stable member guide — update this file in place when newsletter UI changes' %]
-[% META date = '2026-06-13' %]
+[% META description = 'A newsletter is the named series. An issue is one edition. Editors start on the issue page, which can also create a newsletter.' %]
+[% META date = '2026-12-05' %]
 [% META newsletter_include = 'yes' %]
 [% META audience = 'member' %]
 [% META roles = 'guest,member,editor,admin' %]
 
 <section class="member-how-to">
+    <h2>Words</h2>
+    <ul>
+        <li><strong>Newsletter</strong> — the named publication people subscribe to. Example: Beemaster Class Newsletters.</li>
+        <li><strong>Issue</strong> — one edition of that newsletter. It is saved as a page. Subscribers get a link to that page.</li>
+    </ul>
+
     <h2>For everyone — read past issues</h2>
     <ol>
-        <li>Top nav <strong>Member → Newsletters</strong> or <a href="/newsletters">/newsletters</a>.</li>
-        <li>Click an issue to read at <code>/page/{slug}</code>.</li>
+        <li>Member menu → <strong>Newsletters</strong>, or open <a href="/newsletters">/newsletters</a>.</li>
+        <li>Open an issue at <code>/page/{page_code}</code>. The card title is the title that was saved. The list does not invent the current month.</li>
     </ol>
 
     <h2>Subscribe by email</h2>
     <ol>
         <li><a href="/mail/subscribe">/mail/subscribe</a> — Member → Join Mailing List.</li>
-        <li>Manage at <a href="/mail/my_subscriptions">/mail/my_subscriptions</a>.</li>
+        <li>Signed-in members manage lists at <a href="/mail/my_subscriptions">/mail/my_subscriptions</a>.</li>
     </ol>
 
-    <h2>For editors — create and send</h2>
+    <h2>For editors and admins</h2>
+    <p>If your role is admin or editor, Member → <strong>Newsletters</strong> opens management at <a href="/mail/newsletters">/mail/newsletters</a>. Everyone else stays on the public archive. <strong>Public archive</strong> is that same reader list. Manage Lists stays admin-only.</p>
     <ol>
-        <li><a href="/mail/newsletters">/mail/newsletters</a> → Create → <a href="/mail/newsletter/create">/mail/newsletter/create</a>.</li>
-        <li>Tick guides under <strong>Include from feature guides</strong> → <strong>Insert into body</strong> (test links in preview).</li>
-        <li>Save draft → Send from edit screen.</li>
+        <li><strong>+ New Newsletter</strong> opens <strong>Create Issue</strong> (<a href="/mail/newsletter/create">/mail/newsletter/create</a>). Use it to add an edition to a newsletter that already exists. Pick the newsletter on that form.</li>
+        <li>If the newsletter does not exist yet, use <strong>Create a new newsletter</strong> on that same page. It goes to <a href="/mail/newsletter/publication/create">/mail/newsletter/publication/create</a>. Save the name and who it is for, then come back and add the issue.</li>
+        <li>On a newsletter row, <strong>+ New Issue</strong> adds an edition to that newsletter. <strong>Edit Newsletter</strong> changes the name and description. From CSC you can also change SiteName.</li>
+        <li>Ask AI is on both create forms for admin, editor, and developer. A new newsletter draft fills the name and description only. An issue draft can fill the title, description, body, and page code. Empty fields fill in. A field that already has text stays until you tick override. Do not ask it to invent features that are not in the feature guides.</li>
+        <li>Tick guides under <strong>Include from feature guides</strong>, then <strong>Insert into body</strong>. Save the draft. <strong>Email subscribers</strong> sends from the issue, after you review it. The email teaser can use <code>[FIRST_NAME]</code>, <code>[LAST_NAME]</code>, <code>[EMAIL]</code>, and <code>[USERNAME]</code>. The online page is the same for every reader.</li>
     </ol>
+
+    <h2>SiteName</h2>
+    <p>A CSC session can choose the SiteName when creating or editing a newsletter. Saving a different SiteName moves that newsletter, its issues, and its subscription list together. Other sites see SiteName and cannot change it. Choose the site before the first save. The list puts your session site first so an untouched list does not submit another site.</p>
+    <p>Being on workstation.local does not by itself set the SiteName. The value that is stored is the one selected on the form.</p>
 
     <h2>Try these links</h2>
     <ul>
         <li><a href="/newsletters">Archive</a></li>
         <li><a href="/mail/subscribe">Subscribe</a></li>
-        <li><a href="/mail/newsletters">Manage (editors)</a></li>
-        <li><a href="/mail/newsletter/create">Create (editors)</a></li>
+        <li><a href="/mail/newsletters">Manage (admin or editor)</a></li>
+        <li><a href="/mail/newsletter/create">Create issue</a></li>
+        <li><a href="/Documentation/NewsletterWorkflow">Editor workflow</a></li>
     </ul>
 </section>

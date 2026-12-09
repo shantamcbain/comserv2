@@ -247,20 +247,101 @@ sub public_description {
 
 sub _dt_utc { my ($s) = @_; $s =~ s/[-:]//g; $s =~ s/ /T/; return $s . 'Z' }
 
+# Stored todo times (scheduled_start / scheduled_end) are Pacific wall-clock
+# times, NOT UTC. Emitting them with a Z suffix showed items 8 hours early
+# (Dec 2026 fix), so they go out as local times with
+# TZID=America/Vancouver plus a VTIMEZONE block. DTSTAMP stays real UTC.
+our $TZID = 'America/Vancouver';
+sub _dt_local { my ($s) = @_; $s =~ s/[-:]//g; $s =~ s/ /T/; return $s }
+
+# VTIMEZONE built from the server's own tz database (tzdata 2026f has
+# America/Vancouver on permanent -0700, no DST; an older database would have
+# PST/PDT). If Jan and Jul offsets match the zone is emitted as one fixed
+# STANDARD component, otherwise as US-rule DAYLIGHT/STANDARD.
+# VTIMEZONE for America/Vancouver, built from the server's own tz database so it
+# matches current rules (tzdata 2026f: DST until 2026-03-08, then permanent
+# -0700). Observances before the start year are dropped, but the last one at
+# or before Jan 1 of that year is kept as the initial observance; later
+# transitions keep their real dates (one-off, no RRULE).
+my %VTZ_CACHE;
+sub vtimezone_lines {
+    my ($year) = @_;
+    require DateTime; require DateTime::TimeZone;
+    $year = DateTime->now->year unless $year && $year =~ /\A\d{4}\z/;
+    my $tz = DateTime::TimeZone->new(name => $TZID);
+    my $fmt = sub { my $s = shift; my $sg = $s < 0 ? '-' : '+'; $s = abs $s; sprintf('%s%02d%02d', $sg, int($s / 3600), int(($s % 3600) / 60)) };
+    my $local = sub { my ($epoch, $off) = @_; DateTime->from_epoch(epoch => $epoch + $off, time_zone => 'UTC')->strftime('%Y%m%dT%H%M%S') };
+    # Transitions found by scanning the tz database in 1-hour steps from 1970 on
+    # (about 30 years; cached per process).
+    my @tr;
+    if (!exists $VTZ_CACHE{$TZID}) {
+        my $end = DateTime->new(year => 2040, month => 1, day => 1, time_zone => 'UTC')->epoch;
+        my $t0 = DateTime->new(year => 2020, month => 1, day => 1, time_zone => 'UTC')->epoch; my $prev = $tz->offset_for_datetime(DateTime->from_epoch(epoch => $t0, time_zone => 'UTC'));
+        my @found;
+        for (my $e = $t0 + 21600; $e <= $end; $e += 21600) {
+            my $d = DateTime->from_epoch(epoch => $e, time_zone => 'UTC');
+            my $o = $tz->offset_for_datetime($d);
+            next if $o == $prev;
+            my ($lo, $hi) = ($e - 21600, $e);          # bisect to the second
+            while ($hi - $lo > 1) { my $m = int(($lo + $hi) / 2);
+                $tz->offset_for_datetime(DateTime->from_epoch(epoch => $m, time_zone => 'UTC')) == $prev ? ($lo = $m) : ($hi = $m) }
+            my $at = DateTime->from_epoch(epoch => $hi, time_zone => 'UTC');
+            push @found, { epoch => $hi, total => $o, is_dst => $tz->is_dst_for_datetime($at), abbr => $tz->short_name_for_datetime($at) };
+            $prev = $o;
+        }
+        $VTZ_CACHE{$TZID} = \@found;
+    }
+    @tr = @{ $VTZ_CACHE{$TZID} };
+    if (!@tr) {   # fallback: single observance from the offset in January of $year
+        my $d = DateTime->new(year => $year, month => 1, day => 1, hour => 12, time_zone => 'UTC');
+        my $o = $tz->offset_for_datetime($d);
+        return ('BEGIN:VTIMEZONE', "TZID:$TZID", 'BEGIN:STANDARD', 'TZOFFSETFROM:' . $fmt->($o), 'TZOFFSETTO:' . $fmt->($o),
+            'TZNAME:' . $tz->short_name_for_datetime($d), 'DTSTART:19700101T000000', 'END:STANDARD', 'END:VTIMEZONE');
+    }
+    my $jan1 = DateTime->new(year => $year, month => 1, day => 1, time_zone => 'UTC')->epoch;
+    my (@keep, $prev);
+    for my $i (0 .. $#tr) {
+        if ($tr[$i]{epoch} < $jan1) { $prev = $i; next }
+        push @keep, $i;
+    }
+    unshift @keep, $prev if defined $prev;
+    @keep = (0) unless @keep;
+    my @L = ('BEGIN:VTIMEZONE', "TZID:$TZID");
+    my $from = defined $prev ? $tr[$prev]{total} : $tr[0]{total} - ($tr[0]{is_dst} ? 3600 : 0);
+    for my $i (@keep) {
+        my $c = $tr[$i];
+        push @L, $c->{is_dst} ? 'BEGIN:DAYLIGHT' : 'BEGIN:STANDARD',
+            'TZOFFSETFROM:' . $fmt->($from), 'TZOFFSETTO:' . $fmt->($c->{total}), "TZNAME:$c->{abbr}",
+            'DTSTART:' . $local->($c->{epoch}, $from),
+            $c->{is_dst} ? 'END:DAYLIGHT' : 'END:STANDARD';
+        $from = $c->{total};
+    }
+    push @L, 'END:VTIMEZONE';
+    return @L;
+}
+
 # events: [{ uid, summary, description, url, sitename, start_date, start_dt, end_dt, offsets }]
-#   start_dt/end_dt 'YYYY-MM-DD HH:MM:SS' UTC; else all-day on start_date.
+#   start_dt/end_dt 'YYYY-MM-DD HH:MM:SS' Pacific wall clock (TZID America/Vancouver);
+#   else all-day on start_date.
 sub build_ics {
     my ($class, %a) = @_;
     my $stamp = _dt_utc($a{now} // '1970-01-01 00:00:00');
+    # caldav => 1 builds a calendar OBJECT for a CalDAV PUT: RFC 4791 forbids
+    # METHOD there, and the subscription refresh hints do not apply.
     my @L = ('BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//Comserv//Calendar Feed 1.0//EN',
-             'CALSCALE:GREGORIAN', 'METHOD:PUBLISH',
-             'X-WR-CALNAME:' . $class->ics_escape($a{name} // 'Comserv'),
-             'REFRESH-INTERVAL;VALUE=DURATION:PT30M', 'X-PUBLISHED-TTL:PT30M');
+             'CALSCALE:GREGORIAN');
+    push @L, 'METHOD:PUBLISH' unless $a{caldav};
+    push @L, 'X-WR-CALNAME:' . $class->ics_escape($a{name} // 'Comserv');
+    push @L, 'REFRESH-INTERVAL;VALUE=DURATION:PT30M', 'X-PUBLISHED-TTL:PT30M' unless $a{caldav};
+    push @L, "X-WR-TIMEZONE:$TZID";
+    if (grep { $_->{start_dt} } @{ $a{events} || [] }) {
+        push @L, vtimezone_lines(DateTime->now->year);
+    }
     for my $e (@{ $a{events} || [] }) {
         push @L, 'BEGIN:VEVENT', 'UID:' . $class->ics_escape($e->{uid}), "DTSTAMP:$stamp";
         if ($e->{start_dt}) {
-            push @L, 'DTSTART:' . _dt_utc($e->{start_dt});
-            push @L, 'DTEND:' . _dt_utc($e->{end_dt}) if $e->{end_dt};
+            push @L, "DTSTART;TZID=$TZID:" . _dt_local($e->{start_dt});
+            push @L, "DTEND;TZID=$TZID:" . _dt_local($e->{end_dt}) if $e->{end_dt};
         } else {
             (my $d = $e->{start_date}) =~ s/-//g;
             push @L, "DTSTART;VALUE=DATE:$d";
@@ -268,6 +349,7 @@ sub build_ics {
         }
         push @L, 'SUMMARY:' . $class->ics_escape($e->{summary});
         push @L, 'DESCRIPTION:' . $class->ics_escape($e->{description}) if defined $e->{description} && length $e->{description};
+        push @L, 'LOCATION:' . $class->ics_escape($e->{location}) if defined $e->{location} && length $e->{location};
         push @L, 'URL:' . $e->{url} if $e->{url} && $e->{url} =~ m{^https?://[^\s"<>]+$};
         push @L, 'CATEGORIES:' . $class->ics_escape($e->{sitename}) if $e->{sitename};
         if ($e->{rrule} && $e->{rrule} =~ /^FREQ=/) {
@@ -349,7 +431,13 @@ sub feed_events {
         my $desc = $class->public_description($t->get_column('description'), $base);
         $desc .= ($desc ? "\n\n" : '') . "Todo #$id: $url" if $url;
         my %e = (uid => "todo-$id\@comserv", summary => $t->get_column('subject'), description => $desc,
-                 url => $url, sitename => $t->get_column('sitename'), offsets => $rem->{$id} || []);
+                 url => $url, sitename => $t->get_column('sitename'), offsets => $rem->{$id} || [],
+                 todo_type => (eval { $t->get_column('todo_type') } // ''),
+                 is_fixed  => (eval { $t->get_column('is_fixed') } ? 1 : 0),
+                 is_recurring => (eval { $t->get_column('is_recurring') } ? 1 : 0),
+                 comments => (eval { $t->get_column('comments') } // ''),
+                 project_id => (eval { $t->get_column('project_id') } // ''),
+                 time_of_day => (eval { $t->get_column('time_of_day') } // ''));
         my $rr = $class->_event_rrule($t);
         $e{rrule} = $rr if $rr;
         if ($ss && $ss =~ /^\d{4}-\d\d-\d\d[ T]\d\d:\d\d(:\d\d)?/ && substr($ss, 0, 10) ne '0000-00-00') {

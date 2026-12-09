@@ -56,7 +56,7 @@ sub index :Path('/mail/newsletters') :Args(0) {
     my $site_id  = $self->_get_site_id($c);
     my $is_csc   = ($sitename eq 'CSC');
     $self->_ensure_newsletter_list($c, $site_id) if $site_id;
-    # No auto-create publications on page load — newsletters are created only via + New Newsletter.
+    # No auto-create on page load. + New Newsletter opens the issue page, which also links to create a newsletter.
     if ($is_csc) {
         $self->_retire_duplicate_publications($c);
         $self->_retire_auto_dns_publications($c);
@@ -238,32 +238,55 @@ sub publication_edit :Path('/mail/newsletter/publication/edit') :Args(1) {
 
     if ($c->req->method eq 'POST') {
         eval {
-            my $nl_series  = $c->req->param('nl_series')  // '';
-            my $visible_to = $c->req->param('nl_visible_to') // 'hosting_members';
-            my $custom     = $c->req->param('nl_custom_label') // '';
-            my $pub_meta   = $self->_build_publication_meta_from_form($nl_series, $custom, $visible_to);
-            my $pub_title = $c->req->param('title') // $pub->title;
-            my $pub_desc  = $c->req->param('description') // $pub->description;
-            $self->_apply_publication_mailing_list($c, $pub_meta, $pub->sitename,
-                $pub_title, $pub_desc, {
-                    mailing_list_id => $c->req->param('nl_mailing_list_id'),
-                    create_list     => $c->req->param('create_subscription_list'),
-                    list_name       => $c->req->param('subscription_list_name'),
+            # The site move touches three tables in sequence (mailing list, issue
+            # pages, then the publication row). Without a transaction a failure
+            # after _reassign_publication_site leaves the list and the issues on
+            # the NEW site while the publication stays on the OLD one.
+            my $schema = $c->model('DBEncy')->schema;
+            $schema->txn_do(sub {
+                my $nl_series  = $c->req->param('nl_series')  // '';
+                my $visible_to = $c->req->param('nl_visible_to') // 'hosting_members';
+                my $custom     = $c->req->param('nl_custom_label') // '';
+                my $pub_meta   = $self->_build_publication_meta_from_form($nl_series, $custom, $visible_to);
+                my $pub_title = $c->req->param('title') // $pub->title;
+                my $pub_desc  = $c->req->param('description') // $pub->description;
+                my $target_site = $pub->sitename;
+                if ($sitename eq 'CSC') {
+                    my $posted = $c->req->param('sitename') // '';
+                    $posted =~ s/^\s+|\s+$//g;
+                    if ($posted ne '' && $posted ne $pub->sitename) {
+                        unless ($self->_can_admin_sitename($c, $posted)) {
+                            die "You can only assign a SiteName you administer.\n";
+                        }
+                        $target_site = $posted;
+                        $self->_reassign_publication_site($c, $pub, $target_site, $pub_meta);
+                    }
+                }
+                $self->_apply_publication_mailing_list($c, $pub_meta, $target_site,
+                    $pub_title, $pub_desc, {
+                        mailing_list_id => $c->req->param('nl_mailing_list_id'),
+                        create_list     => $c->req->param('create_subscription_list'),
+                        list_name       => $c->req->param('subscription_list_name'),
+                    });
+                $self->_ensure_publication_subscription_list($c, $pub_meta, $target_site, $pub_title, $pub_desc);
+                $pub->update({
+                    sitename    => $target_site,
+                    title       => $c->req->param('title')       // $pub->title,
+                    description => $c->req->param('description') // $pub->description,
+                    body        => '<p>' . $self->_escape_html($c->req->param('description') // $pub->description) . '</p>',
+                    share_with  => $c->req->param('share_with')  // ($pub->share_with // ''),
+                    status      => $c->req->param('status')      // $pub->status,
+                    keywords    => $self->_encode_publication_meta($pub_meta),
                 });
-            $self->_ensure_publication_subscription_list($c, $pub_meta, $pub->sitename, $pub_title, $pub_desc);
-            $pub->update({
-                title       => $c->req->param('title')       // $pub->title,
-                description => $c->req->param('description') // $pub->description,
-                body        => '<p>' . $self->_escape_html($c->req->param('description') // $pub->description) . '</p>',
-                share_with  => $c->req->param('share_with')  // ($pub->share_with // ''),
-                status      => $c->req->param('status')      // $pub->status,
-                keywords    => $self->_encode_publication_meta($pub_meta),
             });
             $c->flash->{success_msg} = 'Newsletter updated.';
             $c->res->redirect($c->uri_for('/mail/newsletters'));
         };
         if ($@) {
-            $c->stash(error_msg => "Save failed: $@");
+            my $err = $@;
+            $self->logging->log_with_details($c, 'error', __FILE__, __LINE__, 'publication_edit',
+                "Save failed: $err");
+            $c->stash(error_msg => 'Save failed: ' . $self->_user_safe_error($err));
         } else {
             return;
         }
@@ -277,6 +300,7 @@ sub publication_edit :Path('/mail/newsletter/publication/edit') :Args(1) {
         pub_meta          => $pub_meta,
         pub_issues        => \@pub_issues,
         newsletter_series => [ $self->_newsletter_series_list() ],
+        available_sites   => [ $self->_available_sites_for_admin($c, $sitename) ],
         mailing_lists     => [ $self->_fetch_site_mailing_lists($c, $pub_site_id) ],
         mailing_list_link => $self->_mailing_list_link_status($c, $pub->sitename, $pub_meta),
         sitename          => $sitename,
@@ -377,40 +401,20 @@ sub create :Path('/mail/newsletter/create') :Args(0) {
             $c->res->redirect($c->uri_for('/mail/newsletter/create'));
             return;
         }
-        my $pub_meta = $self->_parse_publication_meta($publication->keywords, $publication->title);
-        my $meta = $self->_build_newsletter_meta_from_form(
-            $c, $target_site, $pub_meta->{series}, $nl_version, $custom_label, $publication
-        );
-        $title = $self->_build_newsletter_title($meta)
-            unless $title =~ /\S/;
-        $description = $self->_build_newsletter_description($meta)
-            unless $description =~ /\S/;
-        $page_code = $self->_normalize_newsletter_page_code($page_code)
-            || $self->_build_newsletter_page_code($meta);
-        my $exists = $c->model('DBEncy')->resultset('Page')->search(
-            { sitename => $target_site, page_code => $page_code },
-            { rows => 1 },
-        )->single;
-        if ($exists) {
-            $page_code .= '-b' . int(rand(900) + 100);
-        }
-
         eval {
-            my $page = $c->model('DBEncy')->resultset('Page')->create({
-                sitename    => $target_site,
-                menu        => 'newsletter',
-                page_code   => $page_code,
-                page_type   => 'newsletter',
-                title       => $title,
-                body        => $body,
-                description => $description,
-                keywords    => $self->_encode_newsletter_meta($meta),
-                status      => 'draft',
-                roles       => $roles,
-                share_with  => $share_with,
-                link_order  => 0,
-                created_by  => $c->session->{username} || 'admin',
-            });
+            my $page = $self->create_issue_draft($c,
+                publication  => $publication,
+                target_site  => $target_site,
+                title        => $title,
+                body         => $body,
+                description  => $description,
+                page_code    => $page_code,
+                nl_version   => $nl_version,
+                custom_label => $custom_label,
+                roles        => $roles,
+                share_with   => $share_with,
+            );
+            $page_code = $page->page_code;
             $self->logging->log_with_details($c, 'info', __FILE__, __LINE__, 'create',
                 "Newsletter page created: $page_code for $target_site");
             $c->flash->{success_msg} = "Newsletter draft created.";
@@ -449,6 +453,55 @@ sub create :Path('/mail/newsletter/create') :Args(0) {
         template          => 'newsletter/create.tt',
     );
     $c->forward($c->view('TT'));
+}
+
+# ─── Shared draft-issue creation ────────────────────────────────────────────
+# One place that builds and saves a NEW newsletter issue as status 'draft'.
+# Used by the /mail/newsletter/create form above and by the Chat-with-AI
+# "Page & newsletter helper" (Model::AI2::EditorTools, AF-11). It only creates
+# the page row: it never sends, schedules or publishes. Dies if the save fails.
+# Callers check the user's role and that $publication belongs to the site.
+sub create_issue_draft {
+    my ($self, $c, %a) = @_;
+    my $publication = $a{publication} or die "publication is required\n";
+    my $target_site = $a{target_site} or die "target_site is required\n";
+    my $title       = $a{title}       // '';
+    my $description = $a{description} // '';
+    my $page_code   = $a{page_code}   // '';
+
+    my $pub_meta = $self->_parse_publication_meta($publication->keywords, $publication->title);
+    my $meta = $self->_build_newsletter_meta_from_form(
+        $c, $target_site, $pub_meta->{series}, $a{nl_version} // '', $a{custom_label} // '', $publication
+    );
+    $title = $self->_build_newsletter_title($meta)
+        unless $title =~ /\S/;
+    $description = $self->_build_newsletter_description($meta)
+        unless $description =~ /\S/;
+    $page_code = $self->_normalize_newsletter_page_code($page_code)
+        || $self->_build_newsletter_page_code($meta);
+    my $exists = $c->model('DBEncy')->resultset('Page')->search(
+        { sitename => $target_site, page_code => $page_code },
+        { rows => 1 },
+    )->single;
+    if ($exists) {
+        $page_code .= '-b' . int(rand(900) + 100);
+    }
+
+    return $c->model('DBEncy')->resultset('Page')->create({
+        sitename    => $target_site,
+        menu        => 'newsletter',
+        page_code   => $page_code,
+        page_type   => 'newsletter',
+        title       => $title,
+        body        => $a{body} // '',
+        description => $description,
+        keywords    => $self->_encode_newsletter_meta($meta),
+        status      => 'draft',
+        roles       => (defined $a{roles} && length $a{roles}) ? $a{roles} : 'public',
+        share_with  => $a{share_with} // '',
+        link_order  => 0,
+        created_by  => $a{created_by} // ($c->session->{username} || 'admin'),
+    });
 }
 
 # JSON: next version, title, slug, description for create form
@@ -1884,11 +1937,30 @@ sub _default_teaser {
 
 sub _available_sites_for_admin {
     my ($self, $c, $sitename) = @_;
+    my @sites;
     if ($sitename eq 'CSC') {
         my $sites = eval { $c->model('Site')->get_all_sites($c) };
-        return $sites ? map { $_->name } @$sites : ($sitename);
+        @sites = $sites ? map { $_->name } @$sites : ($sitename);
+    } else {
+        @sites = ($sitename);
     }
-    return ($sitename);
+    # Session site first. An unselected <select> submits its first option,
+    # and 3d sorts before CSC.
+    @sites = ($sitename, grep { defined $_ && $_ ne '' && $_ ne $sitename } @sites);
+    return @sites;
+}
+
+# Text that is safe to show in the page: only a short plain message written for
+# the user (die "text\n" without file/line and without markup characters).
+# Anything else (DBIC internals, SQL, paths) is replaced by a generic sentence;
+# the caller has already logged the full error.
+sub _user_safe_error {
+    my ($self, $err) = @_;
+    $err = '' unless defined $err && !ref $err;
+    if ($err =~ /\A([^\n<>&"']{1,200})\n\z/ && $err !~ /\bat \S+ line \d+/) {
+        return $1;
+    }
+    return 'an unexpected error occurred and nothing was changed. The details are in the log.';
 }
 
 sub _can_admin_sitename {
@@ -1896,6 +1968,74 @@ sub _can_admin_sitename {
     my $sitename = $self->_get_sitename($c);
     return 1 if $sitename eq 'CSC';
     return $target_site eq $sitename;
+}
+
+# Move a publication's subscription list and issues onto a new SiteName.
+# The page row itself is updated by the caller.
+sub _reassign_publication_site {
+    my ($self, $c, $pub, $new_site, $pub_meta) = @_;
+    my $new_id = $self->_get_site_id_for_sitename($c, $new_site);
+    die "Unknown SiteName $new_site\n" unless $new_id;
+
+    # The form-built meta never carries the list id (_build_publication_meta_from_form
+    # only knows series/label/visibility), so fall back to the id stored on the
+    # publication record. Without this the subscription list never moves with it.
+    my $stored_list_id = $pub_meta && $pub_meta->{mailing_list_id};
+    unless ($stored_list_id) {
+        my $stored = $self->_parse_publication_meta($pub->keywords, $pub->title);
+        $stored_list_id = $stored->{mailing_list_id};
+    }
+
+    if ($pub_meta && $stored_list_id) {
+        my $list = eval {
+            $c->model('DBEncy')->resultset('MailingList')->find($stored_list_id);
+        };
+        if ($@) {
+            $self->logging->log_with_details($c, 'error', __FILE__, __LINE__, '_reassign_publication_site',
+                "Mailing list lookup failed: $@");
+            die "Could not load the subscription list.\n";
+        }
+        if ($list && ($list->site_id // 0) != $new_id) {
+            my $clash = eval {
+                $c->model('DBEncy')->resultset('MailingList')->find({
+                    site_id => $new_id,
+                    name    => $list->name,
+                });
+            };
+            if ($@) {
+                $self->logging->log_with_details($c, 'error', __FILE__, __LINE__, '_reassign_publication_site',
+                    "Mailing list name check failed: $@");
+                die "Could not check the subscription list on $new_site.\n";
+            }
+            if ($clash && $clash->id != $list->id) {
+                $pub_meta->{mailing_list_id} = $clash->id;
+                $pub_meta->{mailing_list}    = $clash->name;
+            }
+            else {
+                $list->update({ site_id => $new_id });
+                $pub_meta->{mailing_list_id} = $list->id;
+                $pub_meta->{mailing_list}    = $list->name;
+            }
+        }
+        elsif ($list && !$pub_meta->{mailing_list_id}) {
+            # Already on the target site: keep the link in the saved meta.
+            $pub_meta->{mailing_list_id} = $list->id;
+            $pub_meta->{mailing_list}    = $list->name;
+        }
+    }
+
+    my $pub_id = $pub->id;
+    eval {
+        for my $issue ($self->_issue_rows_for_publication($c, $pub_id)) {
+            $issue->update({ sitename => $new_site });
+        }
+    };
+    if ($@) {
+        $self->logging->log_with_details($c, 'error', __FILE__, __LINE__, '_reassign_publication_site',
+            "Issue sitename move failed: $@");
+        die "Could not move issues to $new_site.\n";
+    }
+    return $new_site;
 }
 
 sub _can_admin_publication {
@@ -2047,23 +2187,54 @@ sub _fetch_publications_for_admin {
 }
 
 
+# keywords stores the issue's publication link as JSON TEXT, so a SQL LIKE on
+# '"nl_pub_id":5' also matches 50, 51, 500 - moving publication 5 would then drag
+# another publication's issues onto the new site. Decode the JSON and compare the
+# number; the LIKE in _issue_rows_for_publication is only a cheap prefilter.
+sub _keywords_pub_id {
+    my ($self, $keywords) = @_;
+    return unless defined $keywords && $keywords =~ /^\s*\{/;
+    my $meta = eval { decode_json($keywords) };
+    return unless $meta && ref $meta eq 'HASH';
+    my $id = $meta->{nl_pub_id};
+    return unless defined $id && $id =~ /^\d+\z/;
+    return $id + 0;
+}
+
+# The one exact lookup every publication -> issues query goes through.
+# $status_in is an optional arrayref of page statuses.
+sub _issue_rows_for_publication {
+    my ($self, $c, $pub_id, $status_in) = @_;
+    my @rows;
+    return @rows unless $pub_id;
+    my $want = $pub_id + 0;
+    my $crit = {
+        page_type => 'newsletter',
+        -or       => [
+            { keywords => { -like => '%"nl_pub_id":%' } },
+            { keywords => { -like => '%"nl_pub_id": %' } },
+        ],
+    };
+    $crit->{status} = { -in => $status_in } if $status_in && @$status_in;
+    my $rs = $c->model('DBEncy')->resultset('Page')->search(
+        $crit,
+        { order_by => { -desc => 'updated_at' } },
+    );
+    while (my $p = $rs->next) {
+        my $id = $self->_keywords_pub_id($p->keywords);
+        next unless defined $id && $id == $want;
+        push @rows, $p;
+    }
+    return @rows;
+}
+
 sub _fetch_all_issues_for_publication {
     my ($self, $c, $pub_id) = @_;
     my @issues;
     return @issues unless $pub_id;
     eval {
-        my $rs = $c->model('DBEncy')->resultset('Page')->search(
-            {
-                page_type => 'newsletter',
-                status    => { -in => [qw/draft active published inactive/] },
-                -or       => [
-                    { keywords => { -like => '%"nl_pub_id":' . $pub_id . '%' } },
-                    { keywords => { -like => '%"nl_pub_id": ' . $pub_id . '%' } },
-                ],
-            },
-            { order_by => { -desc => 'updated_at' } },
-        );
-        while (my $p = $rs->next) {
+        for my $p ($self->_issue_rows_for_publication($c, $pub_id,
+                [qw/draft active published inactive/])) {
             my $h = $self->_page_to_hash($p);
             $h->{body} = $p->body // '';
             push @issues, $h;
@@ -2077,18 +2248,8 @@ sub _fetch_published_issues_for_publication {
     my @issues;
     return @issues unless $pub_id;
     eval {
-        my $rs = $c->model('DBEncy')->resultset('Page')->search(
-            {
-                page_type => 'newsletter',
-                status    => { -in => [qw/active published/] },
-                -or       => [
-                    { keywords => { -like => '%"nl_pub_id":' . $pub_id . '%' } },
-                    { keywords => { -like => '%"nl_pub_id": ' . $pub_id . '%' } },
-                ],
-            },
-            { order_by => { -desc => 'updated_at' } },
-        );
-        while (my $p = $rs->next) {
+        for my $p ($self->_issue_rows_for_publication($c, $pub_id,
+                [qw/active published/])) {
             push @issues, $self->_page_to_hash($p);
         }
     };
@@ -2551,16 +2712,10 @@ sub _build_newsletter_description {
 
 sub _newsletter_issue_display_label {
     my ($self, $meta, $title) = @_;
-    if ($title && $title =~ /issue\s*\d+/i) {
-        return $title;
-    }
-    my $month_year = '';
-    if ($title && $title =~ /((?:January|February|March|April|May|June|July|August|September|October|November|December)\s+\d{4})/i) {
-        $month_year = $1;
-    } else {
-        $month_year = strftime('%B %Y', localtime);
-    }
-    return sprintf('%s — %s (Issue %d)', $meta->{series_label}, $month_year, $meta->{version});
+    return $title if defined $title && $title =~ /\S/;
+    my $label = $meta->{series_label} || 'Newsletter';
+    my $ver   = $meta->{version} || 1;
+    return sprintf('%s (Issue %d)', $label, $ver);
 }
 
 sub _newsletter_display_label { shift->_newsletter_issue_display_label(@_) }
@@ -2714,14 +2869,26 @@ sub _apply_publication_mailing_list {
     my $list_id = $params->{mailing_list_id};
     return unless $list_id && $list_id =~ /^\d+$/;
 
+    # Only accept a list that belongs to the TARGET site. After a site move the
+    # posted id may come from the old site's dropdown; in that case it is ignored
+    # and the list already carried over by _reassign_publication_site is kept.
     my $list = eval {
         $c->model('DBEncy')->resultset('MailingList')->find({
             id => $list_id, site_id => $site_id, is_active => 1,
         });
     };
+    if ($@) {
+        $self->logging->log_with_details($c, 'error', __FILE__, __LINE__, '_apply_publication_mailing_list',
+            "Mailing list lookup failed: $@");
+        return;
+    }
     if ($list) {
         $pub_meta->{mailing_list_id} = $list->id;
         $pub_meta->{mailing_list}    = $list->name;
+    }
+    else {
+        $self->logging->log_with_details($c, 'info', __FILE__, __LINE__, '_apply_publication_mailing_list',
+            "Ignored mailing list id $list_id: not an active list on $target_site");
     }
 }
 
@@ -2844,7 +3011,12 @@ sub _has_newsletter_admin_role {
     } elsif ($roles) {
         push @flat, grep { $_ ne '' } split /\s*,\s*/, $roles;
     }
-    return grep { /^(admin|editor)$/i } @flat;
+    my @match = grep { /^(admin|editor)$/i } @flat;
+    # AF-12 phase 1 (todo #2982): log-only comparison with Util::RoleCheck. Result unchanged
+    # (count in scalar context, the matching roles in list context, as before).
+    require Comserv::Util::RoleCheck;
+    Comserv::Util::RoleCheck::shadow($c, 'edit_newsletters', scalar(@match) ? 1 : 0, 'Newsletter::_has_newsletter_admin_role');
+    return wantarray ? @match : scalar(@match);
 }
 
 __PACKAGE__->meta->make_immutable;

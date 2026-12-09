@@ -4,8 +4,17 @@
 [% END %]
 
 [% META title = 'Mailing List System Implementation Plan' %]
+[% META description = '2025 design note. Live newsletter workflow is NewsletterWorkflow. Do not run the SQL in this file.' %]
+[% META last_updated = '2026-12-05' %]
+[% META project_id = '44' %]
+[% META project_code = 'MailSystem' %]
 
 <div class="documentation-content">
+
+<div class="doc-warning">
+<p class="doc-body"><strong>Current as of 2026-12-05.</strong> The editor workflow that is in the code is <a href="[% c.uri_for('/Documentation/NewsletterWorkflow') %]">Newsletter workflow</a>. The SQL below is a 2025 design note. It is not the live schema. Do not run it. Table changes go through schema-compare from the Result classes.</p>
+</div>
+
 
 <div class="markdown-content">
 
