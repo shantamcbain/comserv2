@@ -1,0 +1,55 @@
+[% PageVersion = '3d/filament_sheet.tt,v 0.01 2026/12/08 shanta Exp shanta ' %]
+[% IF c.session.debug_mode == 1 %][% PageVersion %][% END %]
+
+<h1>Filament sheet</h1>
+<p class="doc-body">A spool code that is a PDF link is stored here, so an STL job can use the material and the sheet density. This is not Add Item.</p>
+
+[% IF error_msg %]
+<div style="background:var(--schema-alert-danger-bg,#f8d7da);border:1px solid var(--border-color);border-radius:6px;padding:1em 1.2em;margin-bottom:1em;color:var(--text-color);">
+    [% error_msg | html %]
+</div>
+[% END %]
+
+<form method="post" action="/3d/filament_sheet" style="background:var(--secondary-color);border:1px solid var(--border-color);border-radius:6px;padding:1.2em;max-width:720px;margin-bottom:1em;">
+    <input type="hidden" name="csrf_token" value="[% csrf_token | html %]">
+    <label style="font-weight:bold;">Sheet link</label><br>
+    <input type="url" name="url" value="[% sheet_url | html %]" style="width:100%;margin:0.4em 0;" required>
+    <button type="submit">Read sheet</button>
+</form>
+
+[% IF sheet.found %]
+<div style="border:1px solid var(--border-color);border-radius:6px;padding:1em 1.2em;margin-bottom:1em;color:var(--text-color);">
+    <p><strong>[% sheet.name | html %]</strong>[% IF sheet.brand %] — [% sheet.brand | html %][% END %]</p>
+    <p>Type: [% sheet.filament_type | html %][% IF sheet.filament_color %] · [% sheet.filament_color | html %][% END %]</p>
+    [% IF sheet.density_g_cm3 %]
+    <p>Density used for STL grams: [% sheet.density_g_cm3 | html %] g/cm3</p>
+    [% END %]
+    <p>[% sheet.description | html %]</p>
+    [% IF sheet_replaced %]
+    <p>The spool link did not return the PDF. Read <a href="[% sheet.fetched_url | html %]">[% sheet.fetched_url | html %]</a> instead.</p>
+    [% END %]
+    [% IF saved_item %]
+    <p>Saved as filament item <a href="/Inventory/item/[% saved_item.id | html %]">[% saved_item.sku | html %]</a>. An existing row was not rewritten.</p>
+    [% ELSIF save_blocked %]
+    <p>The sheet was read, but only an admin can save it as a filament item.</p>
+    [% END %]
+</div>
+[% END %]
+
+[% IF stl_models.size %]
+<h2>STL grams with this sheet</h2>
+<table style="width:100%;border-collapse:collapse;color:var(--text-color);">
+    <tr>
+        <th style="text-align:left;border-bottom:1px solid var(--border-color);padding:0.4em;">Model</th>
+        <th style="text-align:right;border-bottom:1px solid var(--border-color);padding:0.4em;">Grams</th>
+    </tr>
+    [% FOREACH m IN stl_models %]
+    <tr>
+        <td style="padding:0.4em;border-bottom:1px solid var(--border-color);"><a href="/3d/model/[% m.id | html %]">[% m.name | html %]</a></td>
+        <td style="padding:0.4em;text-align:right;border-bottom:1px solid var(--border-color);">[% m.grams | html %]</td>
+    </tr>
+    [% END %]
+</table>
+[% ELSIF sheet.found %]
+<p>No STL model has a volume yet, so there is no gram estimate to show.</p>
+[% END %]
