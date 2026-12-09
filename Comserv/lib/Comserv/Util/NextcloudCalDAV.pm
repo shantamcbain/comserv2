@@ -9,6 +9,7 @@ use Encode qw(encode_utf8);
 use URI::Escape qw(uri_unescape);
 use Comserv::Util::CalendarFeed;
 use Comserv::Util::NextcloudAdmin;
+use Comserv::Util::NextcloudBindings;
 use Comserv::Util::Logging;
 
 # One-way push, Comserv -> Nextcloud CalDAV (todo #2892).
@@ -56,6 +57,36 @@ sub ics_for {
     return $CF->build_ics(name => 'Comserv', caldav => 1, now => $stamp, events => [$e]);
 }
 
+# Link back to the todo in Comserv (Dec 9 2026, todo #2892). Put in the VEVENT
+# URL property and as the first line of DESCRIPTION, so a synced event in
+# Nextcloud opens its todo. Base URL: COMSERV_PUBLIC_BASE_URL, else the public
+# app (https://computersystemconsulting.ca: /todo/details answers 302 to the
+# login/home page there, not 404, and it is the same Catalyst app).
+our $DEFAULT_PUBLIC_BASE_URL = 'https://computersystemconsulting.ca';
+sub public_base_url {
+    my $b = $ENV{COMSERV_PUBLIC_BASE_URL};
+    $b = $DEFAULT_PUBLIC_BASE_URL unless defined $b && $b =~ m{\Ahttps?://[^\s"'<>/]+(?:/[^\s"'<>]*)?\z};
+    $b =~ s{/+\z}{};
+    return $b;
+}
+sub todo_link {
+    my ($class, $id) = @_;
+    return undef unless defined $id && $id =~ /\A\d+\z/;
+    return $class->public_base_url . "/todo/details?record_id=$id";
+}
+# Pure: set URL and prefix DESCRIPTION with "Open in Comserv: <url>". Idempotent.
+sub add_todo_link {
+    my ($class, $e, $id) = @_;
+    my $url = $class->todo_link($id) or return $e;
+    $e->{url} = $url;
+    my $line = "Open in Comserv: $url";
+    my $desc = $e->{description} // '';
+    return $e if index($desc, $line) >= 0;
+    $desc =~ s/\A\s+//;
+    $e->{description} = length $desc ? "$line\n\n$desc" : $line;
+    return $e;
+}
+
 sub _now_utc { return DateTime->now(time_zone => 'UTC')->strftime('%Y-%m-%d %H:%M:%S') }
 
 sub _cal_path {
@@ -101,14 +132,14 @@ sub _etag_of {
 # PUT one resource. Existing resource: If-Match with its etag (one retry with a
 # fresh etag on 412; this is a one-way push so Comserv wins). New: If-None-Match: *.
 sub put_event {
-    my ($class, $calendar, $name, $ics, $etag) = @_;
+    my ($class, $calendar, $name, $ics, $etag, %o) = @_;
     my $path = $class->_cal_path($calendar) . $name;
     my %opt = (content_type => 'text/calendar; charset=utf-8', body => encode_utf8($ics));
     for my $try (1, 2) {
         my $r = Comserv::Util::NextcloudAdmin::dav_request('PUT', $path,
             %opt, ($etag ? (if_match => $etag) : (if_none_match => '*')));
         return { ok => 1, created => ($r->{code} == 201 ? 1 : 0), etag => $r->{etag}, path => $path } if $r->{ok};
-        if ($r->{code} == 412 && $try == 1) {
+        if ($r->{code} == 412 && $try == 1 && !$o{no_retry}) {
             $etag = $class->_etag_of($path);
             next;
         }
@@ -252,21 +283,38 @@ sub _push_set {
     my $now = _now_utc();
     for my $uid (sort keys %$want) {
         next if $a{only} && !$a{only}{$uid};
-        my $name = $class->resource_name($uid) or next;
         my $e = $want->{$uid};
+        my $name = $e->{_dav_name} // $class->resource_name($uid) or next;
         my $hash = sha256_hex(encode_utf8($class->ics_for($e, '1970-01-01 00:00:00')));
         my $m = $map{$uid};
         my $etag = $remote->{$name};
-        if ($m && defined $etag && ($m->etag // '') eq $etag && ($m->content_hash // '') eq $hash) {
+        if ($e->{_pulled}) {
+            # Object created in Nextcloud and imported by the pull: it is the
+            # canonical copy. Never re-create it, never overwrite a Nextcloud edit.
+            my $label = "$cal: $uid (todo #$e->{_todo_id}, from Nextcloud)";
+            if (!$m || ($m->etag // '') eq 'REMOTE-DELETED' || !defined $etag) {
+                $sum->{unchanged}++; push @{ $sum->{items} }, "$label not pushed: removed in Nextcloud"; next;
+            }
+            if (($m->etag // '') ne $etag) {
+                $sum->{unchanged}++; push @{ $sum->{items} }, "$label not pushed: changed in Nextcloud, pull first"; next;
+            }
+            if (!defined $m->content_hash) {
+                $sum->{unchanged}++; push @{ $sum->{items} }, "$label baseline recorded, not rewritten";
+                $m->update({ content_hash => $hash, last_synced_at => $now }) unless $a{dry_run};
+                next;
+            }
+            if ($m->content_hash eq $hash) { $sum->{unchanged}++; push @{ $sum->{items} }, "$label unchanged"; next }
+        }
+        elsif ($m && defined $etag && ($m->etag // '') eq $etag && ($m->content_hash // '') eq $hash) {
             $sum->{unchanged}++; push @{ $sum->{items} }, "$cal: $uid unchanged"; next;
         }
         if ($a{dry_run}) { push @{ $sum->{items} }, "$cal: $uid would " . (defined $etag ? 'update' : 'create'); next }
-        my $r = $class->put_event($cal, $name, $class->ics_for($e, $now), $etag);
+        my $r = $class->put_event($cal, $name, $class->ics_for($e, $now), $etag, no_retry => ($e->{_pulled} ? 1 : 0));
         unless ($r->{ok}) { push @{ $sum->{errors} }, "$cal: $uid: $r->{error}"; next }
         $r->{created} ? $sum->{created}++ : $sum->{updated}++;
         push @{ $sum->{items} }, "$cal: $uid " . ($r->{created} ? 'created' : 'updated');
         if ($have_map) {
-            my ($type, $id) = $uid =~ /\A(todo|event)-(\d+)\@/;
+            my ($type, $id) = $e->{_pulled} ? ('todo', $e->{_todo_id}) : $uid =~ /\A(todo|event)-(\d+)\@/;
             eval { $schema->resultset('CalendarSyncMap')->update_or_create({
                 source_type => $type, source_id => $id, uid => $uid, nc_user => $nc_user, calendar => $cal,
                 dav_href => $r->{path}, etag => $r->{etag}, content_hash => $hash,
@@ -299,11 +347,33 @@ sub _delete_set {
 sub sync {
     my ($class, %a) = @_;
     my $schema = $a{schema} or die "schema required\n";
-    my $cal = $a{calendar} // $class->default_calendar;
     my %sum = (created => 0, updated => 0, unchanged => 0, deleted => 0, skipped_meals => 0, errors => [], items => []);
-    my ($remote, $err) = $class->list_remote($cal);
-    unless ($remote) { push @{ $sum{errors} }, $err; return \%sum }
+    # Which calendars? calendar_binding rows for this user when the table exists
+    # (Schema Compare), else the env / built-in defaults used since Dec 8.
+    # An explicit calendar / meals_calendar argument (script --calendar) wins.
+    my $username = ref $a{user} eq 'HASH' ? $a{user}{username} : undef;
+    my @rows = eval { Comserv::Util::NextcloudBindings->all($schema) };
+    my $tg = Comserv::Util::NextcloudBindings->resolve_push_targets(\@rows, $username,
+        personal => $class->default_calendar, meals => $class->meals_calendar);
+    push @{ $sum{items} }, "push targets from $tg->{source}";
+    my $cal = $a{calendar} // $tg->{personal};
     my $want = $class->desired_events($schema, user => $a{user}, sites => $a{sites} || ['Shanta']);
+
+    # Todos imported by the pull keep their Nextcloud object (canonical copy):
+    # route them there under their own UID, never as a todo-<n> duplicate.
+    my %pulled_by_cal;
+    for my $row (eval { $class->pulled_rows($schema) }) {
+        my $uid = "todo-$row->{source_id}\@comserv";
+        my $e = delete $want->{$uid} or next;
+        $pulled_by_cal{ $row->{calendar} }{ $row->{uid} } = { %$e, uid => $row->{uid}, _pulled => 1,
+            _todo_id => $row->{source_id}, _dav_name => (($row->{dav_href} // '') =~ m{([^/]+)\z})[0] };
+    }
+
+    # Comserv-owned todos: link back to the todo (URL property + first DESCRIPTION
+    # line), on both the Personal and the HealthKitchen calendar. Pulled items were
+    # taken out above, so imported Nextcloud events are not rewritten for the link.
+    for my $uid (keys %$want) { $class->add_todo_link($want->{$uid}, $1) if $uid =~ /\Atodo-(\d+)\@comserv\z/ }
+
     my (%personal, %meals);
     for my $uid (keys %$want) {
         if ($uid =~ /\Atodo-/ && $class->is_routine_meal($want->{$uid})) { $meals{$uid} = $want->{$uid} }
@@ -313,14 +383,29 @@ sub sync {
     my %personal_names = map { $name_of->($_) => 1 } keys %personal;
     my %meal_names     = map { $name_of->($_) => 1 } keys %meals;
 
-    $class->_push_set($schema, $cal, $remote, \%personal, \%sum, %a);
-    # Personal: remove owned objects whose source is gone/cancelled, and owned
-    # routine-meal objects (they belong on the meals calendar, or nowhere).
-    $class->_delete_set($cal, $remote, \%personal_names,
-        sub { my $n = shift; $meal_names{$n} || $class->_source_gone($schema, $n) }, \%sum, %a) unless $a{only};
+    my %remote_of;
+    my $remote_for = sub {
+        my $c = shift;
+        return $remote_of{$c} if $remote_of{$c};
+        my ($r, $e) = $class->list_remote($c);
+        push @{ $sum{errors} }, "$c: $e" unless $r;
+        return $remote_of{$c} = $r;
+    };
 
-    my $mcal = $a{meals_calendar} // $class->meals_calendar;
-    if ($mcal && lc $mcal eq lc $cal) {
+    if ($cal) {
+        if (my $remote = $remote_for->($cal)) {
+            $class->_push_set($schema, $cal, $remote, \%personal, \%sum, %a);
+            # Personal: remove owned objects whose source is gone/cancelled, and owned
+            # routine-meal objects (they belong on the meals calendar, or nowhere).
+            $class->_delete_set($cal, $remote, \%personal_names,
+                sub { my $n = shift; $meal_names{$n} || $class->_source_gone($schema, $n) }, \%sum, %a) unless $a{only};
+        } else { return \%sum }
+    } else {
+        push @{ $sum{items} }, "no personal push calendar bound for " . ($username // '?') . "; " . scalar(keys %personal) . " item(s) not pushed";
+    }
+
+    my $mcal = exists $a{meals_calendar} ? $a{meals_calendar} : $tg->{meals};
+    if ($mcal && $cal && lc $mcal eq lc $cal) {
         push @{ $sum{items} }, "meals calendar is the Personal calendar; routine meals skipped";
         $mcal = undef;
     }
@@ -329,17 +414,32 @@ sub sync {
         $mcal = undef;
     }
     if ($mcal) {
-        my ($mremote, $merr) = $class->list_remote($mcal);
-        if ($mremote) {
+        if (my $mremote = $remote_for->($mcal)) {
             $class->_push_set($schema, $mcal, $mremote, \%meals, \%sum, %a);
             $class->_delete_set($mcal, $mremote, \%meal_names,
                 sub { $class->_source_gone($schema, $_[0]) }, \%sum, %a) unless $a{only};
-        } else { push @{ $sum{errors} }, "meals calendar: $merr" }
+        }
     } else {
         $sum{skipped_meals} = scalar keys %meals;
         push @{ $sum{items} }, "skipped routine meal $_" for sort keys %meals;
     }
+
+    for my $pc (sort keys %pulled_by_cal) {
+        my $remote = $remote_for->($pc) or next;
+        my %set = %{ $pulled_by_cal{$pc} };
+        if ($a{only}) { %set = map { $_ => $set{$_} } grep { $a{only}{$_} || $a{only}{"todo-$set{$_}{_todo_id}\@comserv"} } keys %set }
+        $class->_push_set($schema, $pc, $remote, \%set, \%sum, %a, only => undef);
+    }
     return \%sum;
+}
+
+# calendar_sync_map rows created by the pull (Nextcloud UID, not @comserv), as hashes.
+sub pulled_rows {
+    my ($class, $schema) = @_;
+    my $nc_user = Comserv::Util::NextcloudAdmin::admin_user();
+    return grep { ($_->{uid} // '') !~ /\@comserv\z/i }
+        map { +{ $_->get_columns } }
+        $schema->resultset('CalendarSyncMap')->search({ source_type => 'todo', nc_user => $nc_user })->all;
 }
 
 1;

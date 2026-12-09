@@ -7,7 +7,7 @@
    page_version = '1.02'
    last_updated = '2026-12-04'
 %]
-[% PageVersion = 'admin/infrastructure/nextcloud.tt,v 1.02 2026/12/04 shanta Exp shanta - Admin-only writes, CSRF, group allow-list' %]
+[% PageVersion = 'admin/infrastructure/nextcloud.tt,v 1.03 2026/12/08 shanta Exp shanta - Calendar bindings (#2892)' %]
 [% IF c.session.debug_mode == 1 %][% PageVersion %][% END %]
 
 <div class="app-container">
@@ -220,6 +220,52 @@
         <p style="color: var(--text-color);">[% apps.join(', ') | html %]</p>
         [% ELSE %]
         <p style="color: var(--text-muted-color);">No enabled apps returned. Installing or removing apps is not on this page.</p>
+        [% END %]
+        [% END %]
+
+        <h2 style="color: var(--text-color);">Calendar bindings</h2>
+        <p style="color: var(--text-muted-color);">
+            What each Nextcloud calendar is for. The sync (todo #2892) pushes to and pulls from these calendars;
+            an item added in Nextcloud becomes a todo for the binding's SiteName and user, in its project.
+            Untick "enabled" to switch a binding off. Bindings are never deleted here.
+        </p>
+        [% IF !bindings_ready %]
+        <p style="color: var(--text-muted-color);">
+            The calendar_binding table does not exist yet. Run Schema Compare (Result::CalendarBinding), then
+            <code>script/nextcloud_calendar_binding_seed.pl --apply</code> or add the rows below.
+            Until then the sync uses its built-in calendars. Proposed rows:
+        </p>
+        <ul>
+        [% FOREACH s IN binding_seed %]
+            <li style="color: var(--text-color);">[% s.calendar | html %] &rarr; [% s.sitename | html %]/[% s.username | html %], [% s.kind | html %], project [% s.project_id | html %], [% s.direction | html %]</li>
+        [% END %]
+        </ul>
+        [% ELSE %]
+        [% rows = bindings %]
+        [% IF nc_can_write %][% rows = bindings.merge([{ id => '', nc_user => 'cscadmin', kind => 'none', todo_type => 'appointment', direction => 'push', enabled => 1 }]) %][% END %]
+        [% FOREACH b IN rows %]
+        [% IF nc_can_write %]
+        <form method="post" action="[% c.uri_for('/admin/infrastructure/nextcloud/binding') %]" style="margin-bottom: var(--spacing-small);">
+            <input type="hidden" name="csrf" value="[% nc_csrf | html %]">
+            <input type="hidden" name="id" value="[% b.id | html %]">
+        [% END %]
+            <p style="color: var(--text-color);">
+                <strong>[% IF b.id %]#[% b.id | html %][% ELSE %]New[% END %]</strong>
+                <label>Sync account <input type="text" name="nc_user" value="[% b.nc_user | html %]" maxlength="64" size="10"></label>
+                <label>Calendar <input type="text" name="calendar" value="[% b.calendar | html %]" maxlength="100" size="30" required></label>
+                <label>Owner <input type="text" name="owner_nc_user" value="[% b.owner_nc_user | html %]" maxlength="64" size="10"></label>
+                <label>Label <input type="text" name="label" value="[% b.label | html %]" maxlength="100" size="24"></label>
+                <label>SiteName <input type="text" name="sitename" value="[% b.sitename | html %]" maxlength="100" size="10" required></label>
+                <label>User <input type="text" name="username" value="[% b.username | html %]" maxlength="100" size="10" required></label>
+                <label>Kind <select name="kind">[% FOREACH k IN binding_kinds %]<option value="[% k | html %]"[% IF k == b.kind %] selected[% END %]>[% k | html %]</option>[% END %]</select></label>
+                <label>Project id <input type="text" name="project_id" value="[% b.project_id | html %]" maxlength="10" size="5"></label>
+                <label>Project code <input type="text" name="project_code" value="[% b.project_code | html %]" maxlength="50" size="10"></label>
+                <label>Todo type <input type="text" name="todo_type" value="[% b.todo_type | html %]" maxlength="20" size="11"></label>
+                <label>Direction <select name="direction">[% FOREACH d IN binding_dirs %]<option value="[% d | html %]"[% IF d == b.direction %] selected[% END %]>[% d | html %]</option>[% END %]</select></label>
+                <label><input type="checkbox" name="enabled" value="1"[% IF b.enabled %] checked[% END %]> enabled</label>
+                [% IF nc_can_write %]<button type="submit" class="btn btn-primary">[% IF b.id %]Save[% ELSE %]Add[% END %]</button>[% END %]
+            </p>
+        [% IF nc_can_write %]</form>[% END %]
         [% END %]
         [% END %]
     </div>

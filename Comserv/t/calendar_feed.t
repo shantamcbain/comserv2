@@ -297,4 +297,19 @@ SKIP: {
     ok(!$up->validate_value('calendar.visible_sites', ['<script>']), 'bad site name refused');
 }
 
+# ---- CalDAV object carries the Comserv link (Dec 9 2026, todo #2892)
+{
+    require Comserv::Util::NextcloudCalDAV;
+    local $ENV{COMSERV_PUBLIC_BASE_URL};
+    delete $ENV{COMSERV_PUBLIC_BASE_URL};
+    my $e = { uid => 'todo-2522@comserv', summary => 'Morning Break', start_date => '2026-12-10', description => 'Kitchen' };
+    Comserv::Util::NextcloudCalDAV->add_todo_link($e, 2522);
+    my $ics = $CF->build_ics(name => 'Comserv', caldav => 1, now => '2026-12-09 00:00:00', events => [$e]);
+    (my $flat = $ics) =~ s/\r\n //g;
+    like($flat, qr/^URL:https:\/\/computersystemconsulting\.ca\/todo\/details\?record_id=2522\r$/m, 'CalDAV object: URL property is the todo link');
+    like($flat, qr/^DESCRIPTION:Open in Comserv: https:\/\/computersystemconsulting\.ca\/todo\/details\?record_id=2522\\n\\nKitchen\r$/m,
+        'CalDAV object: DESCRIPTION begins with the link line');
+    unlike($flat, qr/^METHOD:/m, 'CalDAV object has no METHOD');
+}
+
 done_testing;
