@@ -62,6 +62,9 @@ our %THRASH_LIMITS = (
 # model ID' -> every new session fell through fallback_providers to paid v4-pro).
 our @CANDIDATES = (
     # Nov 12 2026 (Shanta): ernie-5.5-flash-preview:free ahead of north-mini (Crouton Alpha gone).
+    # NOTE Dec 8 2026: ernie is no longer free on OpenRouter, so this hardcoded tail entry is a dead
+    # hop; data/ai_model_chains.json hermes_fallback_chain (_chains_20261208) no longer lists it.
+    # Removing it here needs t/ai_hermes_overrun_guard.t and $FREE_SAFE updated too - left for Shanta.
     { name => 'openrouter/baidu/ernie-5.5-flash-preview:free', provider => 'openrouter',
       default => 'baidu/ernie-5.5-flash-preview:free', base_url => 'https://openrouter.ai/api/v1',
       api_mode => 'chat_completions', health => 'openrouter|baidu/ernie-5.5-flash-preview:free', free => 1 },
