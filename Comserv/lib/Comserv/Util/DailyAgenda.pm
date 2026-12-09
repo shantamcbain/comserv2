@@ -159,7 +159,8 @@ sub build {
     $items = [] unless $items && ref $items eq 'ARRAY';
     $class->enrich_items($items, %opts) unless $opts{no_enrich};
 
-    my (@personal, @data_entry, @work);
+    my $full = $opts{full} ? 1 : 0;
+    my (@personal, @data_entry, @work, @other);
     for my $it (@$items) {
         next unless $it && ref $it eq 'HASH';
         if ($class->is_personal_or_hk($it)) {
@@ -170,6 +171,9 @@ sub build {
         }
         elsif ($class->is_work_item($it)) {
             push @work, $it;
+        }
+        else {
+            push @other, $it;    # P8+ someday / recurring residue
         }
     }
 
@@ -197,7 +201,7 @@ sub build {
 
     my @work_groups = map { $groups{$_} } @order;
     my $overflow = 0;
-    if (@work_groups > MAX_WORK_GROUPS) {
+    if (!$full && @work_groups > MAX_WORK_GROUPS) {
         $overflow     = @work_groups - MAX_WORK_GROUPS;
         @work_groups  = @work_groups[ 0 .. MAX_WORK_GROUPS - 1 ];
     }
@@ -207,6 +211,12 @@ sub build {
         work_groups           => \@work_groups,
         work_overflow_groups  => $overflow,
         data_entry            => \@data_entry,
+        # full => 1 (My day page and the agenda email): no 4-group cap and the
+        # P8+ items are kept in `other`, so nothing the day list holds is
+        # dropped. full => 0 (legacy short form, API default): capped, and
+        # `other` stays empty so P8+ remains omitted.
+        other                 => ($full ? \@other : []),
+        full                  => $full,
     };
 }
 
@@ -290,6 +300,18 @@ sub render_text {
     }
     push @out, '';
 
+    if ($agenda->{full}) {
+        push @out, 'Other (P8 and lower)';
+        push @out, '--------------------';
+        my $ot = $agenda->{other} || [];
+        if (@$ot) {
+            push @out, '- ' . _item_line($_) for @$ot;
+        } else {
+            push @out, '(none)';
+        }
+        push @out, '';
+    }
+
     push @out, 'Links';
     push @out, '-----';
     for my $l (@{ $class->planning_links }) {
@@ -350,6 +372,11 @@ sub render_html {
 
     $html .= "<h2 style=\"font-size:1.1em\">Data entry</h2>\n";
     $html .= $list->($agenda->{data_entry});
+
+    if ($agenda->{full}) {
+        $html .= "<h2 style=\"font-size:1.1em\">Other (P8 and lower)</h2>\n";
+        $html .= $list->($agenda->{other});
+    }
 
     $html .= "<h2 style=\"font-size:1.1em\">Links</h2>\n<ul>\n";
     for my $l (@{ $class->planning_links }) {
@@ -676,7 +703,10 @@ sub build_for_user {
         $class->load_user_day($schema, $user, $date, %opts);
     } || { date => $date, sites => [], items => [] };
     my $items = [ map { { %$_ } } @{ $out->{items} || [] } ];
-    my $agenda = $class->build($items, schema => $schema);
+    # One agenda for every consumer: the email and My day both ask for the
+    # full form (no group cap, P8+ kept). Pass full => 0 for the short form.
+    my $full   = exists $opts{full} ? ($opts{full} ? 1 : 0) : 1;
+    my $agenda = $class->build($items, schema => $schema, full => $full);
     return {
         date     => $out->{date} || $date,
         sites    => $out->{sites} || [],
