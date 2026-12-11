@@ -1,0 +1,807 @@
+[% META
+   title = "Hermes Runtime Surface — Retire the Web Dashboard for the Gateway Webapp"
+   description = "How this host moves off the deprecated hermes dashboard backends onto the one-per-host gateway that serves the Webapp, without changing the Comserv worktree workflow or the Hermes CLI."
+   roles = "admin,developer"
+   TemplateType = "Documentation"
+   category = "infrastructure"
+   page_version = "1.04"
+   last_updated = "Thu Dec 10 2026"
+   site_specific = "false"
+   project_id = "320"
+   project_code = "HERMES-WEB"
+%]
+[% PageVersion = 'Documentation/HermesWebappMigrationPlan.tt,v 1.00 2026/12/10 shanta Exp shanta - Initial plan: dashboard to gateway Webapp move, worktree impact, gated steps' %]
+[% IF c.session.debug_mode == 1 %]
+    [% PageVersion %]
+[% END %]
+
+<div class="container">
+    [% INCLUDE 'admin/documentation/_doc_header.tt'
+        page_title   = 'Hermes Runtime Surface — Retire the Web Dashboard for the Gateway Webapp'
+        site_name    = site_name
+        user_role    = user_role
+        last_updated = last_updated
+        page_name    = page_name
+        doc_project_id   = project_id
+        doc_project_code = project_code %]
+
+    <div class="doc-warning">
+        <h3 class="doc-h3">Read this before running anything</h3>
+        <p class="doc-body"><strong>This plan changes how Hermes itself is hosted on this machine, not Comserv.</strong>
+        Nothing here touches the Comserv application, its schema, its database, or the
+        port 3001 server. The only processes involved are the Hermes gateway and the Hermes
+        dashboard backends.</p>
+        <p class="doc-body">Two hard rules for whoever executes this: never start, stop or
+        restart a Comserv server, and never run <em>git commit/merge/push</em>. Everything in
+        this plan is a Hermes-owned command run by the user at the terminal.</p>
+    </div>
+
+    <div id="toc" class="row doc-toc">
+        <div class="col-100">
+            <h2 class="doc-h2">Quick Navigation</h2>
+            <p class="doc-muted">Jump to section:</p>
+            <div class="doc-navrow">
+                <a href="#overview" class="doc-navlink">Overview</a>
+                <a href="#current-state" class="doc-navlink">Measured State</a>
+                <a href="#what-changes" class="doc-navlink">What Changes</a>
+                <a href="#cli-question" class="doc-navlink">Does the CLI Change?</a>
+                <a href="#worktrees" class="doc-navlink">Worktree Impact</a>
+                <a href="#blockers" class="doc-navlink">Blockers</a>
+                <a href="#steps" class="doc-navlink">The Steps</a>
+                <a href="#verify" class="doc-navlink">Verification</a>
+                <a href="#rollback" class="doc-navlink">Rollback</a>
+                <a href="#decisions" class="doc-navlink">Decisions</a>
+                <a href="#project-tracking" class="doc-navlink">Project Tracking</a>
+                <a href="#see-also" class="doc-navlink">See Also</a>
+            </div>
+            <p class="doc-backtop"><a href="#toc">&#8593; Back to Top</a></p>
+        </div>
+    </div>
+
+    <div class="row">
+        <div class="col-100">
+            <h2 id="overview" class="doc-h2">1. Overview</h2>
+
+            <p class="doc-body">The Hermes Web Dashboard (<code>hermes dashboard</code>) is deprecated and
+            is being removed. It is replaced by the <strong>gateway Webapp</strong>
+            (<code>hermes webapp</code>) and the native <strong>Hermes Desktop</strong> app. The Webapp is
+            not a second admin panel — it is the Desktop workspace served by the gateway to a plain browser:
+            sessions, agents, Capabilities (skills / connectors / plugins / tools), Routines (cron), Artefacts,
+            host file tree, git review and worktrees, previews and the terminal rail.</p>
+
+            <p class="doc-body">The architectural change behind the deprecation is
+            <strong>one gateway process per Hermes home</strong>. Today the CLI, the TUI, the Desktop app,
+            the Webapp and every messaging channel are all clients of that one gateway, which means one
+            conversation and one queue shared by every surface. Per-profile and per-window backends that each
+            "own" the same session store are no longer a supported topology — which is exactly the state this
+            host is in.</p>
+
+            <p class="doc-body"><code>hermes serve</code> is deprecated for the same reason: the gateway is the
+            supported backend for Hermes Desktop, the Webapp and the mobile apps.</p>
+
+            <div class="doc-info">
+                <h3 class="doc-h3">The command this plan is built around</h3>
+                <div class="doc-codebox">
+<pre><code>hermes gateway migrate --backends --apply --dry-run</code></pre>
+                </div>
+                <p class="doc-body">It prints the move it would make — old backend, new bind, sign-in
+                provider, gateway service state, bundle state, running turns — and refuses to change
+                anything while a blocker stands. All measurements in section 2 come from that dry run on
+                2026-12-10, not from documentation.</p>
+            </div>
+
+            <p class="doc-backtop"><a href="#toc">&#8593; Back to Top</a></p>
+        </div>
+    </div>
+
+    <div class="row">
+        <div class="col-100">
+            <h2 id="current-state" class="doc-h2">2. Measured State of This Host (2026-12-10)</h2>
+
+            <p class="doc-body">One Hermes home (<code>/home/shanta/.hermes</code>), no named profiles, one
+            gateway — and <strong>three</strong> deprecated dashboard backends, each started by hand as a
+            transient <code>systemd-run</code> unit, each bound to the same home and therefore the same
+            <code>state.db</code>.</p>
+
+            <table class="doc-table">
+                <tr>
+                    <th class="doc-th">Unit</th>
+                    <th class="doc-th">Surface</th>
+                    <th class="doc-th">Bind / port</th>
+                    <th class="doc-th">Hermes home</th>
+                    <th class="doc-th">Survives reboot?</th>
+                </tr>
+                <tr>
+                    <td class="doc-td"><code>hermes-dash-main.service</code></td>
+                    <td class="doc-td">Web Dashboard (worktree <em>main</em>)</td>
+                    <td class="doc-td">0.0.0.0:9119</td>
+                    <td class="doc-td">/home/shanta/.hermes</td>
+                    <td class="doc-td">No — transient</td>
+                </tr>
+                <tr class="doc-tr-alt">
+                    <td class="doc-td"><code>hermes-dash-3d.service</code></td>
+                    <td class="doc-td">Web Dashboard (worktree <em>3d</em>)</td>
+                    <td class="doc-td">0.0.0.0:9103</td>
+                    <td class="doc-td">/home/shanta/.hermes</td>
+                    <td class="doc-td">No — transient</td>
+                </tr>
+                <tr>
+                    <td class="doc-td"><code>hermes-dash-healthkitchen.service</code></td>
+                    <td class="doc-td">Web Dashboard (worktree <em>healthkitchen</em>)</td>
+                    <td class="doc-td">0.0.0.0:9115</td>
+                    <td class="doc-td">/home/shanta/.hermes</td>
+                    <td class="doc-td">No — transient</td>
+                </tr>
+                <tr class="doc-tr-alt">
+                    <td class="doc-td"><code>hermes gateway run --idle-exit</code></td>
+                    <td class="doc-td">Gateway, <strong>spawned by a chat window</strong></td>
+                    <td class="doc-td">no port (local)</td>
+                    <td class="doc-td">/home/shanta/.hermes</td>
+                    <td class="doc-td">No — ends when idle</td>
+                </tr>
+            </table>
+
+            <p class="doc-body">Consequences already live today, independent of the migration:</p>
+            <ul class="doc-body">
+                <li>Three processes plus the gateway all own one session store — the exact "second session
+                    owner" topology the migration tool refuses to leave behind.</li>
+                <li>The dashboards are <strong>transient</strong> units, so they vanish on reboot; and
+                    <code>hermes update</code>'s unit pass only matches
+                    <code>hermes-gateway*</code>/<code>hermes-serve*</code>/<code>hermes-dashboard*</code>
+                    names, so <code>hermes-dash-3d</code> / <code>hermes-dash-healthkitchen</code> are never
+                    maintained by an update.</li>
+                <li>The gateway only exists because a chat window started it (<code>--idle-exit</code>). With
+                    no chat open there is no gateway, so messaging bots and any Webapp have no host process.</li>
+            </ul>
+
+            <p class="doc-backtop"><a href="#toc">&#8593; Back to Top</a></p>
+        </div>
+    </div>
+
+    <div class="row">
+        <div class="col-100">
+            <h2 id="what-changes" class="doc-h2">3. What the Move Changes</h2>
+
+            <table class="doc-table">
+                <tr>
+                    <th class="doc-th">What we gain</th>
+                    <th class="doc-th">What we give up</th>
+                </tr>
+                <tr>
+                    <td class="doc-td">One gateway as a real user service: Webapp, CLI, TUI, Desktop and
+                        messaging share one conversation and one queue.</td>
+                    <td class="doc-td">The three <em>fixed per-branch dashboard URLs</em> (9103 / 9115 / 9119)
+                        collapse into one Webapp address. Branch scope becomes a project/worktree lane in
+                        the UI, not a port.</td>
+                </tr>
+                <tr class="doc-tr-alt">
+                    <td class="doc-td">Browser access to the full Desktop workspace: git review (Uncommitted /
+                        Branch / Last turn diff scopes, stage, revert, commit, Generate commit message,
+                        Create PR), previews, file tree, terminal rail.</td>
+                    <td class="doc-td">The dashboard's own pages are <strong>not served</strong> at the moved
+                        address: Sessions, Analytics, Logs, Cron, Skills, Plugins, MCP, Channels, Pairing,
+                        Config, Keys, System. Their equivalents are Desktop panes (Capabilities, Routines,
+                        Agent settings, status menu), not identical pages.</td>
+                </tr>
+                <tr>
+                    <td class="doc-td">Worktrees are first-class: a worktree lane per branch, and a chat
+                        follows the agent into the lane it works in.</td>
+                    <td class="doc-td">Every browser signs in once more (new cookies). Old-protocol WebSocket
+                        clients and loopback page-token clients stop working.</td>
+                </tr>
+                <tr class="doc-tr-alt">
+                    <td class="doc-td">Sign-in is enforced on a non-loopback bind: the existing dashboard
+                        basic-auth user becomes the Webapp sign-in provider.</td>
+                    <td class="doc-td">The chat-spawned <code>--idle-exit</code> gateway is stopped; a real
+                        service takes over. One process now has to stay healthy for every surface.</td>
+                </tr>
+            </table>
+
+            <div class="doc-warning">
+                <h3 class="doc-h3">The single biggest loss, stated plainly</h3>
+                <p class="doc-body">The legacy dashboard's <strong>raw Config / API-keys / env editor and its
+                Analytics and Logs pages</strong> go away at that address. Configuration moves to the CLI
+                (<code>hermes config set</code>) and to Agent settings in the workspace; usage analytics and
+                log browsing are replaced by the status menu and the log files under
+                <code>/home/shanta/.hermes/logs/</code>. If those pages are used for day-to-day admin work,
+                that is the reason to defer — not the browser chat, which the Webapp does better.</p>
+            </div>
+
+            <p class="doc-backtop"><a href="#toc">&#8593; Back to Top</a></p>
+        </div>
+    </div>
+
+    <div class="row">
+        <div class="col-100">
+            <h2 id="cli-question" class="doc-h2">4. Does the Hermes Command Line Still Work Normally?</h2>
+
+            <p class="doc-body"><strong>Yes. The CLI and the TUI are unchanged by this move.</strong>
+            <code>hermes</code>, <code>hermes --tui</code>, <code>hermes chat</code>,
+            <code>hermes chat -q "..."</code>, <code>hermes config …</code>, <code>hermes doctor</code>,
+            <code>hermes model</code> all keep working exactly as now, in a worktree or anywhere else.
+            Sessions, skills, memory, config and API keys are the same files before and after.</p>
+
+            <p class="doc-body">What <em>does</em> change is not the command line but the process behind it:</p>
+
+            <table class="doc-table">
+                <tr>
+                    <th class="doc-th">Command</th>
+                    <th class="doc-th">Today</th>
+                    <th class="doc-th">After the move</th>
+                </tr>
+                <tr>
+                    <td class="doc-td"><code>hermes chat</code>, <code>hermes --tui</code></td>
+                    <td class="doc-td">Spawns / attaches to a gateway owned by the first chat window
+                        (<code>--idle-exit</code>).</td>
+                    <td class="doc-td">Same UX, but it attaches to the always-on gateway service. Nothing to
+                        type differently.</td>
+                </tr>
+                <tr class="doc-tr-alt">
+                    <td class="doc-td"><code>hermes dashboard</code></td>
+                    <td class="doc-td">Works (deprecated).</td>
+                    <td class="doc-td">Still runs while it exists, but it is on the removal path and is no
+                        longer the supported surface. Retire it.</td>
+                </tr>
+                <tr>
+                    <td class="doc-td"><code>hermes serve</code></td>
+                    <td class="doc-td">Runs.</td>
+                    <td class="doc-td">Deprecated for hosting chats; the gateway is the backend for Desktop /
+                        Webapp / mobile.</td>
+                </tr>
+                <tr class="doc-tr-alt">
+                    <td class="doc-td"><code>hermes webapp</code></td>
+                    <td class="doc-td">Not configured (no <code>webapp:</code> block, no bundle).</td>
+                    <td class="doc-td">The browser surface. One-use sign-in link on loopback; password gate on
+                        a LAN bind.</td>
+                </tr>
+                <tr>
+                    <td class="doc-td"><code>hermes gateway …</code></td>
+                    <td class="doc-td">One default gateway, chat-owned.</td>
+                    <td class="doc-td">One default gateway, owned by the user service
+                        (<code>start</code> / <code>stop</code> / <code>status</code> now mean something).</td>
+                </tr>
+            </table>
+
+            <p class="doc-body">Two practical notes. First, after <code>hermes gateway install</code> the
+            gateway is a systemd user unit and stays up without a chat window — so a chat no longer silently
+            loses its gateway when the window closes. Second, config gains a
+            <code>webapp:</code> block; add it with <code>hermes config set</code>, never by hand-editing
+            <code>config.yaml</code>.</p>
+
+            <p class="doc-backtop"><a href="#toc">&#8593; Back to Top</a></p>
+        </div>
+    </div>
+
+    <div class="row">
+        <div class="col-100">
+            <h2 id="worktrees" class="doc-h2">5. Impact on the Comserv Worktree Workflow</h2>
+
+            <p class="doc-body">The workflow this team actually runs is: one Hermes home, one git worktree per
+            Comserv branch under <code>/home/shanta/.comserv/worktrees/&lt;branch&gt;/Comserv</code>, then
+            <code>cd &lt;worktree&gt; &amp;&amp; hermes chat</code> (and <code>hermes --tui</code> in some
+            windows). <strong>None of that changes.</strong> Branch isolation, the todo/time-log rules, the
+            no-git-commit rule and the docs-per-branch rules are untouched, because they live in files and
+            APIs, not in the dashboard.</p>
+
+            <table class="doc-table">
+                <tr>
+                    <th class="doc-th">Concern</th>
+                    <th class="doc-th">Before (dashboard)</th>
+                    <th class="doc-th">After (gateway Webapp)</th>
+                </tr>
+                <tr>
+                    <td class="doc-td">Reaching a branch in the browser</td>
+                    <td class="doc-td">A dedicated port per branch: 9119 / 9103 / 9115. Three bookmarks.</td>
+                    <td class="doc-td">One address; the branch is a project/worktree lane in the sidebar.</td>
+                </tr>
+                <tr class="doc-tr-alt">
+                    <td class="doc-td">Starting work</td>
+                    <td class="doc-td"><code>cd &lt;worktree&gt; &amp;&amp; hermes chat</code></td>
+                    <td class="doc-td">Same command. The chat is also visible in the Webapp session list.</td>
+                </tr>
+                <tr>
+                    <td class="doc-td">Parallel branches</td>
+                    <td class="doc-td">One dashboard per branch, each with its own chat tab.</td>
+                    <td class="doc-td">One Webapp, one session list, worktree lanes per project. New session
+                        opens in the folder you pick.</td>
+                </tr>
+                <tr class="doc-tr-alt">
+                    <td class="doc-td">Reviewing / committing a worktree</td>
+                    <td class="doc-td">Dashboard has no source-control surface.</td>
+                    <td class="doc-td">Review pane: branch + ahead/behind, Uncommitted / Branch / Last turn
+                        diffs, stage / revert / commit, Create PR via <code>gh</code>.</td>
+                </tr>
+                <tr>
+                    <td class="doc-td">Per-branch isolation</td>
+                    <td class="doc-td">Port separation only — never a security boundary (all three read the
+                        same home and every file under it).</td>
+                    <td class="doc-td">Same reality: one OS user owns everything. Real isolation would need
+                        separate OS users or containers (<code>SECURITY.md</code> §2.2).</td>
+                </tr>
+            </table>
+
+            <div class="doc-info">
+                <h3 class="doc-h3">A worktree cannot get its own Webapp</h3>
+                <p class="doc-body">A Webapp belongs to a gateway, and a gateway belongs to a Hermes
+                <em>home</em> (a profile), not to a directory. This host has no profiles, so every worktree
+                lands in the one default Webapp. Only a profile with its own gateway
+                (<code>hermes -p work webapp</code>) would get a second Webapp — deliberately not part of
+                this plan.</p>
+            </div>
+
+            <p class="doc-backtop"><a href="#toc">&#8593; Back to Top</a></p>
+        </div>
+    </div>
+
+    <div class="row">
+        <div class="col-100">
+            <h2 id="blockers" class="doc-h2">6. Blockers Standing in Front of the Automated Move</h2>
+
+            <p class="doc-body">As measured today, <code>hermes gateway migrate --backends --apply</code>
+            changes nothing and lists four blockers. They are not errors — they are the tool refusing an
+            ambiguous, half-owned host. Each one maps to a step below.</p>
+
+            <table class="doc-table">
+                <tr>
+                    <th class="doc-th">#</th>
+                    <th class="doc-th">Blocker (verbatim from the dry run)</th>
+                    <th class="doc-th">Cleared by</th>
+                </tr>
+                <tr>
+                    <td class="doc-td">B1</td>
+                    <td class="doc-td">"More than one old backend serves this home
+                        (0.0.0.0:9115, 0.0.0.0:9103, 0.0.0.0:9119). Pick one with
+                        <code>--address HOST:PORT</code>."</td>
+                    <td class="doc-td">Step 4 stops the two extras; the Webapp takes the free port :9120 in step 5,
+                        so :9119 never has to move. See the decision under 7.5.</td>
+                </tr>
+                <tr class="doc-tr-alt">
+                    <td class="doc-td">B2</td>
+                    <td class="doc-td">"hermes-dash-main.service is transient
+                        (<code>systemctl is-enabled</code>); a rollback could not put that back exactly, so
+                        nothing is changed."</td>
+                    <td class="doc-td">Not fixable by the tool — this is why the plan does the cutover by
+                        hand and carries its own rollback (section 9).</td>
+                </tr>
+                <tr>
+                    <td class="doc-td">B3</td>
+                    <td class="doc-td">"A gateway for this home runs outside its service (pid …; started by a
+                        chat window; 1 chat running on it)."</td>
+                    <td class="doc-td">Step 3 installs the service; step 5 runs from a moment with no agent
+                        turn so no chat is interrupted.</td>
+                </tr>
+                <tr class="doc-tr-alt">
+                    <td class="doc-td">B4</td>
+                    <td class="doc-td">"gateway: not installed" / "webapp bundle: missing".</td>
+                    <td class="doc-td">Steps 1 and 3.</td>
+                </tr>
+            </table>
+
+            <p class="doc-backtop"><a href="#toc">&#8593; Back to Top</a></p>
+        </div>
+    </div>
+
+    <div class="row">
+        <div class="col-100">
+            <h2 id="steps" class="doc-h2">7. The Steps</h2>
+
+            <p class="doc-body">Each step is reversible on its own and ends in a gate that is observable from a
+            terminal. Steps 1&ndash;3 are non-destructive (they add the Webapp alongside the dashboards).
+            Step 4 removes idle backends. <strong>Step 5 is the only real cutover.</strong></p>
+
+            <h3 id="step1" class="doc-h3">7.1 Step 1 &mdash; Build the Webapp bundle (no restart)</h3>
+            <div class="doc-codebox">
+<pre><code>hermes webapp --build-only</code></pre>
+            </div>
+            <p class="doc-body">Builds the browser bundle the gateway will serve. Everything else in this plan
+            depends on it and nothing is served yet.</p>
+            <p class="doc-body"><strong>Gate:</strong> exit code 0, and no "pnpm"/build error in the output.</p>
+
+            <h3 id="step2" class="doc-h3">7.2 Step 2 &mdash; Sign-in provider and public URL</h3>
+
+            <p class="doc-body"><strong>What this step is for.</strong> The moment the Webapp is served on
+            anything other than <code>127.0.0.1</code> &mdash; and <code>0.0.0.0</code> counts as anything
+            other &mdash; the gateway turns on its <em>sign-in gate</em> and refuses to serve the workspace
+            until at least one sign-in provider is configured. So this step answers two separate questions:
+            <em>who is allowed in</em> (the provider) and <em>by which address the browser reaches this
+            gateway</em> (the public URL). Skip the provider and step 5 leaves you with a gateway that
+            answers 302 forever and never shows the workspace.</p>
+
+            <h4 id="step2-provider" class="doc-h3">Who is allowed in &mdash; the provider is already there</h4>
+            <p class="doc-body">Hermes accepts four provider kinds: <strong>username/password</strong>
+            (the <code>basic</code> provider), <strong>Nous Portal OAuth</strong>, a
+            <strong>deployment session token</strong>, or <strong>self-hosted OIDC</strong>. This host already
+            has the basic provider configured: the dry run reported
+            <code>sign-in: required (interactive providers: basic)</code>, because the Webapp reuses
+            <code>dashboard.basic_auth</code> &mdash; username <code>shanta</code> with an scrypt password hash
+            and a signing secret (created when that hash was made).</p>
+            <p class="doc-body">That means <strong>you do not have to create a credential in this step</strong>.
+            You only run the command if you do not know the current password and want to set a new one:</p>
+            <div class="doc-codebox">
+<pre><code>hermes webapp password                    # interactive: username + hidden password prompt
+hermes webapp password --username shanta  # same, keeps/sets the username explicitly</code></pre>
+            </div>
+            <ul class="doc-body">
+                <li>It writes only an <strong>scrypt password hash</strong> (into
+                    <code>config.yaml</code> under <code>dashboard.basic_auth</code>) plus the signing
+                    secret if one is missing &mdash; never a plaintext password, and never into
+                    <code>.env</code>.</li>
+                <li>It reads the password from a hidden prompt (or <code>--password-stdin</code>), never as a
+                    command-line argument, so it cannot leak into shell history.</li>
+                <li><strong>The gateway must be restarted for a new password to apply.</strong> Step 5 restarts
+                    it anyway; if you change the password <em>after</em> the cutover, run
+                    <code>hermes gateway restart</code>.</li>
+                <li>Do not hand-edit <code>config.yaml</code> for this. A stray indent corrupts the file and
+                    takes the live gateway down.</li>
+            </ul>
+
+            <h4 id="step2-url" class="doc-h3">Which address the browser uses &mdash; <code>webapp.public_url</code></h4>
+            <p class="doc-body"><code>webapp.public_url</code> is the canonical address this gateway
+            advertises for itself. It is what one-use sign-in links and OAuth callback URLs are built from,
+            and setting it also switches the sign-in gate on. It must be the address <strong>you actually
+            type in the browser</strong> &mdash; a mismatch produces links that point at a host your browser
+            cannot reach, and a sign-in that appears to succeed but never lands.</p>
+
+            <table class="doc-table">
+                <tr>
+                    <th class="doc-th">Where you will browse from</th>
+                    <th class="doc-th">Set <code>webapp.public_url</code> to</th>
+                    <th class="doc-th">Notes</th>
+                </tr>
+                <tr>
+                    <td class="doc-td"><strong>Any address the browser opens &mdash; the value in use</strong></td>
+                    <td class="doc-td"><code>webapp.public_url</code> empty</td>
+                    <td class="doc-td">Hermes stores one origin, not a list. Leaving this empty makes the check use
+                        the address the browser actually opened, so <code>workstation.local</code>,
+                        <code>workstation.zero</code> and the ZeroTier IP each work without another config
+                        change. Sign-in stays on because the bind is <code>0.0.0.0</code>. A password in the
+                        address bar is ignored; the login form posts it.</td>
+                </tr>
+                <tr class="doc-tr-alt">
+                    <td class="doc-td">LAN by hostname &mdash; wired/local devices only</td>
+                    <td class="doc-td"><code>http://workstation.local:9120</code></td>
+                    <td class="doc-td">Resolves to 192.168.1.199. Useless to a laptop that is not on the LAN:
+                        <code>.local</code> is mDNS, and mDNS does not cross ZeroTier unless the network is
+                        explicitly configured for it.</td>
+                </tr>
+                <tr>
+                    <td class="doc-td">LAN by raw address</td>
+                    <td class="doc-td"><code>http://192.168.1.199:9120</code></td>
+                    <td class="doc-td">Same reachability limits as the hostname, without the mDNS dependency.
+                        Only for devices wired/joined to the local subnet.</td>
+                </tr>
+                <tr class="doc-tr-alt">
+                    <td class="doc-td">Nobody but this machine</td>
+                    <td class="doc-td">leave it empty, <code>webapp.host = 127.0.0.1</code></td>
+                    <td class="doc-td">Skips this whole step: loopback needs no provider at all and the
+                        one-use link is the only way in. Reach it over an SSH tunnel.
+                        <strong>Safest option if browser access is only ever local.</strong></td>
+                </tr>
+            </table>
+
+            <p class="doc-body"><strong>Two ZeroTier consequences to plan around.</strong> The link only
+            resolves while the ZeroTier client is running and joined to the network &mdash; if the tunnel
+            drops, the browser hangs on the address rather than failing cleanly, so check
+            <code>zerotier-cli listnetworks</code> before blaming the gateway. And the address is assigned by
+            the network: if the managed range or this node's assignment ever changes,
+            <code>webapp.public_url</code> is stale and must be updated with the same
+            <code>config set</code> + <code>gateway restart</code>. Treat the value as configuration, not as a
+            constant.</p>
+
+            <div class="doc-codebox">
+<pre><code># empty: each browser origin is accepted when it posts back to itself
+hermes config set webapp.public_url ''
+hermes gateway restart
+
+# verify what is actually stored
+hermes config get webapp.public_url
+hermes config get webapp            # host / port / enabled / public_url together</code></pre>
+            </div>
+
+            <div class="doc-warning">
+                <h3 class="doc-h3">Why the dry run's suggestion is right here, and wrong elsewhere</h3>
+                <p class="doc-body">The migration dry run suggests copying
+                <code>http://172.30.131.126:9120</code> because it mirrors the address the old dashboard
+                advertised, moved to the free port. On
+                this host that is the correct value: the laptop has no LAN connection and is configured for
+                ZeroTier, so a <code>.local</code> name would resolve to nothing on the machine that actually
+                browses. On a host whose browsers sit on the LAN and never join ZeroTier, the same advice
+                would be wrong for the same reason in reverse. The rule is not "copy the old value" and not
+                "prefer the hostname" &mdash; it is "match the device that opens the browser".</p>
+            </div>
+
+            <div class="doc-info">
+                <h3 class="doc-h3">The alternative that removes this step entirely</h3>
+                <p class="doc-body">If you choose Portal OAuth instead of a password, register the client
+                first &mdash; <code>hermes webapp register --lan</code> for LAN/Tailscale, which deliberately
+                <em>clears</em> <code>webapp.public_url</code> and sets <code>webapp.host</code> for you.
+                Setting <code>public_url</code> by hand on top of an OAuth LAN registration undoes part of
+                that registration, so pick one path: password + <code>public_url</code>, or OAuth
+                <code>--lan</code> and no <code>public_url</code>.</p>
+            </div>
+
+            <p class="doc-body"><strong>Gate:</strong> <code>hermes config get webapp.public_url</code> echoes
+            the exact URL you will type in the browser, and the dry run still reports a provider
+            (<code>interactive providers: basic</code>). Note that the gate arms from the
+            <em>bind</em> as well as from <code>public_url</code>: on <code>0.0.0.0</code> it is armed even
+            with <code>public_url</code> empty, so an empty value is not an unsafe state — it only means
+            <code>hermes webapp</code> prints a loopback address instead of the one you actually browse to.
+            What is unsafe on a <code>0.0.0.0</code> bind is having <em>no provider</em>.</p>
+
+            <h3 id="step3" class="doc-h3">7.3 Step 3 &mdash; Install the gateway as a user service</h3>
+            <div class="doc-codebox">
+<pre><code>hermes -p default gateway install
+hermes gateway start
+hermes gateway list
+systemctl --user is-active hermes-gateway</code></pre>
+            </div>
+            <p class="doc-body">Lingering is already enabled on this account, so the service survives logout.
+            From here the gateway no longer depends on a chat window staying open.</p>
+            <p class="doc-body"><strong>Gate:</strong> <code>gateway list</code> shows <code>default</code>
+            backed by the service unit and <code>is-active</code> prints <code>active</code>. Existing chats
+            still work — they attach to the service.</p>
+
+            <h3 id="step4" class="doc-h3">7.4 Step 4 &mdash; Retire the two extra per-worktree dashboards</h3>
+            <div class="doc-codebox">
+<pre><code>systemctl --user stop hermes-dash-3d hermes-dash-healthkitchen
+ss -ltnp | grep -E ':(9103|9115)'   # expect no output</code></pre>
+            </div>
+            <p class="doc-body">These are <code>systemd-run</code> transient units, so <code>stop</code> is
+            enough — there is nothing enabled to disable. Stopping them removes the "second session owner"
+            problem that makes blocker B1 fire.</p>
+            <p class="doc-body"><strong>Gate:</strong> ports 9103 and 9115 no longer listen.</p>
+
+            <h3 id="step5" class="doc-h3">7.5 Step 5 &mdash; Cutover: Webapp on 0.0.0.0:9120 (the real gate)</h3>
+            <div class="doc-codebox">
+<pre><code># run from a terminal where no agent turn is in progress
+hermes webapp --host 0.0.0.0 --port 9120 --no-open
+hermes webapp --status</code></pre>
+            </div>
+            <p class="doc-body">The gateway takes <code>0.0.0.0:9120</code>, which is free. The three dashboards
+            stay exactly where they are (9103 / 9115 / 9119) and keep answering, so the old surface and the
+            new one run side by side and can be compared before anything is retired. This is deliberate:
+            <code>hermes-dash-main.service</code> is transient, so the migration tool refuses to move it and
+            there is no automatic rollback &mdash; making the cutover depend on stopping it first would force
+            a manual, irreversible step for no gain. <code>--no-open</code> makes
+            <code>hermes webapp</code> print a one-use sign-in link instead of launching a browser; open it
+            once, then reload freely. Do not use <code>--force-interrupt</code> and do not run this while a
+            Comserv session is mid-turn.</p>
+            <p class="doc-body"><strong>Gate:</strong> the link prints, the browser shows the Desktop
+            workspace at <code>http://172.30.131.126:9120</code>, <code>hermes webapp --status</code> reports
+            the gateway serving it, and <code>ss -ltnp</code> still shows the dashboards on 9103, 9115 and
+            9119.</p>
+
+            <h3 id="step6" class="doc-h3">7.6 Step 6 &mdash; Prove the CLI, TUI and worktree sessions survived</h3>
+            <div class="doc-codebox">
+<pre><code>cd /home/shanta/.comserv/worktrees/3d/Comserv &amp;&amp; hermes chat -q "report the current branch"
+hermes --tui
+hermes gateway list
+ls -l /home/shanta/.hermes/state.db</code></pre>
+            </div>
+            <p class="doc-body">Confirm the session list in the Webapp contains the sessions the CLI just used,
+            and that opening a worktree folder in the Webapp gives that worktree its own lane.</p>
+            <p class="doc-body"><strong>Gate:</strong> one conversation visible from CLI and browser;
+            <code>state.db</code> is the same file, not a new one.</p>
+
+            <h3 id="step7" class="doc-h3">7.7 Step 7 &mdash; Clean up and record the rollback</h3>
+            <div class="doc-codebox">
+<pre><code>systemctl --user list-units 'hermes*' --all --no-legend   # expect only the gateway unit
+ps -eo pid,cmd | grep 'hermes.*dashboard' | grep -v grep  # expect nothing</code></pre>
+            </div>
+            <p class="doc-body">Then mark this plan's step table DONE with the date and leave the rollback of
+            section 9 in place, because the automated <code>--restore</code> does not cover a by-hand move.</p>
+            <p class="doc-body"><strong>Gate:</strong> no dashboard unit and no dashboard process remain.</p>
+
+            <p class="doc-backtop"><a href="#toc">&#8593; Back to Top</a></p>
+        </div>
+    </div>
+
+    <div class="row">
+        <div class="col-100">
+            <h2 id="verify" class="doc-h2">8. Verification Cheatsheet</h2>
+
+            <div class="doc-codebox">
+<pre><code># what would the tool still do? (read-only)
+hermes gateway migrate --backends --apply --dry-run
+
+# state of the last/ongoing backend migration
+hermes gateway migrate --backends --status
+
+# who owns the gateway, and is the Webapp served?
+hermes gateway list
+hermes webapp --status
+
+# what is listening where (Webapp on 9120, dashboards still on the old ports)
+ss -ltnp | grep -E ':(9120|9119|9103|9115)'
+
+# theme/behaviour check without a browser
+curl -sI http://127.0.0.1:9120 | head -5</code></pre>
+            </div>
+
+            <p class="doc-body">After the move, the dry run should no longer report multiple backends for this
+            home. A bare <code>curl</code> returning a sign-in redirect (302/401) rather than the workspace
+            HTML is correct behaviour on a non-loopback bind, not a failure.</p>
+
+            <p class="doc-backtop"><a href="#toc">&#8593; Back to Top</a></p>
+        </div>
+    </div>
+
+    <div class="row">
+        <div class="col-100">
+            <h2 id="rollback" class="doc-h2">9. Rollback</h2>
+
+            <p class="doc-body">Because the Webapp takes a free port, rolling back the cutover does not touch
+            the dashboards at all &mdash; they were never stopped. The tool's own
+            <code>hermes gateway migrate --backends --restore</code> does not apply here either, since no
+            backend was moved by the tool. The manual rollback is:</p>
+
+            <div class="doc-codebox">
+<pre><code># 1. turn the Webapp off and stop the service-owned gateway
+hermes config set webapp.enabled false
+hermes gateway stop
+
+# 2. confirm the dashboards are still exactly where they were
+ss -ltnp | grep -E ':(9119|9103|9115)'</code></pre>
+            </div>
+
+            <p class="doc-body">Browser sessions from the Webapp are dropped (cookies differ); the dashboard
+            will mint a new one-use link from a terminal. No session data is lost either way — both surfaces
+            read the same <code>state.db</code>.</p>
+
+            <div class="doc-warning">
+                <h3 class="doc-h3">What rollback does not restore</h3>
+                <p class="doc-body">The per-worktree dashboards on 9103 and 9115. If they are wanted back after
+                a rollback, they must be recreated by hand with the same
+                <code>systemd-run --user --unit=hermes-dash-&lt;branch&gt; …</code> form. Write the exact
+                command into the todo before step 4 if that matters.</p>
+            </div>
+
+            <p class="doc-backtop"><a href="#toc">&#8593; Back to Top</a></p>
+        </div>
+    </div>
+
+    <div class="row">
+        <div class="col-100">
+            <h2 id="decisions" class="doc-h2">10. Open Decisions</h2>
+
+            <table class="doc-table">
+                <tr>
+                    <th class="doc-th">#</th>
+                    <th class="doc-th">Decision</th>
+                    <th class="doc-th">Resolution</th>
+                </tr>
+                <tr>
+                    <td class="doc-td">D1</td>
+                    <td class="doc-td">Migrate now, or keep the dashboards and wait?</td>
+                    <td class="doc-td">Recommended: run steps 1&ndash;3 now (additive, reversible) and stop
+                        before step 5. Cutover waits for a quiet window with no agent turn running.
+                        <strong>Open.</strong></td>
+                </tr>
+                <tr class="doc-tr-alt">
+                    <td class="doc-td">D2</td>
+                    <td class="doc-td">One Webapp with worktree lanes, or keep per-branch browser surfaces?</td>
+                    <td class="doc-td">Recommended: one Webapp. Per-port dashboards were never isolation and
+                        are unsupported. If a per-branch URL is genuinely needed, the supported route is a
+                        profile with its own gateway, not a second dashboard.
+                        <strong>Open.</strong></td>
+                </tr>
+                <tr>
+                    <td class="doc-td">D3</td>
+                    <td class="doc-td">Which address does the Webapp take, and which URL do browsers use?</td>
+                    <td class="doc-td">Bind <code>0.0.0.0:9120</code>. <code>webapp.public_url</code> is empty so a
+                        workstation address and a laptop <code>*.zero</code> address both sign in without a
+                        per-device change. Hermes has no origin list; an empty value is the supported way
+                        to keep the old any-address behavior. :9119 stays with
+                        <code>hermes-dash-main</code> until the dashboards are retired on purpose, so the two
+                        surfaces overlap and the cutover is reversible by stopping the gateway alone.
+                        <strong>Decided 2026-12-10.</strong> See 7.2 and 7.5.</td>
+                </tr>
+                <tr class="doc-tr-alt">
+                    <td class="doc-td">D4</td>
+                    <td class="doc-td">Are the dashboard Config / Keys / Analytics / Logs pages needed daily?</td>
+                    <td class="doc-td">If yes, defer the cutover until the CLI equivalents are written down in
+                        this doc. If no, proceed. <strong>Open.</strong></td>
+                </tr>
+            </table>
+
+            <p class="doc-backtop"><a href="#toc">&#8593; Back to Top</a></p>
+        </div>
+    </div>
+
+    <div class="row">
+        <div class="col-100">
+            <h2 id="project-tracking" class="doc-h2">11. Project Tracking</h2>
+
+            <p class="doc-body">
+                Owning project:
+                <a href="/project/details?project_id=320" class="doc-link">#320 (HERMES-WEB)</a>
+                &mdash; parent:
+                <a href="/project/details?project_id=280" class="doc-link">#280 (AISYSTEM)</a>.
+                Each step is a todo, not a sub-project.
+            </p>
+
+            <table class="doc-table">
+                <tr>
+                    <th class="doc-th">Step</th>
+                    <th class="doc-th">Tracking item</th>
+                    <th class="doc-th">Gate / done when</th>
+                </tr>
+                <tr>
+                    <td class="doc-td">S1 &mdash; build Webapp bundle</td>
+                    <td class="doc-td"><a href="/todo/details?record_id=3006" class="doc-link">todo 3006</a></td>
+                    <td class="doc-td"><code>hermes webapp --build-only</code> exits 0</td>
+                </tr>
+                <tr class="doc-tr-alt">
+                    <td class="doc-td">S2 &mdash; sign-in provider + public URL</td>
+                    <td class="doc-td"><a href="/todo/details?record_id=3007" class="doc-link">todo 3007</a></td>
+                    <td class="doc-td"><code>config get webapp.public_url</code> echoes the URL</td>
+                </tr>
+                <tr>
+                    <td class="doc-td">S3 &mdash; gateway as user service</td>
+                    <td class="doc-td"><a href="/todo/details?record_id=3008" class="doc-link">todo 3008</a></td>
+                    <td class="doc-td"><code>systemctl --user is-active hermes-gateway</code> = active</td>
+                </tr>
+                <tr class="doc-tr-alt">
+                    <td class="doc-td">S4 &mdash; retire dashboards 9103 / 9115</td>
+                    <td class="doc-td"><a href="/todo/details?record_id=3009" class="doc-link">todo 3009</a></td>
+                    <td class="doc-td">neither port listens</td>
+                </tr>
+                <tr>
+                    <td class="doc-td">S5 &mdash; cutover on :9120, dashboards untouched</td>
+                    <td class="doc-td"><a href="/todo/details?record_id=3010" class="doc-link">todo 3010</a></td>
+                    <td class="doc-td">workspace loads in the browser; <code>--status</code> reports served</td>
+                </tr>
+                <tr class="doc-tr-alt">
+                    <td class="doc-td">S6 &mdash; CLI / TUI / worktree verify</td>
+                    <td class="doc-td"><a href="/todo/details?record_id=3011" class="doc-link">todo 3011</a></td>
+                    <td class="doc-td">one conversation visible from CLI and browser</td>
+                </tr>
+                <tr>
+                    <td class="doc-td">S7 &mdash; clean up, record rollback</td>
+                    <td class="doc-td"><a href="/todo/details?record_id=3012" class="doc-link">todo 3012</a></td>
+                    <td class="doc-td">no dashboard unit or process remains</td>
+                </tr>
+                <tr class="doc-tr-alt">
+                    <td class="doc-td">ROUTINE re-audit (RULE P2)</td>
+                    <td class="doc-td"><a href="/todo/details?record_id=3013" class="doc-link">todo 3013</a>
+                        (recurring, quarterly)</td>
+                    <td class="doc-td">plan still matches the host and the Hermes deprecation stance</td>
+                </tr>
+            </table>
+
+            <p class="doc-backtop"><a href="#toc">&#8593; Back to Top</a></p>
+        </div>
+    </div>
+
+    <div class="row">
+        <div class="col-100">
+            <div id="see-also" class="doc-success">
+                <h2 class="doc-h3">12. See Also</h2>
+                <ul class="doc-body">
+                    <li><a href="[% c.uri_for('/Documentation/HermesBranchContextPlan') %]" class="doc-link">Hermes
+                        Branch Context Plan</a> &mdash; per-branch Hermes context, the git-root trap and how to
+                        launch Hermes inside a Comserv worktree.</li>
+                    <li><a href="[% c.uri_for('/Documentation/MASTER_PLAN') %]" class="doc-link">Master Plan</a>
+                        &mdash; the global coordinator that links every branch and project plan.</li>
+                    <li><a href="[% c.uri_for('/Documentation/PlanningLanguageStandard') %]" class="doc-link">Planning
+                        Language Standard</a> &mdash; project / phase / step / gate vocabulary used here.</li>
+                    <li><a href="[% c.uri_for('/Documentation/DocumentationTtTemplate') %]" class="doc-link">Documentation
+                        Template</a> &mdash; the master template this page follows.</li>
+                    <li><a href="[% c.uri_for('/Documentation/AIAgentOrchestrationPlan') %]" class="doc-link">AI Agent
+                        Orchestration Plan</a> &mdash; how agents are spawned and coordinated on this host.</li>
+                </ul>
+            </div>
+            <p class="doc-backtop"><a href="#toc">&#8593; Back to Top</a></p>
+        </div>
+    </div>
+
+    <div class="row">
+        <div class="col-100">
+            <div class="doc-footer">
+                <p>Executed by the user at a terminal. Never run the cutover step inside an agent session that
+                is itself served by the gateway being stopped.</p>
+                <p><em>This documentation is part of the Comserv system. Project #320 (HERMES-WEB).</em></p>
+            </div>
+        </div>
+    </div>
+</div>
