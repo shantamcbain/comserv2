@@ -5371,4 +5371,249 @@ sub _api_healthkitchen_dashboard_run {
     $c->detach;
 }
 
+=head2 api_commit_gate_events
+
+GET /api/commit_gate/events?since=YYYY-MM-DD&limit=500
+
+Read-only. Returns every recorded commit attempt plus a per-class tally. The
+weekly skill cron is the intended caller: it reads this, counts the classes that
+keep blocking commits, and sharpens the prevention skill.
+
+=cut
+
+sub api_commit_gate_events :Path('commit_gate/events') :Args(0) {
+    my ($self, $c) = @_;
+    $c->res->content_type('application/json');
+    my $gate = $self->_api_gate($c, module => 'todo', action => 'read', defer_site => 1) or return;
+
+    unless (($c->req->method || '') =~ /^(GET|HEAD)$/i) {
+        $c->res->status(405);
+        $c->res->body(encode_json({ success => 0, error => 'GET only' }));
+        return;
+    }
+
+    my $q     = $c->req->query_parameters;
+    my $since = $q->{since} // '';
+    $since = '' unless $since =~ /^\d{4}-\d{2}-\d{2}$/;
+    my $limit = $q->{limit} // 500;
+    $limit = 500 unless $limit =~ /^\d+$/ && $limit > 0;
+    $limit = 2000 if $limit > 2000;
+
+    require Comserv::Util::CommitGate;
+    my $rs = eval { $c->model('DBEncy')->resultset('CommitGateEvent') };
+    my $rows = eval {
+        $rs or die "no resultset\n";
+        my $where = $since ? { created_at => { '>=' => "$since 00:00:00" } } : {};
+        [ $rs->search($where, { order_by => { -desc => 'id' }, rows => $limit })->all ];
+    };
+    if (!$rows) {
+        # Most likely the table has not been created yet (schema-compare Create
+        # Table is a human click). Not a server fault: say what to do instead of
+        # filing an error-audit todo.
+        $c->res->body(encode_json({
+            success => 0,
+            error   => 'commit_gate_event is not readable yet. Create the table in /admin/schema_compare (Result files without tables -> CommitGateEvent -> Create Table).',
+            detail  => substr("$@", 0, 200),
+        }));
+        return;
+    }
+
+    my @events = map {
+        my $r = $_;
+        {
+            id             => $r->id,
+            cycle_id       => $r->cycle_id,
+            attempt        => $r->attempt,
+            created_at     => ($r->created_at ? '' . $r->created_at : undef),
+            branch         => $r->branch,
+            username       => $r->username,
+            todo_record_id => $r->todo_record_id,
+            log_id         => $r->log_id,
+            msg_secs       => $r->msg_secs,
+            review_secs    => $r->review_secs,
+            commit_secs    => $r->commit_secs,
+            fix_secs       => $r->fix_secs,
+            total_secs     => $r->total_secs,
+            blocked        => $r->blocked,
+            resolved       => $r->resolved,
+            finding_count  => $r->finding_count,
+            worst_severity => $r->worst_severity,
+            classes        => $r->classes,
+            findings       => (eval { JSON->new->decode($r->findings_json // '[]') } || []),
+            fix_report     => $r->fix_report,
+        }
+    } @$rows;
+
+    $c->res->body(encode_json({
+        success => 1,
+        since   => $since,
+        count   => scalar @events,
+        events  => \@events,
+        tally   => Comserv::Util::CommitGate::tally(\@events),
+    }));
+}
+
+=head2 api_commit_gate_fix_report
+
+POST /api/commit_gate/fix_report
+  { cycle_id, notes, fix_mins?, actor? }
+
+The agent's "what was done" hook. The event row is written by the commit request
+itself; this fills in the part only the fixer knows: how long the fix took and
+what changed. The account is appended to the cycle's measured work-log row too,
+which is where a human reads it later.
+
+Graceful 404 for an unknown cycle (a stale page must not file an error todo).
+
+=cut
+
+sub api_commit_gate_fix_report :Path('commit_gate/fix_report') :Args(0) {
+    my ($self, $c) = @_;
+    $c->res->content_type('application/json');
+    my $gate = $self->_api_gate($c, module => 'todo', action => 'update', defer_site => 1) or return;
+
+    unless (($c->req->method || '') =~ /^POST$/i) {
+        $c->res->status(405);
+        $c->res->body(encode_json({ success => 0, error => 'POST only' }));
+        return;
+    }
+
+    my $data     = $self->_api_json_body($c);
+    my $cycle_id = $data->{cycle_id} // '';
+    my $notes    = $data->{notes} // $data->{summary} // '';
+    my $actor    = _api_actor($gate, $data->{actor});
+    unless ($cycle_id =~ /^[A-Za-z0-9_-]{8,40}$/) {
+        $c->res->status(400);
+        $c->res->body(encode_json({ success => 0, error => 'Missing or malformed cycle_id' }));
+        return;
+    }
+    $notes = substr($notes, 0, 4000) if length $notes > 4000;
+
+    my $fix_mins = $data->{fix_mins};
+    my $fix_secs = (defined $fix_mins && "$fix_mins" =~ /^\d+$/) ? $fix_mins * 60 : undef;
+    $fix_secs = 7200 if defined $fix_secs && $fix_secs > 7200;
+
+    my $rs  = eval { $c->model('DBEncy')->resultset('CommitGateEvent') };
+    my $row = $rs ? eval {
+        $rs->search({ cycle_id => $cycle_id }, { order_by => { -desc => 'id' }, rows => 1 })->first;
+    } : undef;
+
+    unless ($row) {
+        $c->res->status(404);
+        $c->res->body(encode_json({ success => 0, error => "No recorded attempt for cycle $cycle_id" }));
+        return;
+    }
+
+    my %set = (actor => $actor);
+    $set{fix_secs}   = $fix_secs if defined $fix_secs;
+    $set{fix_report} = $notes    if length $notes;
+    my $ok = eval { $row->update(\%set); 1 };
+    if (!$ok) {
+        $self->logging->log_with_details($c, 'error', __FILE__, __LINE__,
+            'api_commit_gate_fix_report', "update failed: $@");
+        $c->res->status(500);
+        $c->res->body(encode_json({ success => 0, error => 'Could not record the fix report' }));
+        return;
+    }
+
+    # Put the account where a human will read it: on the cycle's measured log row
+    # and as a FIX line in the ledger.
+    if (length $notes) {
+        if ($row->log_id) {
+            my $log = eval { $c->model('DBEncy')->resultset('Log')->find($row->log_id) };
+            if ($log) {
+                my $cur = $log->comments // '';
+                eval { $log->update({ comments => $cur . " What the fixer did: $notes" }) };
+            }
+        }
+        require Comserv::Util::CommitGate;
+        my $root = '' . $c->path_to('');
+        $root =~ s{/$}{};
+        my $ledger = Comserv::Util::CommitGate::ledger_todo_id($root);
+        require DateTime;
+        my $day = DateTime->now(time_zone => 'UTC')->ymd;
+        Comserv::Util::CommitGate::append_ledger($c, $ledger, [
+            sprintf('%s | info | FIX | cycle %s | +%s min | %s',
+                $day, substr($cycle_id, 0, 8),
+                (defined $fix_mins && "$fix_mins" =~ /^\d+$/ ? $fix_mins : '?'),
+                substr($notes, 0, 200)),
+        ]);
+    }
+
+    $c->res->body(encode_json({
+        success  => 1,
+        cycle_id => $cycle_id,
+        attempt  => $row->attempt,
+        fix_secs => $row->fix_secs,
+        log_id   => $row->log_id,
+    }));
+}
+
+=head2 api_todo_log_measured_work
+
+POST /api/todo/log_measured_work
+  { record_id, minutes, summary?, actor? }
+
+Bills work whose duration another process MEASURED (a build clock, a commit cycle)
+as its own completed log row. It deliberately does not touch todo status or any
+open window: closing the agent's open log for it would end a session mid-work.
+Use close_log when the caller is the one working.
+
+=cut
+
+sub api_todo_log_measured_work :Path('todo/log_measured_work') :Args(0) {
+    my ($self, $c) = @_;
+    $c->res->content_type('application/json');
+    my $gate = $self->_api_gate($c, module => 'todo', action => 'update', defer_site => 1) or return;
+
+    unless (($c->req->method || '') =~ /^POST$/i) {
+        $c->res->status(405);
+        $c->res->body(encode_json({ success => 0, error => 'POST only' }));
+        return;
+    }
+
+    my $data      = $self->_api_json_body($c);
+    my $record_id = $data->{record_id};
+    my $minutes   = $data->{minutes};
+    unless ($record_id && defined $minutes && "$minutes" =~ /^\d+$/ && $minutes >= 1) {
+        $c->res->status(400);
+        $c->res->body(encode_json({ success => 0, error => 'record_id and minutes (>=1) are required' }));
+        return;
+    }
+    my $body_actor = $data->{actor} // $data->{username};
+    my $username   = _api_actor($gate, $body_actor);
+    my $via_note   = _api_via_note($gate, $body_actor);
+
+    my $res = eval {
+        Comserv::Util::TodoLog->log_measured_work($c,
+            record_id => $record_id,
+            username  => $username,
+            minutes   => $minutes,
+            abstract  => $data->{abstract},
+            summary   => ($data->{summary} // '') . ($via_note ? " $via_note" : ''),
+        );
+    };
+    if ($@ || !$res || !$res->{success}) {
+        my $err = $@ || ($res && $res->{message}) || 'unknown error';
+        # An unknown todo is a client error, not a server fault.
+        if ("$err" =~ /Todo not found/) {
+            $c->res->status(404);
+            $c->res->body(encode_json({ success => 0, error => "Todo $record_id not found" }));
+            return;
+        }
+        $self->logging->log_with_details($c, 'error', __FILE__, __LINE__,
+            'api_todo_log_measured_work', "Failed measured log for todo $record_id: $err");
+        $c->res->body(encode_json({ success => 0, error => "$err" }));
+        return;
+    }
+
+    $self->logging->log_with_details($c, 'info', __FILE__, __LINE__, 'api_todo_log_measured_work',
+        "Billed measured $res->{duration_mins} min on log $res->{log_id} for todo $record_id by $username");
+    $c->res->body(encode_json({
+        success       => 1,
+        log_id        => $res->{log_id},
+        duration_mins => $res->{duration_mins},
+    }));
+}
+
 1;
