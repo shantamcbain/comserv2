@@ -992,9 +992,23 @@ sub _api_key_rows {
 
 sub _del_api_key {
     my ($self, $id) = @_;
-    require URI::Escape;
-    my $r = $self->api_post('auth/user/del_api_key/' . URI::Escape::uri_escape($id), {});
-    return ($r->{ok} && ref $r->{json} eq 'HASH' && ($r->{json}{result} // '') eq 'deleted') ? 1 : 0;
+    return 0 unless defined $id && length $id;
+    # The id is base64 (often ends in '='). Pre-escaping it and then handing the
+    # string to HTTP::Request encodes '%' a second time, so OPNsense base64-decodes
+    # the wrong bytes and answers "not found" while the key is still live.
+    require URI;
+    my $u = URI->new($self->{base});
+    my @seg = $u->path_segments;
+    push @seg, qw(auth user del_api_key), $id;
+    $u->path_segments(@seg);
+    my $req = HTTP::Request->new(POST => $u);
+    $req->header(Authorization => $self->{auth}) if $self->{auth};
+    $req->header('Content-Type' => 'application/json');
+    $req->content('{}');
+    my $res = eval { $self->_ua->request($req) };
+    return 0 unless $res && $res->is_success;
+    my $json = eval { decode_json($res->decoded_content // '') };
+    return (ref $json eq 'HASH' && ($json->{result} // '') eq 'deleted') ? 1 : 0;
 }
 
 sub rotate_api_key {

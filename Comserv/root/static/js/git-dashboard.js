@@ -32,6 +32,63 @@
         return dest;
     }
 
+    // Stable webapp chat id for a git-page row. Must match the ids precreated
+    // in the webapp store: local- + sha256("comserv-worktree:" + branch).
+    function hermesSha256Hex(text) {
+        function rotr(n, x) { return (x >>> n) | (x << (32 - n)); }
+        var K = [
+            0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+            0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+            0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+            0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+            0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+            0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+            0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+            0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
+        ];
+        var bytes = [];
+        for (var i = 0; i < text.length; i++) {
+            var c = text.charCodeAt(i);
+            if (c > 127) { throw new Error('hermesSha256Hex: non-ascii'); }
+            bytes.push(c);
+        }
+        var bitLen = bytes.length * 8;
+        bytes.push(0x80);
+        while ((bytes.length % 64) !== 56) { bytes.push(0); }
+        bytes.push(0, 0, 0, 0,
+            (bitLen >>> 24) & 0xff, (bitLen >>> 16) & 0xff, (bitLen >>> 8) & 0xff, bitLen & 0xff);
+        var H = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
+        var w = new Array(64);
+        for (var off = 0; off < bytes.length; off += 64) {
+            for (var t = 0; t < 16; t++) {
+                w[t] = ((bytes[off + t * 4] << 24) | (bytes[off + t * 4 + 1] << 16) |
+                    (bytes[off + t * 4 + 2] << 8) | bytes[off + t * 4 + 3]) | 0;
+            }
+            for (var u = 16; u < 64; u++) {
+                var s0 = rotr(7, w[u - 15]) ^ rotr(18, w[u - 15]) ^ (w[u - 15] >>> 3);
+                var s1 = rotr(17, w[u - 2]) ^ rotr(19, w[u - 2]) ^ (w[u - 2] >>> 10);
+                w[u] = (w[u - 16] + s0 + w[u - 7] + s1) | 0;
+            }
+            var a = H[0], b = H[1], c2 = H[2], d = H[3], e = H[4], f = H[5], g = H[6], h = H[7];
+            for (var v = 0; v < 64; v++) {
+                var S1 = rotr(6, e) ^ rotr(11, e) ^ rotr(25, e);
+                var ch = (e & f) ^ ((~e) & g);
+                var temp1 = (h + S1 + ch + K[v] + w[v]) | 0;
+                var S0 = rotr(2, a) ^ rotr(13, a) ^ rotr(22, a);
+                var maj = (a & b) ^ (a & c2) ^ (b & c2);
+                var temp2 = (S0 + maj) | 0;
+                h = g; g = f; f = e; e = (d + temp1) | 0; d = c2; c2 = b; b = a; a = (temp1 + temp2) | 0;
+            }
+            H[0] = (H[0] + a) | 0; H[1] = (H[1] + b) | 0; H[2] = (H[2] + c2) | 0; H[3] = (H[3] + d) | 0;
+            H[4] = (H[4] + e) | 0; H[5] = (H[5] + f) | 0; H[6] = (H[6] + g) | 0; H[7] = (H[7] + h) | 0;
+        }
+        var hex = '';
+        for (var n = 0; n < 8; n++) {
+            hex += ('00000000' + (H[n] >>> 0).toString(16)).slice(-8);
+        }
+        return hex;
+    }
+
     function rewriteRenamePaths(root) {
         var scope = root || document;
         var nodes = scope.querySelectorAll('[name="paths"], [data-git-view-diff]');
@@ -384,96 +441,20 @@
                         .then(clearInflight);
                     return;
                 }
-                // "Hermes" button: copy the branch's Hermes launch command to the
-                // clipboard. cwd = the worktree git-root, so Hermes auto-loads the
-                // branch .hermes.md (global rules + domain expertise). Do NOT add
-                // -w here: Comserv worktrees already isolate; -w nests a
-                // hermes/hermes-* scratch branch. The dev console also shows the
-                // command for manual copy.
+                // Hermes button: open the precreated webapp chat for this row.
+                // The chat already exists on the webapp (:9120) with this row's
+                // checkout as its folder. Do not start a dashboard, and do not
+                // use hermes:// or the CLI.
                 var hermesBranch = el.getAttribute('data-hermes-branch');
                 if (hermesBranch) {
-                    var appPort = el.getAttribute('data-port') || '';
-                    var appPortN = parseInt(appPort, 10) || 0;
-                    var hport = el.getAttribute('data-hermes-port') || '';
-                    if (!hport && (appPortN === 3001 || hermesBranch === 'main')) {
-                        hport = '9119';
-                    } else if (!hport && appPortN >= 4000) {
-                        hport = String(9100 + (appPortN % 100));
-                    } else if (!hport) {
-                        window.alert('Hermes for ' + hermesBranch + ': button has no app port.');
-                        clearInflight();
-                        return;
-                    }
-                    var hcwd = el.getAttribute('data-hermes-cwd') || '';
-                    if (!hcwd) {
-                        hcwd = hermesBranch === 'main'
-                            ? '/home/shanta/PycharmProjects/comserv2'
-                            : '/home/shanta/.comserv/worktrees/' + hermesBranch + '/Comserv';
-                    }
-                    var hcmd = el.getAttribute('data-hermes-cmd') || (
-                        'cd ' + hcwd
-                        + ' && hermes dashboard --isolated --host 0.0.0.0 --port '
-                        + hport + ' --no-open --skip-build'
-                    );
-                    // Hermes dashboard is plain HTTP (uvicorn). Copying the page
-                    // protocol opens https://host:9119 from the Apache site and
-                    // Firefox reports SSL_ERROR_RX_RECORD_TOO_LONG.
+                    var sessionId = 'local-' + hermesSha256Hex('comserv-worktree:' + hermesBranch);
                     var hermesUrl = 'http://' + window.location.hostname
-                        + ':' + hport + '/';
-                    // Open the dashboard on the click itself. A blank tab that we
-                    // navigate later gets blocked, and a failed start used to close it.
+                        + ':9120/#/' + sessionId;
                     var tab = window.open(hermesUrl, 'hermes-' + hermesBranch);
-                    if (navigator.clipboard && navigator.clipboard.writeText) {
-                        navigator.clipboard.writeText(hcmd);
+                    if (!tab) {
+                        window.alert('The browser blocked the Hermes tab for ' + hermesBranch + '.');
                     }
-                    showDevConsole(hermesBranch, hport, hermesUrl, hcmd, 'hermes');
-                    function goHermes(port) {
-                        var url = 'http://' + window.location.hostname
-                            + ':' + port + '/';
-                        if (devOpenLink) { devOpenLink.href = url; devOpenLink.style.display = ''; }
-                        // Always navigate. A same-URL early return left the tab on
-                        // "Unable to connect" after the port came up, so Start
-                        // looked like it needed a second click.
-                        if (tab && !tab.closed) { tab.location = url; }
-                        else { window.open(url, 'hermes-' + hermesBranch); }
-                    }
-                    function waitReady(port) {
-                        var n = 0;
-                        var timer = setInterval(function () {
-                            n += 1;
-                            fetch('/admin/branch_server_log?kind=hermes&branch='
-                                    + encodeURIComponent(hermesBranch),
-                                { credentials: 'same-origin' })
-                                .then(function (r) { return r.text(); })
-                                .then(function (txt) {
-                                    if ((txt && txt.indexOf('HERMES_DASHBOARD_READY') !== -1) || n >= 25) {
-                                        clearInterval(timer);
-                                        goHermes(port);
-                                    }
-                                })
-                                .catch(function () {
-                                    if (n >= 25) { clearInterval(timer); goHermes(port); }
-                                });
-                        }, 400);
-                    }
-                    branchServerAction('hermes', hermesBranch, String(appPortN), el)
-                        .then(function (res) {
-                            var port = String((res && res.hermes_port) || hport);
-                            if (hermesBranch !== 'main' && port === '9119') { port = hport; }
-                            if (res && res.running) { goHermes(port); }
-                            else { waitReady(port); }
-                        })
-                        .catch(function (err) {
-                            // Never leave the console at "waiting for output…":
-                            // the launcher's error (JSON message or HTTP status)
-                            // is the only clue the user gets.
-                            showDevError('Hermes for ' + hermesBranch + ' did not start: '
-                                + ((err && err.message) || 'unknown error')
-                                + '\n(The dashboard command is on the clipboard; '
-                                + 'logs go to /tmp/hermes-dash-' + hermesBranch + '.log)');
-                            if (devOpenLink) { devOpenLink.href = hermesUrl; devOpenLink.style.display = ''; }
-                        })
-                        .then(clearInflight);
+                    clearInflight();
                     return;
                 }
                 var action = el.getAttribute('data-branch-action');
