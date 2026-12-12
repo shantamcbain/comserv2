@@ -320,10 +320,15 @@ sub apply {
                             created_at         => $self->_now,
                         );
                         # Drop columns this Result class does not declare.
-                        # A missing live column is schema drift and must not be retried inside txn_do.
+                        # A missing live column aborts the transaction, so the retry is a
+                        # second apply() after rollback, never another statement in here.
                         my $job_src = $schema->resultset('Printing3dJob')->result_source;
                         delete $job_row{source_type}    unless $job_src->has_column('source_type');
                         delete $job_row{source_item_id} unless $job_src->has_column('source_item_id');
+                        if ($opts{_optional_retry}) {
+                            delete $job_row{source_type};
+                            delete $job_row{source_item_id};
+                        }
                         my $job = $schema->resultset('Printing3dJob')->create(\%job_row);
                         push @queued, { colour => $l->colour, qty => $qty, job_id => $job->id };
                     }
@@ -340,9 +345,10 @@ sub apply {
             $upd{consignment_id} = $repl->id if $repl;
             # traveller_id is the consignment the sheet opens as consignment-<id>.
             # Optional: only send it when this Result class knows the column.
-            # A missing live column is schema drift and must not be retried inside txn_do.
+            # The one retry (below) omits it after the transaction has rolled back.
             $upd{traveller_id} = $repl->id
-                if $repl && $count->result_source->has_column('traveller_id');
+                if $repl && !$opts{_optional_retry}
+                && $count->result_source->has_column('traveller_id');
             if (my $path = $count->image_path) {
                 unlink $path if (defined $path && length $path && -f $path);
                 $upd{image_deleted_at} = $self->_now;
@@ -354,8 +360,16 @@ sub apply {
         $err = $_;
     };
     if ($err) {
-        $self->_log($c, 'error', "count #$count_id apply failed: $err");
-        return { ok => 0, error => "Apply failed: $err" };
+        my $err_s = "$err";
+        # Result said the column exists; the live table does not. One new
+        # transaction without the optional columns. Do not DDL.
+        if (!$opts{_optional_retry} && $err_s =~ /Unknown column/i) {
+            $self->_log($c, 'warn',
+                "count #$count_id apply unknown column; retrying once without optional columns: $err_s");
+            return $self->apply($c, $count_id, %opts, _optional_retry => 1);
+        }
+        $self->_log($c, 'error', "count #$count_id apply failed: $err_s");
+        return { ok => 0, error => "Apply failed: $err_s" };
     }
 
     $self->_log($c, 'info', sprintf('count #%d applied: stock %s -> %s, sold %s, invoice %s, %d print job(s)',
