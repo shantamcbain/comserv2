@@ -226,6 +226,93 @@ sub _insert_completed_log {
     return $dbh->last_insert_id(undef, undef, 'log', 'record_id');
 }
 
+# ===========================================================================
+# PUBLIC: log_measured_work - record work whose duration another process measured.
+#   The commit cycle (Comserv::Util::CommitGate, Controller::Admin::Git) owns a
+#   real clock: it knows the AI draft, the reviewer call, the commit and the fix
+#   round. close_log cannot be used for it because that closes whichever log the
+#   agent has open -- and an agent is usually mid-session on the same todo. So
+#   this inserts its OWN completed row and leaves the todo status and any open
+#   window untouched.
+#   minutes: the measured span (required, clamped to 1..MAX_LOG_MIN).
+#   summary: what was done, into log.comments.
+#   Returns { success, log_id, duration_mins }.
+# ===========================================================================
+sub log_measured_work {
+    my ($class, $c, %args) = @_;
+    my $record_id = $args{record_id} or die "Missing record_id\n";
+    my $username  = $args{username} // 'api';
+    my $summary   = $args{summary} // '';
+    my $mins      = $args{minutes};
+    die "Missing minutes\n" unless defined $mins && "$mins" =~ /^\d+$/;
+    $mins = 1 if $mins < 1;
+    $mins = $MAX_LOG_MIN if $mins > $MAX_LOG_MIN;
+
+    my ($dbh, $todo, $proj_code) = _todo_ctx($c, $record_id);
+    my ($today, $now_hms) = _clock($c);
+
+    # Storage clocks are UTC (see the module header), so do the arithmetic in
+    # UTC too: a span that starts before midnight belongs to the previous day.
+    require DateTime;
+    my $end_dt   = DateTime->now(time_zone => 'UTC');
+    my $start_dt = $end_dt->clone->subtract(minutes => $mins);
+    my $dur_hms  = sprintf('%02d:%02d:00', int($mins / 60), $mins % 60);
+
+    my $abstract = $args{abstract} // ('Measured work: ' . ($todo->subject // ''));
+    $abstract = substr($abstract, 0, 250);
+
+    $dbh->do(
+        'INSERT INTO log (todo_record_id, username, sitename, project_code, abstract, details, start_date, due_date, start_time, end_time, time, status, priority, last_mod_by, last_mod_date, group_of_poster, comments) VALUES (?,?,?,?,?,?,?,?,?,?,?,3,?,?,?,?,?)',
+        undef,
+        $record_id, $username, (eval { $todo->sitename } || ''), $proj_code,
+        $abstract,
+        $summary,
+        $start_dt->ymd,
+        (eval { my $dd = $todo->due_date; $dd ? (ref($dd) ? $dd->ymd : substr("$dd",0,10)) : $today } // $today),
+        $start_dt->strftime('%H:%M:%S'), $now_hms, $dur_hms,
+        (eval { $todo->priority } // 5), $username, $today,
+        ($c->session->{group} || ''), $summary
+    );
+    return {
+        success       => 1,
+        log_id        => $dbh->last_insert_id(undef, undef, 'log', 'record_id'),
+        duration_mins => $mins,
+    };
+}
+
+sub append_open_log_note {
+    my ($class, $c, %args) = @_;
+    my $record_id = $args{record_id} or return { success => 0, graceful => 1, message => 'Missing record_id' };
+    my $text = defined $args{text} ? "$args{text}" : '';
+    $text =~ s/\s+$//;
+    return { success => 0, graceful => 1, message => 'Empty note' } unless length $text;
+
+    my $result = try {
+        my ($dbh, $todo, undef) = _todo_ctx($c, $record_id);
+        my $open = _open_log_row($dbh, $record_id);
+        return { success => 0, graceful => 1, message => 'No open log on this todo' } unless $open;
+        # Only annotate the log this caller opened: a note written into someone
+        # else's running clock would be a lie about what they were doing.
+        if (defined $args{log_id} && "$args{log_id}" ne "$open->{record_id}") {
+            return { success => 0, graceful => 1,
+                     message => "Open log is $open->{record_id}, not $args{log_id}" };
+        }
+        my $line = '[' . ($args{stamp} // 'commit gate') . '] ' . $text;
+        $dbh->do(
+            "UPDATE log
+                SET comments  = CONCAT(COALESCE(comments, ''), IF(COALESCE(comments, '') = '', '', '\\n'), ?),
+                    details   = CONCAT(COALESCE(details,  ''), IF(COALESCE(details,  '') = '', '', '\\n'), ?),
+                    last_mod_date = CURDATE()
+              WHERE record_id = ?",
+            undef, $line, $line, $open->{record_id}
+        );
+        return { success => 1, log_id => $open->{record_id} };
+    } catch {
+        { success => 0, error => "$_" };
+    };
+    return $result;
+}
+
 # Pack one active row for work_status (AI report + stale-page sync).
 sub _status_payload {
     my ($todo, $open_row) = @_;
@@ -577,13 +664,36 @@ sub close_log {
                             : ("Stopped: " . ($todo->subject // '') . " after ${dur_mins} min by $username");
         $close_summary .= " [$args{note}]" if defined $args{note} && length $args{note};
         $close_summary .= ' [' . $win->{note} . ']' if $win->{note};
+        # preserve_comments: APPEND the close summary instead of replacing the
+        # comments. The commit gate writes into the running log (blocked attempts)
+        # and the ledger todo keeps its finding lines in comments; a plain replace
+        # erases both the moment the cycle it was serving commits.
+        my $keep = $args{preserve_comments} ? 1 : 0;
+        my $log_cur  = $keep ? ($open_row->{comments} // '') : '';
+        # _open_log_row does not select comments; read them when appending.
+        if ($keep && !length $log_cur) {
+            $log_cur = $dbh->selectrow_array(
+                "SELECT COALESCE(comments, '') FROM log WHERE record_id = ?", undef, $open_row->{record_id}
+            ) // '';
+        }
+        my $todo_cur = $keep ? eval { $todo->comments } // '' : '';
+        my $log_comments  = $keep
+            ? join("\n", grep { length } ($log_cur,  $close_summary))
+            : $close_summary;
+        my $todo_comments = $keep
+            ? join("\n", grep { length } ($todo_cur, $close_summary))
+            : $close_summary;
+        # A ledger todo accumulates a line per cycle; keep the tail bounded.
+        $log_comments  = substr($log_comments,  -8000) if length($log_comments)  > 8000;
+        $todo_comments = substr($todo_comments, -8000) if length($todo_comments) > 8000;
+
         $dbh->do(
             'UPDATE log SET end_time=?, time=?, status=3, last_mod_by=?, last_mod_date=?, comments=? WHERE record_id=?',
-            undef, $win->{end_hms}, $dur_hms, $username, $today, $close_summary, $open_row->{record_id}
+            undef, $win->{end_hms}, $dur_hms, $username, $today, $log_comments, $open_row->{record_id}
         );
         # Summary ALSO into the todo comments.
         $dbh->do("UPDATE todo SET status=2, last_mod_by=?, last_mod_date=?, comments=? WHERE record_id=?",
-            undef, $username, $today, $close_summary, $record_id);
+            undef, $username, $today, $todo_comments, $record_id);
 
         return { success => 1, log_id => $open_row->{record_id}, duration_mins => $dur_mins,
                  todo_status => 2 };

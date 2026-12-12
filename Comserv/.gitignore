@@ -99,3 +99,5 @@ Comserv/root/data/
 
 # Cloudflare cache-rule exports (zone rulesets saved before apply/undo). Never commit.
 /data/cloudflare_exports/
+/data/commit_gate_timing.json
+/data/commit_gate_timing.json.tmp*
