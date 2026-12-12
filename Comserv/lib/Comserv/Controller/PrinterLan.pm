@@ -1275,8 +1275,8 @@ sub files :Path('/3d/printer_lan/files') :Args(0) {
 #
 # Frames live in a 0700 directory under XDG_RUNTIME_DIR (or ~/.comserv/run),
 # never /tmp. The page touches a beat file while it is open. The relay exits
-# when that beat goes stale, so a closed page cannot leave ffmpeg running.
-# Stop never kills a PID read from a pidfile.
+# when that beat goes stale (~15s) or after 10 minutes, so a closed page
+# cannot leave ffmpeg running. Stop never kills a PID read from a pidfile.
 my %_camera_frame_warned;
 my $_camera_beat_seq = 0;
 
@@ -1744,7 +1744,7 @@ sub _camera_relay_run {
     my $buf = '';
     while (1) {
         my $now = time();
-        if (($now - $started) >= (30 * 60) || (($now - $started) >= 20 && !_camera_beat_fresh($beat))) {
+        if (($now - $started) >= (10 * 60) || (($now - $started) >= 20 && !_camera_beat_fresh($beat))) {
             _camera_term_ffmpeg_for_host($host);
             POSIX::_exit(0);
         }
