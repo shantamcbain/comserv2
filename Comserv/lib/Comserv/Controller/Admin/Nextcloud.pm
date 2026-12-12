@@ -55,9 +55,19 @@ sub _csrf_token {
     my ($self, $c) = @_;
     my $t = $c->session->{nextcloud_admin_csrf};
     unless ($t) {
+        # 32 bytes from the kernel CSPRNG, no fallback: a token derived from the
+        # clock, the pid and rand() when /dev/urandom cannot be read is guessable,
+        # so fail the page instead of minting one.
+        open my $fh, '<:raw', '/dev/urandom'
+            or die "Cannot read /dev/urandom to mint the Nextcloud form token: $!\n";
         my $rand = '';
-        if (open(my $fh, '<:raw', '/dev/urandom')) { read($fh, $rand, 32); close $fh }
-        $t = sha256_hex($rand . time . $$ . rand());
+        while (length($rand) < 32) {
+            my $got = read $fh, $rand, 32 - length($rand), length($rand);
+            die "Short read from /dev/urandom while minting the Nextcloud form token\n"
+                unless $got;
+        }
+        close $fh;
+        $t = sha256_hex($rand);
         $c->session->{nextcloud_admin_csrf} = $t;
     }
     return $t;
@@ -102,7 +112,18 @@ sub index :Path('/admin/infrastructure/nextcloud') :Args(0) {
             base_url            => Comserv::Util::NextcloudAdmin::base_url(),
             admin_user          => 'cscadmin',
             credentials         => 'unreadable',
-            status              => { ok => 0, error => 'Dashboard data could not be loaded.' },
+            # This hash exists to survive a NextcloudAdmin failure. If deploy_facts
+            # is what raised, an unprotected call here dies again and the dashboard
+            # answers with an exception instead of the fault block.
+            # undef (not {}) on failure: the template's `IF deploy` block hides the
+            # card instead of rendering blank rows.
+            deploy              => eval { Comserv::Util::NextcloudAdmin::deploy_facts() },
+            status              => { ok => 0, error => 'Dashboard data could not be loaded.',
+                                     title => 'Dashboard data could not be loaded',
+                                     cause => 'The Nextcloud admin helper raised an error before it could check the server.',
+                                     fix   => ['Check the Comserv app log for the NextcloudAdmin stack trace.'] },
+            update              => { state => 'unknown', installed => '',
+                                     error => 'Dashboard data could not be loaded.' },
             users               => [],
             groups              => [],
             assignable_groups   => [],
@@ -112,6 +133,14 @@ sub index :Path('/admin/infrastructure/nextcloud') :Args(0) {
     }
     $self->logging->log_with_details($c, 'info', __FILE__, __LINE__, 'index',
         'Loaded Nextcloud dashboard');
+
+    # Is the running image behind the newest stable release on Docker Hub?
+    # Only asked when the instance answered: a 503 means the fault block is the story.
+    my $update = eval {
+        Comserv::Util::NextcloudAdmin::update_check($snap->{status} && $snap->{status}{ok}
+            ? ($snap->{status}{version} // '') : '');
+    } || { state => 'unknown', installed => '', error => 'Update check failed' };
+    $snap->{update} = $update;
     # Calendar bindings (#2892): which Nextcloud calendar is for which site/user/kind.
     my $schema = eval { $c->model('DBEncy') };
     my $b_ready = $schema ? Comserv::Util::NextcloudBindings->table_ready($schema) : 0;
@@ -126,6 +155,7 @@ sub index :Path('/admin/infrastructure/nextcloud') :Args(0) {
         notice       => $notice,
         nc_can_write => $self->_is_admin($c),
         nc_csrf      => $self->_csrf_token($c),
+        nc_upgrade_csrf => $self->_csrf_token($c),
         template     => 'admin/infrastructure/nextcloud.tt',
     );
 }

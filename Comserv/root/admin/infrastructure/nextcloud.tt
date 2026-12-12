@@ -4,10 +4,10 @@
    roles = 'admin,developer,devops'
    TemplateType = 'Application'
    category = 'admin,infrastructure'
-   page_version = '1.02'
-   last_updated = '2026-12-04'
+   page_version = '1.04'
+   last_updated = '2026-12-11'
 %]
-[% PageVersion = 'admin/infrastructure/nextcloud.tt,v 1.03 2026/12/08 shanta Exp shanta - Calendar bindings (#2892)' %]
+[% PageVersion = 'admin/infrastructure/nextcloud.tt,v 1.04 2026/12/11 shanta Exp shanta - Fault classification and deployment facts' %]
 [% IF c.session.debug_mode == 1 %][% PageVersion %][% END %]
 
 <div class="app-container">
@@ -16,7 +16,8 @@
         <p class="page-subtitle" style="color: var(--text-muted-color);">
             [% admin_user | html %] on
             <a href="[% base_url | html %]">[% base_url | html %]</a>.
-            VM 100 at 192.168.1.16. This page talks to the provisioning API. It does not run occ or Docker.
+            VM 100 at 192.168.1.16. Reads come from the provisioning API and status.php; the guarded rebuild in Updates
+            is the only action here that touches Docker.
         </p>
     </div>
 
@@ -38,30 +39,122 @@
         </div>
         [% END %]
 
-        <h2 style="color: var(--text-color);">Server</h2>
+        <h2 style="color: var(--text-color);">Server health</h2>
         [% IF status.ok %]
-        <table class="data-table">
+        <p style="color: var(--success-color);">
+            Answering: [% status.product | html %] [% status.version | html %], installed,
+            maintenance [% IF status.maintenance %]on[% ELSE %]off[% END %],
+            needs upgrade [% IF status.needs_upgrade %]yes[% ELSE %]no[% END %].
+        </p>
+        [% ELSE %]
+        <div class="alert" style="background-color: rgba(255,255,255,0.15); border-left: 4px solid var(--error-color); padding: var(--spacing-medium); margin: var(--spacing-small) 0;">
+            <p style="color: var(--error-color); font-weight: bold; margin: 0 0 var(--spacing-small) 0;">
+                [% status.title || 'Instance not answering' | html %]
+                [% IF status.http %]<span style="font-weight: normal; color: var(--text-muted-color);">(HTTP [% status.http | html %][% IF status.version %], code on version [% status.version | html %][% END %])</span>[% END %]
+            </p>
+            <p style="color: var(--text-color); margin: 0 0 var(--spacing-small) 0;">[% status.cause | html %]</p>
+            [% IF status.also && status.also.size %]
+            <p style="color: var(--text-muted-color); margin: 0 0 var(--spacing-small) 0;">
+                Also reported: [% status.also.join(', ') | html %].
+            </p>
+            [% END %]
+            <p style="color: var(--text-color); margin: 0 0 4px 0; font-weight: bold;">Fix</p>
+            <ol style="color: var(--text-color); margin-top: 0;">
+                [% FOREACH step IN status.fix %]
+                <li style="margin-bottom: 4px;"><code style="color: var(--text-color);">[% step | html %]</code></li>
+                [% END %]
+            </ol>
+            [% IF status.docs %]
+            <p style="margin: 0;"><a href="[% status.docs | html %]">Nextcloud admin manual</a></p>
+            [% END %]
+            <p style="color: var(--text-muted-color); margin: var(--spacing-small) 0 0 0;">
+                The Docker page (<code>Target Host: Nextcloud (VM 100)</code>) runs the same check over SSH and can remount the data volume.
+            </p>
+        </div>
+        [% END %]
+
+        [% IF deploy %]
+        <table class="data-table" style="margin-top: var(--spacing-medium);">
             <tbody>
                 <tr>
-                    <th style="color: var(--text-color);">Product</th>
-                    <td style="color: var(--text-color);">[% status.product | html %] [% status.version | html %]</td>
+                    <th style="color: var(--text-color);">Host</th>
+                    <td style="color: var(--text-color);">VM 100, [% deploy.host | html %] (cloud) &middot; compose in [% deploy.compose_dir | html %]</td>
                 </tr>
                 <tr>
-                    <th style="color: var(--text-color);">Installed</th>
-                    <td style="color: var(--text-color);">[% IF status.installed %]yes[% ELSE %]no[% END %]</td>
+                    <th style="color: var(--text-color);">Data directory</th>
+                    <td style="color: var(--text-color);">[% deploy.datadir | html %] &middot; NFS [% deploy.nfs_source | html %]</td>
                 </tr>
                 <tr>
-                    <th style="color: var(--text-color);">Maintenance</th>
-                    <td style="color: var(--text-color);">[% IF status.maintenance %]on[% ELSE %]off[% END %]</td>
-                </tr>
-                <tr>
-                    <th style="color: var(--text-color);">Needs upgrade</th>
-                    <td style="color: var(--text-color);">[% IF status.needs_upgrade %]yes[% ELSE %]no[% END %]</td>
+                    <th style="color: var(--text-color);">Image</th>
+                    <td style="color: var(--text-color);">
+                        <code>[% deploy.image_tag | html %]</code>
+                        [% IF deploy.image_floating %]
+                        <span style="color: var(--error-color); margin-left: 8px;">
+                            floating tag: a <code>docker compose pull</code> can move this instance to a new major without any record here.
+                        </span>
+                        [% ELSE %]
+                        <span style="color: var(--success-color); margin-left: 8px;">pinned</span>
+                        [% END %]
+                    </td>
                 </tr>
             </tbody>
         </table>
+        [% END %]
+
+        <h2 style="color: var(--text-color);">Updates</h2>
+        [% IF update %]
+        [% IF update.state == 'major' || update.state == 'minor' || update.state == 'patch' %]
+        <div style="border-left: 4px solid [% IF update.state == 'major' %]#d29922[% ELSE %]#1f6feb[% END %]; background-color: rgba(255,255,255,0.06); padding: var(--spacing-medium); margin: var(--spacing-small) 0;">
+            <p style="color: var(--text-color); margin: 0 0 var(--spacing-small) 0; font-weight: bold;">
+                [% IF update.state == 'major' %]Major upgrade available: [% update.installed_major | html %] &rarr; [% update.latest_major | html %]
+                [% ELSIF update.state == 'minor' %]Minor update available[% ELSE %]Patch update available[% END %]
+            </p>
+            <p style="color: var(--text-color); margin: 0 0 var(--spacing-small) 0;">
+                Installed <strong>[% update.installed | html %]</strong>, newest stable
+                <strong>[% update.latest | html %]</strong>&nbsp;(<code>[% update.latest_tag | html %]</code>, published [% update.updated | html %]).
+                [% IF update.state == 'major' %]
+                A major jump cannot be rolled back by pulling the old image alone: the database schema is upgraded in place.
+                [% END %]
+            </p>
+            <p style="color: var(--text-muted-color); margin: 0 0 var(--spacing-small) 0; font-size: 0.9em;">
+                Rebuild runs on the Nextcloud host ([% deploy.host | html %]): a <code>mysqldump</code> of the database into
+                <code>[% deploy.datadir | html %]/upgrade-backups/</code> (kept 14&nbsp;days), then
+                <code>docker compose pull app</code> and <code>docker compose up -d --force-recreate app cron</code>.
+                The image entrypoint runs <code>occ upgrade</code> on start. Expect 1&ndash;5 minutes of maintenance
+                mode; sync clients reconnect on their own. It refuses to start unless the data volume is mounted,
+                the volume has 10&nbsp;GB free and the Docker disk has 3&nbsp;GB &mdash; and it stops before recreating
+                anything if the pull fails, so the old container keeps serving.
+            </p>
+            [% IF nc_can_write %]
+            <p style="margin: 0 0 var(--spacing-small) 0;">
+                <button type="button" id="nc-upgrade-btn"
+                        data-csrf="[% nc_upgrade_csrf | html %]"
+                        data-target="[% update.latest | html %]"
+                        style="padding: 6px 14px; font-size: 0.95em; background: [% IF update.state == 'major' %]#d29922[% ELSE %]#1f6feb[% END %]; color: #fff; border: 0; border-radius: 4px; cursor: pointer;">
+                    Rebuild container to [% update.latest | html %]
+                </button>
+                <span id="nc-upgrade-status" style="color: var(--text-muted-color); margin-left: 10px;"></span>
+            </p>
+            <pre id="nc-upgrade-log" style="display: none; max-height: 320px; overflow: auto; font-size: 0.8em; background: rgba(0,0,0,0.35); color: var(--text-color); padding: 8px; border-radius: 4px;"></pre>
+            [% ELSE %]
+            <p style="color: var(--text-muted-color); margin: 0;">Only a CSC administrator can rebuild the container.</p>
+            [% END %]
+        </div>
+        [% ELSIF update.state == 'current' %]
+        <p style="color: var(--success-color);">
+            Up to date: [% update.installed | html %] is the newest stable release
+            [% IF update.latest_tag %](newest numbered tag <code>[% update.latest_tag | html %]</code>, published [% update.updated | html %])[% END %].
+        </p>
         [% ELSE %]
-        <p style="color: var(--error-color);">[% status.error | html %]</p>
+        <p style="color: var(--text-muted-color);">
+            Update check unavailable[% IF update.error %]: [% update.error | html %][% END %].
+            [% IF update.installed %]Installed [% update.installed | html %]; [% END %]the newest release is read from Docker Hub's tag list.
+        </p>
+        [% END %]
+        <p style="color: var(--text-muted-color); font-size: 0.85em; margin-top: 0;">
+            The stack runs the floating tag <code>[% update.tag || deploy.image_tag | html %]</code>[% IF update.stable_updated %], last published [% update.stable_updated | html %][% END %].
+            A plain <code>docker compose pull</code> therefore installs whatever stable is current at that moment &mdash; which is how 34 arrived here unannounced.
+        </p>
         [% END %]
 
         <h2 style="color: var(--text-color);">App password</h2>
@@ -270,3 +363,60 @@
         [% END %]
     </div>
 </div>
+
+[% IF update && (update.state == 'major' || update.state == 'minor' || update.state == 'patch') && nc_can_write %]
+<script>
+/* Rebuild = pull + recreate. The server refuses without a valid CSRF token and an
+   explicit confirm token, so this dialog is the last chance to say no. */
+(function () {
+    var btn = document.getElementById('nc-upgrade-btn');
+    var st  = document.getElementById('nc-upgrade-status');
+    var log = document.getElementById('nc-upgrade-log');
+    if (!btn) { return; }
+
+    function say(text, colour) { st.textContent = text; st.style.color = colour || ''; }
+    function show(text) {
+        log.style.display = 'block';
+        log.textContent += text.replace(/\s+$/, '') + '\n';
+        log.scrollTop = log.scrollHeight;
+    }
+
+    btn.addEventListener('click', function () {
+        var target = btn.getAttribute('data-target');
+        var ok = window.confirm(
+            'Rebuild the Nextcloud container to ' + target + '?\n\n' +
+            'This dumps the database to /mnt/ncdata/upgrade-backups first, then pulls the\n' +
+            'image and recreates app + cron. The site is in maintenance mode for 1-5 minutes.\n\n' +
+            'A major upgrade changes the database schema in place: keeping the old image is\n' +
+            'not a rollback.');
+        if (!ok) { return; }
+
+        btn.disabled = true;
+        btn.style.opacity = '0.6';
+        say('Working: backup, pull, recreate, waiting for status.php...', 'var(--text-muted-color)');
+        var params = new URLSearchParams();
+        params.set('csrf', btn.getAttribute('data-csrf'));
+        params.set('confirm', 'upgrade');
+        fetch('/admin/docker/nextcloud/upgrade', {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+            body: params.toString()
+        }).then(function (r) { return r.json(); }).then(function (d) {
+            show(d.output || '');
+            say(d.message || '', d.success ? 'var(--success-color)' : 'var(--error-color)');
+            if (d.success) {
+                setTimeout(function () { window.location.reload(); }, 2500);
+            } else {
+                btn.disabled = false;
+                btn.style.opacity = '';
+            }
+        }).catch(function (e) {
+            say('Request failed: ' + e.message, 'var(--error-color)');
+            btn.disabled = false;
+            btn.style.opacity = '';
+        });
+    });
+})();
+</script>
+[% END %]

@@ -1435,6 +1435,8 @@ sub _resolve_ssh_target {
         production2 => '192.168.1.127', prod2 => '192.168.1.127', prod_02 => '192.168.1.127',
         db1 => '192.168.1.20', db_01 => '192.168.1.20', db01 => '192.168.1.20',
         db2 => '192.168.1.21', db_02 => '192.168.1.21', db02 => '192.168.1.21',
+        # VM 100, the Nextcloud host (compose stack in /home/ubuntu/nextcloud).
+        nextcloud => '192.168.1.16', cloud => '192.168.1.16', vm100 => '192.168.1.16',
     );
     if ($alias{$target}) {
         $ssh_host = $alias{$target};
