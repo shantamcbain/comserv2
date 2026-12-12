@@ -122,7 +122,8 @@ it only has to be unique per user, not unguessable.
 
 sub new_cycle_id {
     require Digest::SHA;
-    my $seed = join ':', time, ($$ // 0), rand(), (Time::HiRes::time() // time);
+    require Time::HiRes;
+    my $seed = join ':', time, ($$ // 0), rand(), Time::HiRes::time();
     return substr(Digest::SHA::sha1_hex($seed), 0, 32);
 }
 

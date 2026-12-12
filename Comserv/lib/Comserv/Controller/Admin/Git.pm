@@ -1170,9 +1170,10 @@ sub suggest_commit_message :Path('/admin/git/suggest_message') :Args(0) {
         my $draft_secs = int(Time::HiRes::time() - $t_draft + 0.5);
         my $prev = $self->_user_timing($c) || {};
         $self->_save_user_timing($c, {
-            cycle_id => $prev->{cycle_id} || Comserv::Util::CommitGate::new_cycle_id(),
-            msg_secs => ($prev->{msg_secs} || 0) + $draft_secs,
-            at       => time(),
+            %$prev,   # keep cycle_id, attempt and the running cycle totals
+            cycle_id => ($prev->{cycle_id} || Comserv::Util::CommitGate::new_cycle_id()),
+            msg_secs => (($prev->{msg_secs} || 0) + $draft_secs),
+            draft_at => time(),   # NOT 'at': that one is the last attempt's clock
             model    => $used_model,
         });
     }
@@ -2290,35 +2291,33 @@ sub _commit_cycle_record {
         my $info    = Comserv::Util::CommitGate::classes_for($findings);
         my $cycle   = $timing->{cycle_id} || Comserv::Util::CommitGate::new_cycle_id();
         my $ledger  = Comserv::Util::CommitGate::ledger_todo_id($root);
-        my $msg     = $timing->{msg_secs} || 0;
+        my $msg     = int($timing->{msg_secs} || 0);   # this attempt's draft legs
         my $review  = int($cyc->{review_secs} || 0);
         my $commit  = int($cyc->{commit_secs} || 0);
+        my $attempt = int($timing->{attempt} || 0) + 1;
 
-        # Attempt number + the fix round: the gap since the previous attempt of
-        # this cycle, minus the drafting/review/commit time already counted here.
-        my ($attempt, $fix, $rs) = (1, 0, undef);
-        $rs = eval { $c->model('DBEncy')->resultset('CommitGateEvent') };
-        if ($rs) {
-            my $prev = eval {
-                $rs->search({ cycle_id => $cycle }, { order_by => { -desc => 'id' }, rows => 1 })->first;
-            };
-            if ($prev) {
-                $attempt = ($prev->attempt || 1) + 1;
-                my $when = $prev->created_at;
-                if ($when) {
-                    my $epoch = eval {
-                        require DateTime::Format::MySQL;
-                        DateTime::Format::MySQL->parse_datetime("$when")->epoch;
-                    };
-                    if ($epoch) {
-                        my $span = time() - $epoch;
-                        $fix = $span - ($msg + $review + $commit);
-                        $fix = 0 if $fix < 0;
-                        $fix = 7200 if $fix > 7200;   # a "fix round" over 2h is not the gate
-                    }
-                }
-            }
+        # Attempt number and fix round come from the timing file, not from the
+        # event rows: the table may not exist yet (schema-compare Create Table is
+        # a human click), and a blocked cycle still has to be counted correctly.
+        my $fix = 0;
+        if ($attempt > 1 && $timing->{at}) {
+            my $span = time() - int($timing->{at});
+            $fix = $span - ($msg + $review + $commit);
+            $fix = 0 if $fix < 0;
+            $fix = 7200 if $fix > 7200;   # a "fix round" over 2h is not the gate
         }
+
+        # Cycle totals accumulate across attempts. The cost of a commit cycle is
+        # the whole cycle, not the attempt that happened to land it: billing only
+        # the final attempt reported 1 min for a 194 second cycle on the first
+        # real run (2026-12-12, reviewer finding).
+        my $acc = ref $timing->{acc} eq 'HASH' ? $timing->{acc} : {};
+        $acc->{msg_secs}    = int($acc->{msg_secs}    || 0) + $msg;
+        $acc->{review_secs} = int($acc->{review_secs} || 0) + $review;
+        $acc->{commit_secs} = int($acc->{commit_secs} || 0) + $commit;
+        $acc->{fix_secs}    = int($acc->{fix_secs}    || 0) + $fix;
+
+        my $rs = eval { $c->model('DBEncy')->resultset('CommitGateEvent') };
 
         my $now_utc = do {
             require DateTime;
@@ -2345,6 +2344,7 @@ sub _commit_cycle_record {
             findings_json  => (scalar(@$findings)
                 ? JSON->new->canonical->encode($info->{list})
                 : undef),
+            actor          => $user,
         );
         unless ($rec->{ok}) {
             # The table may not exist yet (schema-compare Create Table is a human
@@ -2379,14 +2379,16 @@ sub _commit_cycle_record {
             if (ref $gate eq 'HASH' && length($gate->{message} // '')) {
                 ($subject) = split /\n/, $gate->{message};
             }
-            my $total = $msg + $review + $commit + $fix;
+            my $total = int($acc->{msg_secs} || 0) + int($acc->{review_secs} || 0)
+                      + int($acc->{commit_secs} || 0) + int($acc->{fix_secs} || 0);
             my $mins  = int(($total + 30) / 60);
             $mins = 1 if $mins < 1;
             my $classes = @{ $info->{classes} || [] } ? join(',', @{ $info->{classes} }) : 'none';
             my $summary = sprintf
-                'Commit %s%s. Cycle %d min (draft %ds, review %ds, commit %ds, fix %ds), attempt %d. Findings classes: %s.',
-                $sha, (length $subject ? " \"$subject\"" : ''), $mins,
-                $msg, $review, $commit, $fix, $attempt, $classes;
+                'Commit %s%s. Cycle %d min over %d attempt(s) (draft %ds, review %ds, commit %ds, fix %ds). Findings classes: %s.',
+                $sha, (length $subject ? " \"$subject\"" : ''), $mins, $attempt,
+                int($acc->{msg_secs} || 0), int($acc->{review_secs} || 0),
+                int($acc->{commit_secs} || 0), int($acc->{fix_secs} || 0), $classes;
             $log = eval {
                 Comserv::Util::TodoLog->log_measured_work($c,
                     record_id => $ledger,
@@ -2400,12 +2402,29 @@ sub _commit_cycle_record {
                 $self->logging->log_with_details($c, 'warning', __FILE__, __LINE__,
                     '_commit_cycle_record', 'measured work log failed: ' . ($@ || 'unknown'));
             }
+            elsif (ref $rec eq 'HASH' && $rec->{ok} && $rs) {
+                # Link the two halves of the record: without this the event row
+                # keeps log_id NULL and fix_report cannot append the fixer's
+                # account to the work log (reviewer finding, 2026-12-12).
+                my $linked = eval { $rs->find($rec->{id})->update({ log_id => $log->{log_id} }); 1 };
+                if (!$linked) {
+                    $self->logging->log_with_details($c, 'warning', __FILE__, __LINE__,
+                        '_commit_cycle_record', "event $rec->{id} not linked to log $log->{log_id}: $@");
+                }
+            }
             $self->_save_user_timing($c, undef);   # cycle complete: next draft starts a new one
         }
         else {
-            # Keep the cycle id for the next attempt, but do not carry the draft
-            # seconds forward: this attempt's row already accounts for them.
-            $self->_save_user_timing($c, { cycle_id => $cycle, msg_secs => 0, at => time() });
+            # Keep the cycle id and the running totals for the next attempt; only
+            # the per-attempt draft seconds reset, because the next attempt's row
+            # records its own draft against the accumulated cycle total.
+            $self->_save_user_timing($c, {
+                cycle_id => $cycle,
+                attempt  => $attempt,
+                acc      => $acc,
+                msg_secs => 0,
+                at       => time(),
+            });
         }
 
         { attempt => $attempt, cycle_id => $cycle, log_id => ($log ? $log->{log_id} : undef) };
