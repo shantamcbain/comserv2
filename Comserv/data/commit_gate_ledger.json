@@ -1,0 +1,5 @@
+{
+  "_note": "Where a commit cycle bills its measured minutes and appends classified reviewer findings. Read by Comserv::Util::CommitGate->ledger_todo_id (Admin::Git cycle record) and by the weekly skill cron. Change the id, not the code.",
+  "todo_record_id": 3018,
+  "project_code": "AISYSTEM"
+}
