@@ -97,6 +97,7 @@
 
 <!-- Core utilities & common functionality (early load) -->
 <script src="/static/js/common/ui.js?v=[% cv %]" defer></script>
+<script src="/static/js/common/scroll-memory.js?v=[% cv %]" defer></script>
 <script src="/static/js/common/form-filler.js?v=[% cv %]" defer></script>
 <script src="/static/js/common/tab-targets.js?v=[% cv %]" defer></script>
 <script src="/static/js/ai-common.js?v=[% cv %]" defer></script>
