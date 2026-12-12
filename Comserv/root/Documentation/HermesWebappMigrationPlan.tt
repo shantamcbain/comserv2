@@ -4,8 +4,8 @@
    roles = "admin,developer"
    TemplateType = "Documentation"
    category = "infrastructure"
-   page_version = "1.04"
-   last_updated = "Thu Dec 10 2026"
+   page_version = "1.05"
+   last_updated = "Sat Dec 12 2026"
    site_specific = "false"
    project_id = "320"
    project_code = "HERMES-WEB"
@@ -487,6 +487,49 @@ hermes webapp password --username shanta  # same, keeps/sets the username explic
             <code>webapp.public_url</code> is stale and must be updated with the same
             <code>config set</code> + <code>gateway restart</code>. Treat the value as configuration, not as a
             constant.</p>
+
+            <h4 id="step2-screen" class="doc-h3">The Agent Screen pane needs a secure context (2026-12-12)</h4>
+            <p class="doc-body">The bot-screen / Agent Screen pane refuses to attach when the page is not a
+            <strong>browser secure context</strong>: it hashes the viewer id with <code>crypto.subtle</code>,
+            which the browser only exposes on <code>https://</code> or on loopback
+            (<code>127.0.0.1</code> / <code>localhost</code>). So <code>http://workstation.local:9120</code>,
+            <code>http://192.168.1.199:9120</code> and the ZeroTier address all fail the same way, with
+            &ldquo;Bot screens need a secure connection&rdquo;, even though the rest of the Webapp works fine.
+            <strong>This is not a Hermes setting</strong> &mdash; no <code>webapp.*</code> key turns the check off,
+            and <code>webapp.public_url</code> is irrelevant to it: the browser judges the origin it actually
+            loaded.</p>
+            <ul class="doc-body">
+                <li><strong>Fix A &mdash; browse loopback.</strong> Open the Webapp at
+                    <code>http://127.0.0.1:9120</code>. On this host that is the same gateway, and loopback is a
+                    secure context. The Git dashboard's Hermes button keeps loopback <em>only when the page it was
+                    clicked from is itself loopback</em> &mdash; from any other host a hard-coded
+                    <code>127.0.0.1</code> would point at the viewer's own machine and open a dead tab, so it uses
+                    the page's own scheme and host on the Hermes port instead
+                    (<code>root/static/js/git-dashboard.js</code>). Reaching <code>https://</code> that way keeps
+                    the secure context; plain HTTP there needs Fix B or Fix C.</li>
+                <li><strong>Fix B &mdash; serve TLS.</strong> Put a TLS front on 9120 (the Comserv dev certificate
+                    already carries <code>workstation.local</code>, <code>192.168.1.199</code> and
+                    <code>127.0.0.1</code> as SANs) and move the gateway to 9121. That is the
+                    <code>hermes-webapp-tls.service</code> topology; it needs a gateway restart, so it is the
+                    heavier option.</li>
+                <li><strong>Fix C &mdash; let the browser trust the origin.</strong> Firefox's
+                    <code>dom.securecontext.allowlist</code> in <code>user.js</code> marks named origins as secure
+                    contexts. This host's default profile now carries
+                    <code>http://workstation.local:9120</code> and <code>http://192.168.1.199:9120</code> in that
+                    list, so the existing HTTP URL works after a Firefox restart. Per-browser, per-profile, and it
+                    also enables the microphone on HTTP for the same origins.
+                    <strong>Understand what that costs:</strong> an allowlisted origin is not merely allowed to
+                    ask for a microphone &mdash; the browser treats it as trustworthy, so the whole secure-context
+                    API surface (<code>crypto.subtle</code>, service workers, <code>getUserMedia</code>, clipboard,
+                    storage partitioning opt-outs) is unlocked for whatever that origin serves, over plain HTTP that
+                    anyone on the path can read and inject into. Keep the list to the specific dev origins you
+                    actually browse, prefer Fix B (real TLS) for anything beyond this host, and drop the allowlist
+                    entries once TLS is in place.</li>
+            </ul>
+            <p class="doc-body"><strong>What does not work:</strong> prefixing <code>https://</code> to a port with
+            no TLS listener (the pane simply fails to connect), and expecting Hermes to change the launch address.
+            The launch URL comes from the caller (the Git dashboard button, the desktop app, or whatever you type),
+            not from a Webapp setting.</p>
 
             <div class="doc-codebox">
 <pre><code># empty: each browser origin is accepted when it posts back to itself

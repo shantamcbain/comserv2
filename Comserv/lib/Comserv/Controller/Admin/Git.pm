@@ -1278,6 +1278,11 @@ sub index :Path('/admin/git') :Args(0) {
         # tab's "Branch Servers" panel shows, so the two can never drift.
         worktree_list   => $self->git_service->build_worktree_list,
         update_all_csrf => $self->_update_all_csrf_token($c),
+        # Same idea for the merge card: a per-session token rendered onto the
+        # merge buttons and verified by POST /admin/git/merge. The planning
+        # page's attention panel reads the same session key (Planning.pm
+        # _merge_csrf_token), so both entry points share one token.
+        merge_csrf      => $self->_merge_csrf_token($c),
         # One-shot: the previous "Update all from main" result, rendered server-side
         # so the card works as a plain form POST (no JS required).
         update_all_result => delete $c->session->{git_update_all_result},
@@ -2907,6 +2912,39 @@ aborted; no branch or port is special-cased). Returns JSON { success, rows, summ
 
 =cut
 
+=head2 _merge_csrf_token / _merge_csrf_ok
+
+Per-session CSRF token for POST /admin/git/merge, on the same pattern as
+_update_all_csrf_token. Rendered into the Git dashboard's Merge card buttons
+and into the planning page's attention panel (Planning.pm issues the identical
+session key), echoed back as the C<csrf> param. Without it a one-click merge is
+reachable by a cross-site form POST from any page the admin happens to visit.
+
+=cut
+
+sub _merge_csrf_token {
+    my ($self, $c) = @_;
+    my $t = $c->session->{git_merge_csrf};
+    unless ($t) {
+        require Digest::SHA;
+        my $rand = '';
+        if (open(my $fh, '<:raw', '/dev/urandom')) { read($fh, $rand, 32); close $fh }
+        $t = Digest::SHA::sha256_hex($rand . time . $$ . rand());
+        $c->session->{git_merge_csrf} = $t;
+    }
+    return $t;
+}
+
+sub _merge_csrf_ok {
+    my ($self, $c) = @_;
+    my $want = $c->session->{git_merge_csrf};
+    my $got  = $c->req->params->{csrf};
+    return 0 unless defined $want && length $want && defined $got && length($got) == length($want);
+    my $diff = 0;
+    $diff |= ord(substr($want, $_, 1)) ^ ord(substr($got, $_, 1)) for 0 .. length($want) - 1;
+    return $diff == 0 ? 1 : 0;
+}
+
 sub _update_all_csrf_token {
     my ($self, $c) = @_;
     my $t = $c->session->{git_update_all_csrf};
@@ -3143,6 +3181,21 @@ sub merge :Path('/admin/git/merge') :Args(0) {
 
     my $source = $c->req->param('source') // '';
     my $target = $c->req->param('target') // '';
+
+    # CSRF: a merge button is one click and it mutates a checkout. The admin
+    # session alone does not prove the request came from our own page (a
+    # cross-site form POST carries the cookie too), so require the per-session
+    # token rendered onto the button. A stale page gets a readable reason.
+    unless ($self->_merge_csrf_ok($c)) {
+        $c->response->status(403);
+        $c->response->body(encode_json({
+            success => 0,
+            error   => 'Merge token missing or expired - reload the page and click Merge again.',
+        }));
+        $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__, 'git_merge',
+            'merge: CSRF token missing or wrong');
+        return;
+    }
 
     unless ($source && $target) {
         $c->response->body(encode_json({ success => 0, error => 'Both source and target are required.' }));

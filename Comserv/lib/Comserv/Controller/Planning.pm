@@ -30,6 +30,29 @@ has 'logging' => (
     default => sub { Comserv::Util::Logging->instance },
 );
 
+=head2 _merge_csrf_token
+
+Per-session token for the attention panel's merge buttons. Admin::Git issues the
+same token from the SAME session key (C<git_merge_csrf>) and verifies it on
+POST /admin/git/merge, so one page-level token covers both entry points. A token,
+not just the admin session, because a cross-site form POST carries the session
+cookie too.
+
+=cut
+
+sub _merge_csrf_token {
+    my ($self, $c) = @_;
+    my $t = $c->session->{git_merge_csrf};
+    unless ($t) {
+        require Digest::SHA;
+        my $rand = '';
+        if (open(my $fh, '<:raw', '/dev/urandom')) { read($fh, $rand, 32); close $fh }
+        $t = Digest::SHA::sha256_hex($rand . time . $$ . rand());
+        $c->session->{git_merge_csrf} = $t;
+    }
+    return $t;
+}
+
 =head2 daily
 
 Main planning dashboard (formerly Documentation::daily_plan).
@@ -1021,6 +1044,10 @@ sub daily :Path('/planning/daily') :Args {
             branch_attention  => $ao->branch_attention($c),
             project_attention => $ao->project_attention($c),
             stale_review      => $ao->stale_review_queue($c),
+            # CSRF token for the panel's merge buttons. Identical session key as
+            # Admin::Git (_merge_csrf_token), which verifies it on
+            # POST /admin/git/merge — the panel posts to the same action.
+            merge_csrf        => $self->_merge_csrf_token($c),
         };
         # Counts for the panel header.
         my $b_attn = scalar grep { $_->{needs_attention} } @{ $attention_order->{branch_attention} // [] };

@@ -6,8 +6,8 @@
    category = "git,ai-systems,security,development-plan"
    project_id   = "238"
    project_code = "GITWT-NEW"
-   page_version = "0.5"
-   last_updated = "Tue Nov 04 2026"
+   page_version = "0.6"
+   last_updated = "Sat Dec 12 2026"
    site_specific = "false"
 %]
 
@@ -307,6 +307,41 @@
         </div>
     </div>
 
+    <!-- 3.8 PLANNING ATTENTION PANEL -->
+    <div class="row">
+        <div class="col-100">
+            <h3 id="planning-attention" class="doc-h3">3.8 Planning page &mdash; update-from-main / merge-to-main buttons (BUILT 2026-12-12)</h3>
+            <p class="doc-body">The planning page's <strong>Branches needing attention</strong> panel
+            (<code>root/admin/planning/_attention_panel.tt</code>, fed by <code>attention.branch_attention</code>)
+            now carries the same two merge actions the Git dashboard offers, so a developer does not have to leave
+            the planning page to bring a branch up to date.</p>
+            <ul class="doc-body">
+                <li><strong>Update from main</strong> &mdash; rendered only when
+                    <code>b.exists &amp;&amp; b.behind_main &gt; 0</code>; posts <code>source=main</code>,
+                    <code>target=&lt;branch&gt;</code>.</li>
+                <li><strong>Merge to main</strong> &mdash; rendered only when
+                    <code>b.exists &amp;&amp; b.ahead_main &gt; 0</code> (same existence gate as Update from main: a
+                    branch whose checkout is gone must not offer a merge); posts
+                    <code>source=&lt;branch&gt;</code>, <code>target=main</code>.</li>
+                <li><strong>One implementation.</strong> Both buttons POST to the existing
+                    <code>/admin/git/merge</code> with <code>source</code>, <code>target</code> and the session
+                    <code>csrf</code> token (<code>root/static/js/planning/branch-sync.js</code>,
+                    <code>[data-attention-merge]</code>), so the admin gate, the CSRF check, the dirty-tree
+                    preflight, the <code>MERGE_HEAD</code> refusal and the branch&rarr;main test gate are the Git
+                    dashboard's own. The panel reads its token from
+                    <code>Planning::_merge_csrf_token</code>, the same session key
+                    (<code>git_merge_csrf</code>) <code>Admin::Git</code> issues and verifies, so one token covers
+                    both entry points. The script stays read-only for the Branch Servers grid and does not
+                    re-implement <code>runMerge</code>, because that helper merges the checkout it is running on
+                    rather than the branch named in the row.</li>
+                <li><strong>Evidence:</strong> <code>node --check</code> on the JS, the served file returns 200 with
+                    three <code>data-attention-merge</code> matches, and the buttons render only for branches that
+                    are actually behind/ahead. No live merge was executed for this proof.</li>
+            </ul>
+            <p class="doc-backtop"><a href="#toc" class="doc-link">↑ Back to Top</a></p>
+        </div>
+    </div>
+
     <!-- 4. SAFETY -->
     <div class="row">
         <div class="col-100">
@@ -365,7 +400,9 @@
             <a href="/Documentation/changelog/2026-08-15-git-diff-viewer-shared-widget" class="doc-link">2026-08-15 — shared diff widget built (git-diff-viewer.js)</a>
             for the implementation record (files changed, how both surfaces now route through one renderer). The
             original decision record is at
-            <a href="/Documentation/changelog/2026-08-13-git-merge-plan-shared-diff-view" class="doc-link">2026-08-13 — shared diff view + mandatory human approve</a>.</p>
+            <a href="/Documentation/changelog/2026-08-13-git-merge-plan-shared-diff-view" class="doc-link">2026-08-13 — shared diff view + mandatory human approve</a>.
+            The planning-page merge buttons and the loopback Hermes launch are recorded in
+            <a href="/Documentation/changelog/2026-12-12-hermes-screen-and-planning-merge" class="doc-link">2026-12-12 — Agent Screen secure context, loopback Hermes button, planning-page merge buttons</a>.</p>
             <p class="doc-backtop"><a href="#toc" class="doc-link">↑ Back to Top</a></p>
         </div>
     </div>

@@ -1665,6 +1665,24 @@
     color: var(--text-color);
     border-color: var(--border-color, #ccc);
 }
+button.attention-action {
+    cursor: pointer;
+    font: inherit;
+    line-height: 1.2;
+}
+button.attention-action:disabled {
+    opacity: 0.55;
+    cursor: wait;
+}
+.attention-merge-status {
+    flex: 1 1 100%;
+    margin: 0;
+    font-size: var(--font-size-small, 0.85rem);
+    white-space: pre-wrap;
+    color: var(--text-color);
+}
+.attention-merge-status.is-err { color: var(--danger-color, #c0392b); }
+.attention-merge-status.is-ok { color: var(--success-color, #1e7a3a); }
 .attention-empty,
 .attention-error {
     padding: 10px;

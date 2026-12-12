@@ -610,12 +610,14 @@
                     <div class="git-actions">
                         <button type="button" class="admin-btn admin-btn-sm admin-btn-primary"
                                 data-git-merge="1" data-merge-direction="main-to-branch"
-                                data-merge-url="[% c.uri_for('/admin/git/merge') %]">
+                                data-merge-url="[% c.uri_for('/admin/git/merge') | html %]"
+                                data-csrf="[% merge_csrf | html %]">
                             <i class="fas fa-arrow-down"></i> Merge main &rarr; this branch
                         </button>
                         <button type="button" class="admin-btn admin-btn-sm admin-btn-primary"
                                 data-git-merge="1" data-merge-direction="branch-to-main"
-                                data-merge-url="[% c.uri_for('/admin/git/merge') %]">
+                                data-merge-url="[% c.uri_for('/admin/git/merge') | html %]"
+                                data-csrf="[% merge_csrf | html %]">
                             <i class="fas fa-arrow-up"></i> Merge this branch &rarr; main
                         </button>
                         <button type="button" class="admin-btn admin-btn-sm admin-btn-danger"

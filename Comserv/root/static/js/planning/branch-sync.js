@@ -6,7 +6,8 @@
  * had moved relative to main meant leaving the page and coming back. Now:
  *   - on load it fills every [data-branch-sync="<port>"] cell once, and
  *   - [data-branch-sync-refresh] re-reads /planning/branch_sync in place.
- * Read-only: no merge, no checkout, no write of any kind.
+ * Read-only for the Branch Servers grid. Needs-attention rows are separate:
+ * their buttons POST source and target to /admin/git/merge, the git page action.
  */
 (function () {
     'use strict';
@@ -89,5 +90,101 @@
             });
         }
         refresh();   // fill on load; the button re-runs the same path
+    });
+
+    // Planning "Branches needing attention" rows. Same POST body as
+    // git-dashboard.js runMerge (source, target → /admin/git/merge). Does not
+    // reuse that function: on a worktree it ignores the chosen branch and
+    // always merges the checkout you are on, which is wrong for this list.
+    function mergeFailText(res) {
+        var parts = [];
+        if (res.error) parts.push(String(res.error));
+        if (res.fix_hint && (!res.error || String(res.error).indexOf(res.fix_hint) < 0)) {
+            parts.push('What to do: ' + res.fix_hint);
+        }
+        if (res.uncommitted_files && res.uncommitted_files.length) {
+            parts.push('Uncommitted files:\n  - ' + res.uncommitted_files.slice(0, 20).join('\n  - '));
+        }
+        if (res.conflict_files && res.conflict_files.length) {
+            parts.push('Conflict files:\n  - ' + res.conflict_files.join('\n  - '));
+        }
+        if (res.checkout_path) {
+            parts.push('Checkout: ' + res.checkout_path
+                + (res.target_branch ? ' (branch ' + res.target_branch + ')' : ''));
+        }
+        if (res.output && String(res.output).replace(/\s/g, '').length) {
+            parts.push(String(res.output));
+        }
+        return parts.join('\n\n') || 'merge failed';
+    }
+
+    function setMergeStatus(el, kind, text) {
+        if (!el) return;
+        el.hidden = false;
+        el.classList.remove('is-ok', 'is-err');
+        if (kind) el.classList.add(kind);
+        el.textContent = text;
+    }
+
+    ready(function () {
+        if (!document.querySelector('[data-attention-merge]')) return;
+        document.addEventListener('click', function (ev) {
+            var btn = ev.target && ev.target.closest
+                ? ev.target.closest('[data-attention-merge]') : null;
+            if (!btn || btn.disabled) return;
+
+            var source = btn.getAttribute('data-merge-source') || '';
+            var target = btn.getAttribute('data-merge-target') || '';
+            var url = btn.getAttribute('data-merge-url') || '';
+            if (!source || !target || source === target || !url) return;
+
+            var prompt = source === 'main'
+                ? 'Merge main into ' + target + '?\n\nSame action as the git page. The branch worktree must be clean.'
+                : 'Merge ' + source + ' into main?\n\nSame action as the git page, including the test gate.';
+            if (!window.confirm(prompt)) return;
+
+            var row = btn.closest('.attention-item');
+            var status = row ? row.querySelector('.attention-merge-status') : null;
+            var buttons = row ? row.querySelectorAll('[data-attention-merge]') : [btn];
+            for (var i = 0; i < buttons.length; i++) buttons[i].disabled = true;
+            setMergeStatus(status, '', 'Working…');
+
+            var body = new URLSearchParams();
+            body.set('source', source);
+            body.set('target', target);
+            // Per-session page token; /admin/git/merge refuses a POST without it.
+            var csrf = btn.getAttribute('data-merge-csrf') || '';
+            if (csrf) { body.set('csrf', csrf); }
+
+            fetch(url, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+                body: body.toString(),
+                credentials: 'same-origin'
+            }).then(function (r) {
+                var ct = r.headers.get('content-type') || '';
+                if (!r.ok || ct.indexOf('json') < 0) {
+                    return r.text().then(function (txt) {
+                        var why = 'Merge request returned a non-JSON response (HTTP ' + r.status + ').';
+                        if (r.status === 403) why = 'Administrator access required to merge.';
+                        else if (txt && txt.length) why += ' ' + txt.slice(0, 400);
+                        throw new Error(why);
+                    });
+                }
+                return r.json();
+            }).then(function (res) {
+                for (var i = 0; i < buttons.length; i++) buttons[i].disabled = false;
+                if (res && res.success) {
+                    setMergeStatus(status, 'is-ok',
+                        'Merged ' + (res.direction || (source + ' -> ' + target))
+                        + '. Refresh the page to update the counts.');
+                    return;
+                }
+                setMergeStatus(status, 'is-err', mergeFailText(res || {}));
+            }).catch(function (err) {
+                for (var i = 0; i < buttons.length; i++) buttons[i].disabled = false;
+                setMergeStatus(status, 'is-err', (err && err.message) ? err.message : 'merge failed');
+            });
+        });
     });
 })();

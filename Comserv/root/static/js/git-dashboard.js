@@ -448,8 +448,24 @@
                 var hermesBranch = el.getAttribute('data-hermes-branch');
                 if (hermesBranch) {
                     var sessionId = 'local-' + hermesSha256Hex('comserv-worktree:' + hermesBranch);
-                    var hermesUrl = 'http://' + window.location.hostname
-                        + ':9120/#/' + sessionId;
+                    // Origin choice matters twice: the Agent Screen pane needs a
+                    // secure context (crypto.subtle exists on https:// or on
+                    // loopback only), but a hard-coded 127.0.0.1 points at the
+                    // VIEWER's machine for anyone browsing from another host, so
+                    // the tab would open a dead page. Keep loopback when the page
+                    // itself is loopback (plain HTTP still counts there); otherwise
+                    // use the page's own scheme+host on the Hermes port: https
+                    // keeps the secure context, plain HTTP needs the origin in
+                    // dom.securecontext.allowlist (see
+                    // Documentation/HermesWebappMigrationPlan).
+                    var hermesPort = el.getAttribute('data-hermes-port') || '9120';
+                    var pageHost = window.location.hostname;
+                    var isV6Loop = (pageHost === '::1');
+                    var isLoopback = (pageHost === '127.0.0.1' || pageHost === 'localhost' || isV6Loop);
+                    var hostPart = isV6Loop ? '[::1]' : pageHost;
+                    var hermesOrigin = (isLoopback ? 'http://' : window.location.protocol + '//')
+                        + hostPart + ':' + hermesPort;
+                    var hermesUrl = hermesOrigin + '/#/' + sessionId;
                     var tab = window.open(hermesUrl, 'hermes-' + hermesBranch);
                     if (!tab) {
                         window.alert('The browser blocked the Hermes tab for ' + hermesBranch + '.');
@@ -634,6 +650,9 @@
             var body = new URLSearchParams();
             body.set('source', source);
             body.set('target', target);
+            // Per-session page token; /admin/git/merge refuses a POST without it.
+            var mergeCsrf = btn.getAttribute('data-csrf') || '';
+            if (mergeCsrf) { body.set('csrf', mergeCsrf); }
             if (targetSelect) { body.set('target_host', targetSelect.value); }
 
             fetch(btn.getAttribute('data-merge-url'), {
