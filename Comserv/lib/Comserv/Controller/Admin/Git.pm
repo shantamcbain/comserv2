@@ -431,6 +431,10 @@ sub dashboard_action :Path('/admin/git/action') :Args(0) {
     elsif ($op eq 'commit') {
         my $message = $c->req->param('message') || '';
         $message =~ s/^\s+|\s+$//g;
+        # Cycle clock (todo 3018): this request pays for the reviewer call and the
+        # commit itself. The draft cost was stamped by suggest_commit_message.
+        require Time::HiRes;
+        my $cyc = { t0 => Time::HiRes::time(), review_secs => 0, commit_secs => 0 };
         if (!length $message) {
             $msg = 'Commit message is required.';
         }
@@ -555,13 +559,26 @@ sub dashboard_action :Path('/admin/git/action') :Args(0) {
             }
 
             # 2026-10-15: reviewer gate before the commit goes through.
+            my $t_review = Time::HiRes::time();
             my $g = $self->_dashboard_commit_gate($c, $message);
-            unless ($g->{proceed}) { $msg = $g->{msg}; $c->flash->{commit_message_keep} = $message; goto COMMIT_DONE; }
+            $cyc->{review_secs} = Time::HiRes::time() - $t_review;
+            unless ($g->{proceed}) {
+                $msg = $g->{msg};
+                $c->flash->{commit_message_keep} = $message;
+                # Blocked by the reviewer: this is the attempt that should have
+                # been billed and was not (todo 3018).
+                $self->_commit_cycle_record($c, $cyc, { blocked => 1, reason => $g->{msg} });
+                goto COMMIT_DONE;
+            }
 
+            my $t_commit = Time::HiRes::time();
             my ($out, $code) = $self->_git_list($c, 'commit', '-m', $message);
+            $cyc->{commit_secs} = Time::HiRes::time() - $t_commit;
             $ok = ($code == 0);
             $msg = $ok ? "Committed staged changes." : "Commit failed: $out";
             $msg .= ' ' . $g->{note} if $ok && $g->{note};
+            # Record BEFORE the gate is cleared: the event carries the findings.
+            $self->_commit_cycle_record($c, $cyc, { ok => $ok, out => $out, note => $g->{note} });
             $self->_save_user_gate($c, undef) if $ok;
         }
         COMMIT_DONE:
@@ -971,6 +988,9 @@ sub suggest_commit_message :Path('/admin/git/suggest_message') :Args(0) {
     my ($self, $c) = @_;
 
     $c->response->content_type('application/json');
+    # Cycle clock (todo 3018): drafting the message is one leg of the commit cost.
+    require Time::HiRes;
+    my $t_draft = Time::HiRes::time();
     return unless $self->admin_auth->require_admin_access($c, 'git_suggest_message');
 
     unless ($c->req->method eq 'POST') {
@@ -1140,6 +1160,21 @@ sub suggest_commit_message :Path('/admin/git/suggest_message') :Args(0) {
             $reason = $reason || 'invalid commit message';
             $notice = "AI draft was rejected ($reason); a template message was used. Edit before committing.";
         }
+    }
+
+    # Stamp the draft leg of the commit cycle (todo 3018). The cycle id survives
+    # a blocked review so the fix round and the second draft bill to the same
+    # cycle; it is cleared only when a commit succeeds (_commit_cycle_record).
+    {
+        require Comserv::Util::CommitGate;
+        my $draft_secs = int(Time::HiRes::time() - $t_draft + 0.5);
+        my $prev = $self->_user_timing($c) || {};
+        $self->_save_user_timing($c, {
+            cycle_id => $prev->{cycle_id} || Comserv::Util::CommitGate::new_cycle_id(),
+            msg_secs => ($prev->{msg_secs} || 0) + $draft_secs,
+            at       => time(),
+            model    => $used_model,
+        });
     }
 
     $self->logging->log_with_details($c, 'info', __FILE__, __LINE__, 'suggest_commit_message',
@@ -2175,6 +2210,214 @@ sub _save_user_gate {
     else { delete $all->{ $self->_gate_user($c) } }
     $self->_write_gates($c, $all);
 }
+
+# ---------------------------------------------------------------------------
+# Commit-cycle timing (todo 3018).
+#
+# The cycle costs real time in two requests: suggest_commit_message drafts the
+# message with an AI, and op=commit runs the reviewer and then git. Both stamp
+# their own elapsed seconds here so the work log bills what actually happened.
+# Until this existed the agent estimated afterwards: a ~40 minute blocked cycle
+# was recorded as 1 minute, which is exactly the number this removes.
+#
+# Kept in its own file, not in ai_commit_gate.json: the gate file drives whether
+# a commit proceeds, and a timing hash in there would look like a pending review.
+# ---------------------------------------------------------------------------
+sub _timing_path {
+    my ($self, $c) = @_;
+    return $self->_app_root($c) . '/data/commit_gate_timing.json';
+}
+
+sub _read_timing {
+    my ($self, $c) = @_;
+    my $f = $self->_timing_path($c);
+    open my $fh, '<', $f or return {};
+    local $/;
+    my $d = eval { JSON->new->decode(scalar <$fh>) };
+    close $fh;
+    return ref $d eq 'HASH' ? $d : {};
+}
+
+sub _write_timing {
+    my ($self, $c, $all) = @_;
+    my $f = $self->_timing_path($c);
+    if (open my $fh, '>', "$f.tmp") {
+        print $fh JSON->new->canonical->encode($all);
+        close $fh;
+        rename "$f.tmp", $f or $self->logging->log_with_details($c, 'error', __FILE__, __LINE__,
+            '_write_timing', "rename failed: $!");
+    }
+}
+
+sub _user_timing {
+    my ($self, $c) = @_;
+    return $self->_read_timing($c)->{ $self->_gate_user($c) };
+}
+
+sub _save_user_timing {
+    my ($self, $c, $t) = @_;
+    my $all = $self->_read_timing($c);
+    if (defined $t) { $all->{ $self->_gate_user($c) } = $t }
+    else { delete $all->{ $self->_gate_user($c) } }
+    $self->_write_timing($c, $all);
+}
+
+=head2 _commit_cycle_record
+
+Record one commit ATTEMPT (blocked or resolved) as a commit_gate_event row, append
+the classified findings to the ledger todo, and on success write a measured work
+log row for the whole cycle.
+
+$cyc is { review_secs, commit_secs }; $out is { blocked => 1 } or { ok => 0|1 }.
+
+Never throws: telemetry must not be able to stop a commit or turn a clean commit
+into an error-audit todo.
+
+=cut
+
+sub _commit_cycle_record {
+    my ($self, $c, $cyc, $out) = @_;
+    my $recorded = eval {
+        require Comserv::Util::CommitGate;
+        require Time::HiRes;
+
+        my $root    = $self->_app_root($c);
+        my $user    = $self->_gate_user($c);
+        my $timing  = $self->_user_timing($c) || {};
+        my $gate    = $self->_user_gate($c) || {};
+        my $rv      = ($gate->{review} || {})->{review} || {};
+        my $findings = ref $rv->{findings} eq 'ARRAY' ? $rv->{findings} : [];
+        my $info    = Comserv::Util::CommitGate::classes_for($findings);
+        my $cycle   = $timing->{cycle_id} || Comserv::Util::CommitGate::new_cycle_id();
+        my $ledger  = Comserv::Util::CommitGate::ledger_todo_id($root);
+        my $msg     = $timing->{msg_secs} || 0;
+        my $review  = int($cyc->{review_secs} || 0);
+        my $commit  = int($cyc->{commit_secs} || 0);
+
+        # Attempt number + the fix round: the gap since the previous attempt of
+        # this cycle, minus the drafting/review/commit time already counted here.
+        my ($attempt, $fix, $rs) = (1, 0, undef);
+        $rs = eval { $c->model('DBEncy')->resultset('CommitGateEvent') };
+        if ($rs) {
+            my $prev = eval {
+                $rs->search({ cycle_id => $cycle }, { order_by => { -desc => 'id' }, rows => 1 })->first;
+            };
+            if ($prev) {
+                $attempt = ($prev->attempt || 1) + 1;
+                my $when = $prev->created_at;
+                if ($when) {
+                    my $epoch = eval {
+                        require DateTime::Format::MySQL;
+                        DateTime::Format::MySQL->parse_datetime("$when")->epoch;
+                    };
+                    if ($epoch) {
+                        my $span = time() - $epoch;
+                        $fix = $span - ($msg + $review + $commit);
+                        $fix = 0 if $fix < 0;
+                        $fix = 7200 if $fix > 7200;   # a "fix round" over 2h is not the gate
+                    }
+                }
+            }
+        }
+
+        my $now_utc = do {
+            require DateTime;
+            DateTime->now(time_zone => 'UTC')->strftime('%Y-%m-%d %H:%M:%S');
+        };
+        my $rec = Comserv::Util::CommitGate::record($c,
+            cycle_id       => $cycle,
+            attempt        => $attempt,
+            created_at     => $now_utc,
+            sitename       => ($c->stash->{sitename} || $c->session->{sitename} || ''),
+            username       => $user,
+            branch         => ($self->get_current_branch($c) // ''),
+            checkout       => ($self->git_service->repo_path($c) // ''),
+            todo_record_id => $ledger,
+            msg_secs       => $msg,
+            review_secs    => $review,
+            commit_secs    => $commit,
+            fix_secs       => $fix,
+            blocked        => ($out->{blocked} ? 1 : 0),
+            resolved       => ($out->{ok} ? 1 : 0),
+            finding_count  => scalar @$findings,
+            worst_severity => $info->{worst},
+            classes        => $info->{classes},
+            findings_json  => (scalar(@$findings)
+                ? JSON->new->canonical->encode($info->{list})
+                : undef),
+        );
+        unless ($rec->{ok}) {
+            # The table may not exist yet (schema-compare Create Table is a human
+            # click). Warn once per attempt, keep committing.
+            $self->logging->log_with_details($c, 'warning', __FILE__, __LINE__,
+                '_commit_cycle_record', 'event not recorded: ' . ($rec->{error} // 'unknown'));
+        }
+
+        # Ledger: one line per finding on a blocked attempt, so the recurring
+        # classes are countable without anyone copy-pasting the gate output.
+        if ($out->{blocked} && @{ $info->{list} || [] }) {
+            my $day = substr($now_utc, 0, 10);
+            my $mins = int((($msg + $review + $commit + $fix) + 30) / 60);
+            my @lines = map {
+                sprintf '%s | %s | %s | %s%s | %d min | auto (cycle %s)',
+                    $day, $_->{severity}, $_->{class}, $_->{file},
+                    (length $_->{line} ? ':' . $_->{line} : ''), $mins, substr($cycle, 0, 8)
+            } @{ $info->{list} };
+            Comserv::Util::CommitGate::append_ledger($c, $ledger, \@lines);
+        }
+
+        # Success: bill the measured minutes to the ledger todo as its own
+        # completed row. It must NOT close the agent's open log (the agent is
+        # usually mid-session on that same todo) - hence log_measured_work.
+        my $log;
+        if ($out->{ok}) {
+            require Comserv::Util::TodoLog;
+            my ($sha) = $self->_git_list($c, 'rev-parse', '--short', 'HEAD');
+            $sha = '' unless defined $sha;
+            $sha =~ s/\s+\z//;
+            my $subject = '';
+            if (ref $gate eq 'HASH' && length($gate->{message} // '')) {
+                ($subject) = split /\n/, $gate->{message};
+            }
+            my $total = $msg + $review + $commit + $fix;
+            my $mins  = int(($total + 30) / 60);
+            $mins = 1 if $mins < 1;
+            my $classes = @{ $info->{classes} || [] } ? join(',', @{ $info->{classes} }) : 'none';
+            my $summary = sprintf
+                'Commit %s%s. Cycle %d min (draft %ds, review %ds, commit %ds, fix %ds), attempt %d. Findings classes: %s.',
+                $sha, (length $subject ? " \"$subject\"" : ''), $mins,
+                $msg, $review, $commit, $fix, $attempt, $classes;
+            $log = eval {
+                Comserv::Util::TodoLog->log_measured_work($c,
+                    record_id => $ledger,
+                    username  => $user,
+                    minutes   => $mins,
+                    abstract  => 'Commit cycle: ' . ($subject || $sha),
+                    summary   => $summary,
+                );
+            };
+            if (!$log || !$log->{success}) {
+                $self->logging->log_with_details($c, 'warning', __FILE__, __LINE__,
+                    '_commit_cycle_record', 'measured work log failed: ' . ($@ || 'unknown'));
+            }
+            $self->_save_user_timing($c, undef);   # cycle complete: next draft starts a new one
+        }
+        else {
+            # Keep the cycle id for the next attempt, but do not carry the draft
+            # seconds forward: this attempt's row already accounts for them.
+            $self->_save_user_timing($c, { cycle_id => $cycle, msg_secs => 0, at => time() });
+        }
+
+        { attempt => $attempt, cycle_id => $cycle, log_id => ($log ? $log->{log_id} : undef) };
+    };
+    if ($@) {
+        $self->logging->log_with_details($c, 'warning', __FILE__, __LINE__,
+            '_commit_cycle_record', 'cycle record failed: ' . substr("$@", 0, 300));
+        return;
+    }
+    return $recorded;
+}
+
 
 # 2026-10-15: commit gate for the Git dashboard (the AI Editor's Git panel).
 # First click reviews the staged diff and shows findings. A clean review

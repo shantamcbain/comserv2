@@ -97,6 +97,12 @@
             <code>COMSERV_SECURITY_GATE=1</code>.</li>
         <li><strong>Audit:</strong> every error &rarr; todo &rarr; email pipeline already records regressions for
             follow-up.</li>
+        <li><strong>Cost (live):</strong> the commit request measures its own cycle — AI draft, reviewer
+            call, <code>git commit</code>, and the fix round between attempts — writes one
+            <code>commit_gate_event</code> row per attempt, names a class for each reviewer finding, and on
+            success bills the measured minutes to ledger todo <strong>3018</strong>. A Monday 07:00 cron turns
+            the weekly class tally into edits on the <code>comserv2-code-quality-gates</code> skill, so the fix
+            for a recurring finding is written before the next commit makes it again.</li>
     </ol>
 
     <h2>7. Gaps to close (roadmap)</h2>
@@ -106,6 +112,9 @@
         <li>Enforce <code>COMSERV_SECURITY_GATE=1</code> on production deploys by default.</li>
         <li>Wire dev-DB isolation (companion plan) so agent runs are prod-safe by construction.</li>
         <li>Finish the commit-form review (template, remove the duplicate POD, <code>perl -c</code>, then the eval score column). Do not copy it to main until that gate works on :4006.</li>
+        <li>Rank the ledger's classes by cost, not only by count, once 3018 holds four weeks of measured
+            cycles: a class that blocks twice a week for 20 minutes outranks one that fires daily for one
+            minute.</li>
     </ul>
 
     <p style="margin-top:20px;"><em>Next: promote to a sub-project (parent ~114), then implement the §7 roadmap items

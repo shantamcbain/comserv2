@@ -226,6 +226,60 @@ sub _insert_completed_log {
     return $dbh->last_insert_id(undef, undef, 'log', 'record_id');
 }
 
+# ===========================================================================
+# PUBLIC: log_measured_work - record work whose duration another process measured.
+#   The commit cycle (Comserv::Util::CommitGate, Controller::Admin::Git) owns a
+#   real clock: it knows the AI draft, the reviewer call, the commit and the fix
+#   round. close_log cannot be used for it because that closes whichever log the
+#   agent has open -- and an agent is usually mid-session on the same todo. So
+#   this inserts its OWN completed row and leaves the todo status and any open
+#   window untouched.
+#   minutes: the measured span (required, clamped to 1..MAX_LOG_MIN).
+#   summary: what was done, into log.comments.
+#   Returns { success, log_id, duration_mins }.
+# ===========================================================================
+sub log_measured_work {
+    my ($class, $c, %args) = @_;
+    my $record_id = $args{record_id} or die "Missing record_id\n";
+    my $username  = $args{username} // 'api';
+    my $summary   = $args{summary} // '';
+    my $mins      = $args{minutes};
+    die "Missing minutes\n" unless defined $mins && "$mins" =~ /^\d+$/;
+    $mins = 1 if $mins < 1;
+    $mins = $MAX_LOG_MIN if $mins > $MAX_LOG_MIN;
+
+    my ($dbh, $todo, $proj_code) = _todo_ctx($c, $record_id);
+    my ($today, $now_hms) = _clock($c);
+
+    # Storage clocks are UTC (see the module header), so do the arithmetic in
+    # UTC too: a span that starts before midnight belongs to the previous day.
+    require DateTime;
+    my $end_dt   = DateTime->now(time_zone => 'UTC');
+    my $start_dt = $end_dt->clone->subtract(minutes => $mins);
+    my $dur_hms  = sprintf('%02d:%02d:00', int($mins / 60), $mins % 60);
+
+    my $abstract = $args{abstract} // ('Measured work: ' . ($todo->subject // ''));
+    $abstract = substr($abstract, 0, 250);
+
+    $dbh->do(
+        'INSERT INTO log (todo_record_id, username, sitename, project_code, abstract, details, start_date, due_date, start_time, end_time, time, status, priority, last_mod_by, last_mod_date, group_of_poster, comments) VALUES (?,?,?,?,?,?,?,?,?,?,?,3,?,?,?,?,?)',
+        undef,
+        $record_id, $username, (eval { $todo->sitename } || ''), $proj_code,
+        $abstract,
+        $summary,
+        $start_dt->ymd,
+        (eval { my $dd = $todo->due_date; $dd ? (ref($dd) ? $dd->ymd : substr("$dd",0,10)) : $today } // $today),
+        $start_dt->strftime('%H:%M:%S'), $now_hms, $dur_hms,
+        (eval { $todo->priority } // 5), $username, $today,
+        ($c->session->{group} || ''), $summary
+    );
+    return {
+        success       => 1,
+        log_id        => $dbh->last_insert_id(undef, undef, 'log', 'record_id'),
+        duration_mins => $mins,
+    };
+}
+
 # Pack one active row for work_status (AI report + stale-page sync).
 sub _status_payload {
     my ($todo, $open_row) = @_;
