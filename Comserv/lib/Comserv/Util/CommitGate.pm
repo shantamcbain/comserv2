@@ -35,6 +35,22 @@ recording a failed event must never stop a commit.
 # Ordered: first match wins. Keep each pattern tied to wording the reviewer
 # actually emits, and keep the list short - a class that never fires is noise.
 my @RULES = (
+    [ 'STALE-GUARD',
+      qr/abandoned|already_active|stale\s+(?:stamp|timing|clock|guard)|never\s+fire|always\s+sees/i ],
+    [ 'SWALLOWED-ERROR',
+      qr/silently\s+swallow|swallow\w*\s+(?:the\s+)?error|nothing\s+is\s+logged|error\s+is\s+ignored/i ],
+    [ 'DEAD-BRANCH',
+      qr/can\s+never\s+be\s+true|charAt|dead\s+(?:code|branch)|comparison\s+is\s+never|always\s+false/i ],
+    [ 'SELECTOR-INJECT',
+      qr/queryselector|attribute\s+selector|css\.escape/i ],
+    [ 'LATE-YANK',
+      qr/yank|started\s+scrolling|re-?run\s+(?:at|on)|timer.*\bapply\b|\bapply\(\)/i ],
+    [ 'TEST-SIDE-EFFECT',
+      qr/deletes?\s+every|only\s+the\s+(?:log_id|row)\s+it|against\s+a\s+test\s+db|production\s+db/i ],
+    [ 'NOISE-DIFF',
+      qr/stray\s+whitespace|unrelated\s+(?:noise|change)|whitespace\s+(?:edit|change|noise)/i ],
+    [ 'MISPLACED-CODE',
+      qr/inserted\s+between|describes\s+the\s+wrong|wrong\s+sub|misplaced/i ],
     [ 'ENC-CORRUPTION',
       qr/double-?encod|corrupt(?:ed)?\s+(?:utf|text|byte|encod)/i ],
     [ 'FALSE-POSITIVE',

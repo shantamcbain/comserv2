@@ -280,6 +280,39 @@ sub log_measured_work {
     };
 }
 
+sub append_open_log_note {
+    my ($class, $c, %args) = @_;
+    my $record_id = $args{record_id} or return { success => 0, graceful => 1, message => 'Missing record_id' };
+    my $text = defined $args{text} ? "$args{text}" : '';
+    $text =~ s/\s+$//;
+    return { success => 0, graceful => 1, message => 'Empty note' } unless length $text;
+
+    my $result = try {
+        my ($dbh, $todo, undef) = _todo_ctx($c, $record_id);
+        my $open = _open_log_row($dbh, $record_id);
+        return { success => 0, graceful => 1, message => 'No open log on this todo' } unless $open;
+        # Only annotate the log this caller opened: a note written into someone
+        # else's running clock would be a lie about what they were doing.
+        if (defined $args{log_id} && "$args{log_id}" ne "$open->{record_id}") {
+            return { success => 0, graceful => 1,
+                     message => "Open log is $open->{record_id}, not $args{log_id}" };
+        }
+        my $line = '[' . ($args{stamp} // 'commit gate') . '] ' . $text;
+        $dbh->do(
+            "UPDATE log
+                SET comments  = CONCAT(COALESCE(comments, ''), IF(COALESCE(comments, '') = '', '', '\\n'), ?),
+                    details   = CONCAT(COALESCE(details,  ''), IF(COALESCE(details,  '') = '', '', '\\n'), ?),
+                    last_mod_date = CURDATE()
+              WHERE record_id = ?",
+            undef, $line, $line, $open->{record_id}
+        );
+        return { success => 1, log_id => $open->{record_id} };
+    } catch {
+        { success => 0, error => "$_" };
+    };
+    return $result;
+}
+
 # Pack one active row for work_status (AI report + stale-page sync).
 sub _status_payload {
     my ($todo, $open_row) = @_;
@@ -631,13 +664,36 @@ sub close_log {
                             : ("Stopped: " . ($todo->subject // '') . " after ${dur_mins} min by $username");
         $close_summary .= " [$args{note}]" if defined $args{note} && length $args{note};
         $close_summary .= ' [' . $win->{note} . ']' if $win->{note};
+        # preserve_comments: APPEND the close summary instead of replacing the
+        # comments. The commit gate writes into the running log (blocked attempts)
+        # and the ledger todo keeps its finding lines in comments; a plain replace
+        # erases both the moment the cycle it was serving commits.
+        my $keep = $args{preserve_comments} ? 1 : 0;
+        my $log_cur  = $keep ? ($open_row->{comments} // '') : '';
+        # _open_log_row does not select comments; read them when appending.
+        if ($keep && !length $log_cur) {
+            $log_cur = $dbh->selectrow_array(
+                "SELECT COALESCE(comments, '') FROM log WHERE record_id = ?", undef, $open_row->{record_id}
+            ) // '';
+        }
+        my $todo_cur = $keep ? eval { $todo->comments } // '' : '';
+        my $log_comments  = $keep
+            ? join("\n", grep { length } ($log_cur,  $close_summary))
+            : $close_summary;
+        my $todo_comments = $keep
+            ? join("\n", grep { length } ($todo_cur, $close_summary))
+            : $close_summary;
+        # A ledger todo accumulates a line per cycle; keep the tail bounded.
+        $log_comments  = substr($log_comments,  -8000) if length($log_comments)  > 8000;
+        $todo_comments = substr($todo_comments, -8000) if length($todo_comments) > 8000;
+
         $dbh->do(
             'UPDATE log SET end_time=?, time=?, status=3, last_mod_by=?, last_mod_date=?, comments=? WHERE record_id=?',
-            undef, $win->{end_hms}, $dur_hms, $username, $today, $close_summary, $open_row->{record_id}
+            undef, $win->{end_hms}, $dur_hms, $username, $today, $log_comments, $open_row->{record_id}
         );
         # Summary ALSO into the todo comments.
         $dbh->do("UPDATE todo SET status=2, last_mod_by=?, last_mod_date=?, comments=? WHERE record_id=?",
-            undef, $username, $today, $close_summary, $record_id);
+            undef, $username, $today, $todo_comments, $record_id);
 
         return { success => 1, log_id => $open_row->{record_id}, duration_mins => $dur_mins,
                  todo_status => 2 };

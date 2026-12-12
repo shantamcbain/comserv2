@@ -1176,6 +1176,16 @@ sub suggest_commit_message :Path('/admin/git/suggest_message') :Args(0) {
             draft_at => time(),   # NOT 'at': that one is the last attempt's clock
             model    => $used_model,
         });
+
+        # Asking for the commit message is the start of a commit cycle, so it
+        # starts the ledger todo: the clock opened here is what the commit stops
+        # with what was done, and what a blocked review writes into.
+        # draft_at above is already overwritten with NOW, so the age check needs the
+        # PREVIOUS stamp: otherwise every draft looks brand new and a clock left
+        # running by an abandoned cycle can never be closed.
+        $self->_cycle_open_log($c, $self->_gate_user($c),
+            Comserv::Util::CommitGate::ledger_todo_id($self->_app_root($c)),
+            $prev->{draft_at});
     }
 
     $self->logging->log_with_details($c, 'info', __FILE__, __LINE__, 'suggest_commit_message',
@@ -2263,6 +2273,87 @@ sub _save_user_timing {
     $self->_write_timing($c, $all);
 }
 
+=head2 _cycle_open_log
+
+Start the ledger todo's clock for this commit cycle, once, at the moment the AI is
+asked for a commit message.
+
+The user's requirement (2026-12-12): clicking "ask AI for a commit statement" must
+START the todo, a blocked review must be written into that running log, and the
+commit must stop it with what was done. So the ledger todo (3018) goes to status 5
+while a cycle is in flight, and the minutes come from the log window itself rather
+than from seconds added up afterwards.
+
+Returns the log id, or undef when no clock could be opened (ledger missing, or
+another session already holds the ledger open - adopting someone else's clock
+would make its close bill their time wrongly).
+
+=cut
+
+sub _cycle_open_log {
+    my ($self, $c, $user, $ledger, $prev_draft_at) = @_;
+    return undef unless $ledger;
+
+    my $timing = $self->_user_timing($c) || {};
+    my $have   = $timing->{log_id};
+    if ($have) {
+        # A cycle abandoned (browser closed, commit never made) leaves its clock
+        # running; a new draft half an hour later is a new cycle, not a 40-minute
+        # one. Close what is open, then start clean. $prev_draft_at is the stamp
+        # from BEFORE this draft overwrote it - $timing->{draft_at} is always now.
+        my $age = $prev_draft_at ? (time() - int($prev_draft_at)) : 0;
+        if ($age > 1800) {
+            my $closed = eval {
+                Comserv::Util::TodoLog->close_log($c,
+                    record_id => $ledger, username => $user,
+                    summary   => 'Commit cycle abandoned: no commit was made within 30 min of asking for a message',
+                    preserve_comments => 1,
+                );
+            };
+            if (!$closed || (ref $closed eq 'HASH' && !$closed->{success})) {
+                # Without a close the old clock is still running, so toggle_start
+                # would answer already_active and no cycle would bill at all.
+                $self->logging->log_with_details($c, 'error', __FILE__, __LINE__,
+                    '_cycle_open_log', 'abandoned cycle could not be closed (age '
+                    . int($age) . 's, log ' . $have . '): ' . ($@ || 'unknown'));
+                return undef;
+            }
+        }
+        else {
+            return $have;
+        }
+    }
+
+    my $res = eval {
+        Comserv::Util::TodoLog->toggle_start($c,
+            record_id => $ledger,
+            username  => $user,
+            summary   => 'Commit cycle in progress',
+            note      => 'opened by the commit gate when the AI commit message was requested',
+        );
+    };
+    if (!$res || ref $res ne 'HASH') {
+        $self->logging->log_with_details($c, 'warning', __FILE__, __LINE__,
+            '_cycle_open_log', 'could not start the ledger clock: ' . ($@ || 'unknown'));
+        return undef;
+    }
+    if ($res->{already_active}) {
+        # Somebody else's clock is running on the ledger. Never adopt it.
+        return undef;
+    }
+    my $log_id = $res->{log_id};
+    if (!$log_id) {
+        $self->logging->log_with_details($c, 'warning', __FILE__, __LINE__,
+            '_cycle_open_log', 'toggle_start returned no log_id');
+        return undef;
+    }
+
+    my $now = $self->_user_timing($c) || {};
+    $now->{log_id} = $log_id;
+    $self->_save_user_timing($c, $now);
+    return $log_id;
+}
+
 =head2 _commit_cycle_record
 
 Record one commit ATTEMPT (blocked or resolved) as a commit_gate_event row, append
@@ -2364,6 +2455,32 @@ sub _commit_cycle_record {
                     (length $_->{line} ? ':' . $_->{line} : ''), $mins, substr($cycle, 0, 8)
             } @{ $info->{list} };
             Comserv::Util::CommitGate::append_ledger($c, $ledger, \@lines);
+
+            # What the reviewer objected to goes into the RUNNING log as well:
+            # the log is finished with what happened, not just how long it took.
+            if (my $log_id = $timing->{log_id}) {
+                require Comserv::Util::TodoLog;
+                my @brief = map {
+                    sprintf '%s %s (%s%s)', $_->{severity}, $_->{class},
+                        $_->{file}, (length $_->{line} ? ':' . $_->{line} : '')
+                } @{ $info->{list} };
+                splice(@brief, 4) if @brief > 4;   # keep the log readable
+                my $note = sprintf 'Attempt %d blocked by the reviewer: %d finding(s): %s. Handed back to the AI to fix.',
+                    $attempt, scalar(@{ $info->{list} }), join('; ', @brief);
+                my $res = eval {
+                    Comserv::Util::TodoLog->append_open_log_note($c,
+                        record_id => $ledger,
+                        log_id    => $log_id,
+                        text      => $note,
+                        stamp     => 'commit gate ' . substr($cycle, 0, 8),
+                    );
+                };
+                if (!$res || !$res->{success}) {
+                    $self->logging->log_with_details($c, 'warning', __FILE__, __LINE__,
+                        '_commit_cycle_record', 'blocked note not written to log: '
+                        . ($@ || (ref $res eq 'HASH' ? ($res->{message} // $res->{error} // 'unknown') : 'unknown')));
+                }
+            }
         }
 
         # Success: bill the measured minutes to the ledger todo as its own
@@ -2381,23 +2498,52 @@ sub _commit_cycle_record {
             }
             my $total = int($acc->{msg_secs} || 0) + int($acc->{review_secs} || 0)
                       + int($acc->{commit_secs} || 0) + int($acc->{fix_secs} || 0);
-            my $mins  = int(($total + 30) / 60);
+            # Round UP, never to nearest: 84 s billed as 1 min throws away a third
+            # of a real cycle, and the whole point of this ledger is that the
+            # minutes are not a guess (the "1 min bs", 2026-12-12).
+            my $mins  = int(($total + 59) / 60);
             $mins = 1 if $mins < 1;
             my $classes = @{ $info->{classes} || [] } ? join(',', @{ $info->{classes} }) : 'none';
             my $summary = sprintf
-                'Commit %s%s. Cycle %d min over %d attempt(s) (draft %ds, review %ds, commit %ds, fix %ds). Findings classes: %s.',
-                $sha, (length $subject ? " \"$subject\"" : ''), $mins, $attempt,
+                'Commit %s%s. Cycle closed by the gate after %d attempt(s) (draft %ds, review %ds, commit %ds, fix %ds). Findings classes: %s.',
+                $sha, (length $subject ? " \"$subject\"" : ''), $attempt,
                 int($acc->{msg_secs} || 0), int($acc->{review_secs} || 0),
                 int($acc->{commit_secs} || 0), int($acc->{fix_secs} || 0), $classes;
-            $log = eval {
-                Comserv::Util::TodoLog->log_measured_work($c,
-                    record_id => $ledger,
-                    username  => $user,
-                    minutes   => $mins,
-                    abstract  => 'Commit cycle: ' . ($subject || $sha),
-                    summary   => $summary,
-                );
-            };
+
+            # The gate's blocked-attempt notes live in the running log, and the
+            # ledger lines live in the todo comments. close_log replaces both by
+            # default, so pass preserve_comments and let it append the summary.
+            if ($timing->{log_id}) {
+                # Stop the clock the draft opened. Its window (AI message request ->
+                # commit) IS the measured time, so nothing has to be reconstructed
+                # from leg seconds; close_log also returns the todo to idle.
+                $log = eval {
+                    Comserv::Util::TodoLog->close_log($c,
+                        record_id         => $ledger,
+                        username          => $user,
+                        summary           => $summary,
+                        preserve_comments => 1,
+                    );
+                };
+                if (!$log || !$log->{success}) {
+                    $self->logging->log_with_details($c, 'warning', __FILE__, __LINE__,
+                        '_commit_cycle_record', 'cycle stop failed, billing measured minutes instead: ' . ($@ || 'unknown'));
+                    $log = undef;
+                }
+            }
+            if (!$log) {
+                # No clock was opened for this cycle (ledger busy, or the draft
+                # endpoint was not used): fall back to billing the gate's seconds.
+                $log = eval {
+                    Comserv::Util::TodoLog->log_measured_work($c,
+                        record_id => $ledger,
+                        username  => $user,
+                        minutes   => $mins,
+                        abstract  => 'Commit cycle: ' . ($subject || $sha),
+                        summary   => $summary,
+                    );
+                };
+            }
             if (!$log || !$log->{success}) {
                 $self->logging->log_with_details($c, 'warning', __FILE__, __LINE__,
                     '_commit_cycle_record', 'measured work log failed: ' . ($@ || 'unknown'));
@@ -2424,6 +2570,8 @@ sub _commit_cycle_record {
                 acc      => $acc,
                 msg_secs => 0,
                 at       => time(),
+                draft_at => $timing->{draft_at},   # keeps _cycle_open_log from closing this clock
+                log_id   => $timing->{log_id},     # the fix round bills to the same open clock
             });
         }
 
