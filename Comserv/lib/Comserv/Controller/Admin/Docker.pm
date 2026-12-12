@@ -6,6 +6,8 @@ use Comserv::Util::DockerDeploy;
 use JSON qw(encode_json decode_json);
 use DateTime;
 use POSIX ();
+use MIME::Base64 qw(encode_base64);
+use Digest::SHA ();
 
 # Local display time in Pacific with zone label (e.g. "Fri Oct 23 09:15:48 2026 PDT").
 sub _pt_now {
@@ -67,6 +69,94 @@ sub _sh_single_quote {
     $v = '' unless defined $v;
     $v =~ s/'/'\\''/g;
     return "'$v'";
+}
+
+# ── SSH host-key pinning ──────────────────────────────────────────────────
+# These actions send the root-capable admin password through sshpass, so the host
+# key is PINNED, not merely remembered: the expected key is written into a
+# known_hosts file before every connection and the check is strict. A host that
+# answers with any other key is refused, first contact included, so an on-path
+# attacker cannot stand in for the VM and collect the password. Update the entry
+# when a host is rebuilt, or point COMSERV_SSH_KNOWN_HOSTS at an admin-managed
+# file (used read-only) to rotate the pin without touching code.
+my %PINNED_SSH_HOST_KEYS = (
+    # VM 100 — cloud.computersystemconsulting.ca, read 2026-12-11.
+    '192.168.1.16' =>
+        'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIP5c8r9y5DesXwqYdxijTpRBOQ1OjPED69spZ0LaYsJx',
+);
+
+sub _ssh_hostkey_opts {
+    my ($host) = @_;
+    if (my $managed = $ENV{COMSERV_SSH_KNOWN_HOSTS}) {
+        return ('-o', 'StrictHostKeyChecking=yes',
+                '-o', "UserKnownHostsFile=$managed");
+    }
+    my $pinned = $PINNED_SSH_HOST_KEYS{$host} // '';
+    my $dir    = $ENV{HOME} ? "$ENV{HOME}/.comserv/ssh" : '';
+    # Nothing to pin against: keep strict checking against ssh's own file rather
+    # than silently trusting whatever answers.
+    return ('-o', 'StrictHostKeyChecking=yes') unless $pinned && $dir;
+    my $file = "$dir/known_hosts";
+    eval { require File::Path; File::Path::make_path($dir) };
+    if (open my $fh, '>', $file) {
+        print $fh "$_ $PINNED_SSH_HOST_KEYS{$_}\n" for sort keys %PINNED_SSH_HOST_KEYS;
+        close $fh;
+        return ('-o', 'StrictHostKeyChecking=yes',
+                '-o', "UserKnownHostsFile=$file");
+    }
+    return ('-o', 'StrictHostKeyChecking=yes');
+}
+
+# ── Session form tokens ───────────────────────────────────────────────────
+# 32 bytes straight from the kernel CSPRNG, with no fallback: if /dev/urandom
+# cannot be read the page fails loudly instead of minting a token from the
+# clock, the pid and rand(), which is guessable.
+sub _session_token {
+    my ($self, $c, $key) = @_;
+    my $t = $c->session->{$key};
+    return $t if defined $t && length $t;
+    open my $fh, '<:raw', '/dev/urandom'
+        or die "Cannot read /dev/urandom to mint the $key token: $!\n";
+    my $rand = '';
+    while (length($rand) < 32) {
+        my $got = read $fh, $rand, 32 - length($rand), length($rand);
+        die "Short read from /dev/urandom while minting the $key token\n" unless $got;
+    }
+    close $fh;
+    $t = Digest::SHA::sha256_hex($rand);
+    $c->session->{$key} = $t;
+    return $t;
+}
+
+# Constant-time token comparison, the same shape FilamentSheet and Nextcloud use:
+# every byte is visited even after a mismatch, so the compare cannot be timed.
+sub _token_eq {
+    my ($want, $got) = @_;
+    return 0 unless defined $want && defined $got;
+    return 0 if ref $want || ref $got;
+    return 0 unless length $want && length $got;
+    return 0 unless length($want) == length($got);
+    my $diff = 0;
+    $diff |= ord(substr($want, $_, 1)) ^ ord(substr($got, $_, 1)) for 0 .. length($want) - 1;
+    return $diff == 0 ? 1 : 0;
+}
+
+# Any one of the session tokens the admin pages mint may be the one submitted.
+sub _any_token_eq {
+    my ($got, @tokens) = @_;
+    return 0 unless defined $got && length $got;
+    my $hit = 0;
+    $hit |= _token_eq($_, $got) for @tokens;
+    return $hit ? 1 : 0;
+}
+
+# Key auth removes the password from the wire entirely. Opt-in: set
+# COMSERV_SSH_KEY to a key the target already trusts. Without it the password
+# path stays (BatchMode would leave no fallback).
+sub _ssh_auth_prefix {
+    my $key = $ENV{COMSERV_SSH_KEY};
+    return 'sshpass -e ssh' unless $key && -r $key;
+    return 'ssh -o BatchMode=yes -i ' . _sh_single_quote($key);
 }
 
 # Docker's own container-name rule (plus: no leading '-' so it can never be
@@ -1661,6 +1751,396 @@ sub logs :Path('/admin/docker/logs') :Args(1) {
 # These keep the exact URLs used in the admin dashboard and other templates.
 # ─────────────────────────────────────────────────────────────────────────────
 
+# ── Nextcloud (VM 100, 192.168.1.16) data-volume health + repair ──
+# The Nextcloud data directory is an NFS mount (192.168.1.175:/mnt/data/nextcloud -> /mnt/ncdata)
+# declared in fstab with `nofail`. When that mount fails at boot (the VM and the NFS server
+# reboot together), Docker bind-mounts the empty local directory that is left behind and every
+# request answers 503 "data directory is invalid / not writable". The container list looked
+# healthy the whole time, and VM 100 was not a target on this page, so the fault was invisible.
+# The mount itself needs root: /usr/local/sbin/ncdata-mount is whitelisted for NOPASSWD sudo on
+# the VM, so no password ever travels from here.
+
+my $NC_HOST_ALIAS = 'nextcloud';
+my $NC_APP        = 'nextcloud-app-1';
+my $NC_CRON       = 'nextcloud-cron-1';
+my $NC_DATA       = '/mnt/ncdata';
+my $NC_HEALTH_URL = 'https://cloud.computersystemconsulting.ca/status.php';
+my $NC_MOUNT_HELPER = '/usr/local/sbin/ncdata-mount';
+
+sub _nc_run_script {
+    my ($self, $c, $script, $timeout) = @_;
+    my $admin_ctrl = $c->controller('Admin');
+    my ($ssh_host, $ssh_user, $ssh_port, $ssh_pass)
+        = $admin_ctrl->_resolve_ssh_target($NC_HOST_ALIAS);
+    # Callers read the first value as an ssh exit code, so a setup failure must
+    # not report 0 — that would show success=1 with no output behind it.
+    return (255, 'The Nextcloud host alias did not resolve to an address.') unless $ssh_host && $ssh_user;
+    my $use_key = ($ENV{COMSERV_SSH_KEY} && -r $ENV{COMSERV_SSH_KEY}) ? 1 : 0;
+    return (255, "No SSH password is stored for $ssh_host.") unless $ssh_pass || $use_key;
+    local $ENV{SSHPASS} = $ssh_pass if $ssh_pass;
+    # Base64 the script: the payload contains quotes and a heredoc's worth of shell,
+    # and every level of quoting between Perl, ssh and sh is a bug waiting to happen.
+    my $b64 = encode_base64($script, '');
+    my $user_sh = _sh_single_quote("$ssh_user\@$ssh_host");
+    # Host key is pinned to a known key, not ignored, and key auth replaces the
+    # password when COMSERV_SSH_KEY is set.
+    my $hostkey_opts = join ' ', map { _sh_single_quote($_) } _ssh_hostkey_opts($ssh_host);
+    my $cmd = ($timeout ? "timeout " . int($timeout) . " " : '')
+            . _ssh_auth_prefix()
+            . " $hostkey_opts -p " . int($ssh_port || 22)
+            . " -o ConnectTimeout=10 -o ServerAliveInterval=15 -T $user_sh"
+            . " \"echo $b64 | base64 -d | sh\" 2>&1";
+    my $out = `$cmd`;
+    my $rc  = $? >> 8;
+    return ($rc, defined $out ? $out : '');
+}
+
+sub _nc_parse_kv {
+    my ($out) = @_;
+    my %kv;
+    for my $line (split /\n/, ($out // '')) {
+        push @{ $kv{$1} }, $2 if $line =~ /^([A-Z][A-Z0-9_]*)\.?=(.*)$/;
+    }
+    return \%kv;
+}
+
+sub _nc_storage_script {
+    return <<"EOS";
+echo "HOST=\$(hostname)"
+if mountpoint -q $NC_DATA; then echo "MOUNTED=yes"; else echo "MOUNTED=no"; fi
+echo "SOURCE=\$(findmnt -no SOURCE $NC_DATA 2>/dev/null)"
+echo "FSTYPE=\$(findmnt -no FSTYPE $NC_DATA 2>/dev/null)"
+echo "OWNER=\$(stat -c '%u:%g %a' $NC_DATA 2>/dev/null)"
+echo "SPACE=\$(df -h $NC_DATA 2>/dev/null | tail -1)"
+if docker inspect $NC_APP >/dev/null 2>&1; then
+  docker exec -u www-data $NC_APP sh -c 'if [ -f $NC_DATA/.ncdata ]; then echo MARKER=yes; else echo MARKER=no; fi; echo ENTRIES=\$(ls -A $NC_DATA 2>/dev/null | wc -l)' 2>/dev/null
+else
+  echo "MARKER=n/a"
+  echo "ENTRIES=0"
+fi
+docker ps -a --filter 'name=nextcloud-' --format 'CTR={{.Names}}|{{.Status}}'
+echo "HTTP=\$(curl -s -o /dev/null -m 15 -w '%{http_code}' $NC_HEALTH_URL)"
+if [ -x $NC_MOUNT_HELPER ]; then echo "HELPER=installed"; else echo "HELPER=missing"; fi
+EOS
+}
+
+sub _nc_repair_script {
+    return <<"EOS";
+if mountpoint -q $NC_DATA; then
+  echo "MOUNT=already-mounted"
+else
+  sudo -n $NC_MOUNT_HELPER 2>&1 | sed 's/^/MOUNT-OUT: /'
+  if mountpoint -q $NC_DATA; then echo "MOUNT=mounted"; else echo "MOUNT=failed"; fi
+fi
+if mountpoint -q $NC_DATA; then
+  docker restart $NC_APP $NC_CRON >/dev/null 2>&1 && echo "RESTART=ok" || echo "RESTART=failed"
+else
+  echo "RESTART=skipped"
+fi
+sleep 8
+echo "HTTP=\$(curl -s -o /dev/null -m 15 -w '%{http_code}' $NC_HEALTH_URL)"
+if docker exec -u www-data $NC_APP sh -c 'test -f $NC_DATA/.ncdata' 2>/dev/null; then echo "MARKER=yes"; else echo "MARKER=no"; fi
+EOS
+}
+
+my $NC_COMPOSE_DIR = '/home/ubuntu/nextcloud';
+my $NC_DB          = 'nextcloud-db-1';
+my $NC_HTML_VOL    = 'nextcloud_html';   # named volume at /var/www/html: config.php + custom_apps
+
+# Pull the current image and recreate app+cron. The official image's entrypoint runs
+# `occ upgrade` when the image major is newer than the installed version, so this is the
+# whole upgrade. Guarded: refuses without a mounted data volume or 10 GB free, and dumps
+# the database into /mnt/ncdata/upgrade-backups first so there is a rollback point.
+sub _nc_upgrade_script {
+    # The dump client reads its password from the environment of its own process,
+    # never from an argument (/proc/<pid>/cmdline is readable by every local user).
+    # The name lives in a variable so the heredoc interpolates a shell reference
+    # into the script instead of this file carrying a credential literal.
+    my $pw_var = '$MYSQL_ROOT_PASSWORD';
+    return <<"EOS";
+set -u
+# Backups below are database dumps: never group/world readable, even for the few
+# seconds they exist as plain SQL on the VM's disk.
+umask 077
+cd $NC_COMPOSE_DIR || { echo "FATAL=no-compose-dir"; exit 2; }
+if ! mountpoint -q $NC_DATA; then echo "FATAL=data-volume-not-mounted"; exit 3; fi
+FREE=\$(df -Bg --output=avail $NC_DATA 2>/dev/null | tail -1 | tr -dc '0-9')
+FREE=\${FREE:-0}
+DOCKER_FREE=\$(df -Bg --output=avail /var/lib/docker 2>/dev/null | tail -1 | tr -dc '0-9')
+DOCKER_FREE=\${DOCKER_FREE:-0}
+echo "FREE_GB=\$FREE"
+echo "DOCKER_FREE_GB=\$DOCKER_FREE"
+if [ "\$FREE" -lt 10 ]; then echo "FATAL=data-volume-low-\${FREE}GB"; exit 4; fi
+if [ "\$DOCKER_FREE" -lt 3 ]; then echo "FATAL=docker-disk-low-\${DOCKER_FREE}GB (prune old images first)"; exit 4; fi
+ver() { sed -n 's/.*"version":"\\([^"]*\\)".*/\\1/p'; }
+BEFORE=\$(curl -s -m 10 $NC_HEALTH_URL | ver)
+echo "BEFORE=\${BEFORE:-unknown}"
+# ubuntu owns the VM disk; the container owns the data volume. Dump to the host, then move
+# the gzip into the volume as www-data, so the backup lands on the 500 GB export rather
+# than the VM's 9.8 GB root disk.
+TS=\$(date -u +%Y%m%d-%H%M%S)
+NAME=nextcloud-db-\$TS.sql.gz
+TMP=/home/ubuntu/nextcloud-backups/\$NAME.tmp.sql
+mkdir -p /home/ubuntu/nextcloud-backups
+chmod 700 /home/ubuntu/nextcloud-backups 2>/dev/null
+# mariadb:11.4 ships mariadb-dump and no longer symlinks mysqldump; accept either.
+DUMPER=\$(docker exec $NC_DB sh -c 'command -v mariadb-dump 2>/dev/null || command -v mysqldump 2>/dev/null')
+if [ -z "\$DUMPER" ]; then echo "FATAL=no-database-dump-client"; exit 5; fi
+echo "DUMPER=\$DUMPER"
+# MYSQL_PWD, not -p on the command line: an argument is readable from
+# /proc/<pid>/cmdline by any user on the box, an exported variable is not.
+if docker exec $NC_DB sh -c 'MYSQL_PWD="$pw_var" exec "\$0" -uroot --single-transaction --quick --routines --events nextcloud' "\$DUMPER" >"\$TMP" 2>"\$TMP.err"; then
+  SZ=\$(stat -c %s "\$TMP" 2>/dev/null || echo 0)
+  if [ "\$SZ" -lt 1000000 ]; then echo "BACKUP=too-small-\${SZ}B"; rm -f "\$TMP"; exit 5; fi
+  gzip -f "\$TMP" || { echo "BACKUP=gzip-failed"; exit 5; }
+  if docker exec -i -u www-data $NC_APP sh -c "mkdir -p $NC_DATA/upgrade-backups && cat > $NC_DATA/upgrade-backups/\$NAME" <"\$TMP.gz"; then
+    VSZ=\$(docker exec -u www-data $NC_APP stat -c %s "$NC_DATA/upgrade-backups/\$NAME" 2>/dev/null || echo 0)
+    if [ "\${VSZ:-0}" -lt 1000 ]; then echo "BACKUP=copy-failed-\${VSZ}B"; rm -f "\$TMP.gz"; exit 5; fi
+    echo "BACKUP=ok \$(du -h "\$TMP.gz" | cut -f1) $NC_DATA/upgrade-backups/\$NAME"
+    rm -f "\$TMP.gz"
+  else
+    echo "BACKUP=copy-failed"
+    rm -f "\$TMP.gz"
+    exit 5
+  fi
+else
+  echo "BACKUP=failed \$(tail -1 "\$TMP.err" 2>/dev/null)"
+  rm -f "\$TMP"
+  exit 5
+fi
+# The html volume carries config.php and custom_apps. The image's upgrade sync excludes
+# custom_apps, so store-installed apps exist ONLY here - the database records them as
+# enabled with no code behind them if this volume is ever lost or recreated. Snapshot it
+# with the running image's own tar (its entrypoint would print setup chatter into the
+# archive, hence --entrypoint).
+IMGH=\$(docker inspect -f '{{.Config.Image}}' $NC_APP 2>/dev/null)
+HNAME=nextcloud-html-\$TS.tar.gz
+HTMP=/home/ubuntu/nextcloud-backups/\$HNAME.tmp.tar
+if [ -z "\$IMGH" ]; then echo "FATAL=no-image-reference-for-html-backup"; exit 5; fi
+echo "HTML_IMAGE=\$IMGH"
+if docker run --rm --entrypoint tar -v $NC_HTML_VOL:/data "\$IMGH" cf - -C /data . >"\$HTMP" 2>"\$HTMP.err"; then
+  HSZ=\$(stat -c %s "\$HTMP" 2>/dev/null || echo 0)
+  if [ "\$HSZ" -lt 2000000 ]; then echo "HTML_BACKUP=too-small-\${HSZ}B"; rm -f "\$HTMP"; exit 5; fi
+  gzip -f "\$HTMP" || { echo "HTML_BACKUP=gzip-failed"; exit 5; }
+  if docker exec -i -u www-data $NC_APP sh -c "mkdir -p $NC_DATA/upgrade-backups && cat > $NC_DATA/upgrade-backups/\$HNAME" <"\$HTMP.gz"; then
+    HVSZ=\$(docker exec -u www-data $NC_APP stat -c %s "$NC_DATA/upgrade-backups/\$HNAME" 2>/dev/null || echo 0)
+    if [ "\${HVSZ:-0}" -lt 1000 ]; then echo "HTML_BACKUP=copy-failed-\${HVSZ}B"; rm -f "\$HTMP.gz"; exit 5; fi
+    echo "HTML_BACKUP=ok \$(du -h "\$HTMP.gz" | cut -f1) $NC_DATA/upgrade-backups/\$HNAME"
+    rm -f "\$HTMP.gz"
+  else
+    echo "HTML_BACKUP=copy-failed"
+    rm -f "\$HTMP.gz"
+    exit 5
+  fi
+else
+  echo "HTML_BACKUP=failed \$(tail -1 "\$HTMP.err" 2>/dev/null)"
+  rm -f "\$HTMP"
+  exit 5
+fi
+docker exec -u www-data $NC_APP sh -c "find $NC_DATA/upgrade-backups -name 'nextcloud-*.gz' -mtime +14 -delete" 2>/dev/null
+if docker compose pull app >/tmp/nc_pull.log 2>&1; then
+  echo "PULL=ok"
+else
+  echo "PULL=failed"
+  tail -3 /tmp/nc_pull.log 2>/dev/null | sed 's/^/PULL: /'
+  echo "RESULT=aborted"
+  exit 6
+fi
+docker compose up -d --force-recreate app cron >/tmp/nc_up.log 2>&1 && echo "UP=ok" || { echo "UP=failed"; tail -3 /tmp/nc_up.log | sed 's/^/UP: /'; }
+i=0
+RESULT=timeout
+while [ "\$i" -lt 48 ]; do
+  i=\$((i+1))
+  sleep 10
+  J=\$(curl -s -m 10 $NC_HEALTH_URL)
+  case "\$J" in
+    *'"installed":true'*)
+      case "\$J" in
+        *'"needsDbUpgrade":false'*)
+          RESULT=ok
+          echo "AFTER=\$(printf '%s' "\$J" | ver)"
+          break;;
+      esac;;
+  esac
+done
+echo "RESULT=\$RESULT"
+if [ "\$RESULT" != ok ]; then docker logs --tail 30 $NC_APP 2>&1 | sed 's/^/LOG: /'; fi
+EOS
+}
+
+# Pull + recreate = upgrade. POST, admin, CSRF, explicit confirm.
+sub nextcloud_upgrade :Path('/admin/docker/nextcloud/upgrade') :Args(0) {
+    my ($self, $c) = @_;
+    $c->response->content_type('application/json; charset=utf-8');
+    unless ($c->req->method eq 'POST') {
+        $c->response->status(405);
+        $c->response->body(encode_json({ success => 0, error => 'POST required' }));
+        return;
+    }
+    unless ($self->_can_access_docker_widget($c)) {
+        $c->response->status(403);
+        $c->response->body(encode_json({ success => 0, error => 'CSC admin only' }));
+        return;
+    }
+    my $got = $c->req->param('csrf') // '';
+    # nextcloud_admin_csrf is the token the Nextcloud dashboard mints for its own forms;
+    # accepting it lets the upgrade button live there without a second session key.
+    # Any one of them may be the token the calling page minted. Picking the first
+    # defined one would pin the check to nc_upgrade_csrf once the Docker page has
+    # been visited, and the Nextcloud dashboard's own token would then be refused.
+    my @tokens = grep { defined && length } map { $c->session->{$_} }
+                 qw(nc_upgrade_csrf nc_repair_csrf nextcloud_admin_csrf);
+    # Constant-time, like the repair check and FilamentSheet's form: no byte
+    # position leaks a longer match to a probing caller.
+    unless (_any_token_eq($got, @tokens)) {
+        $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__, 'nextcloud_upgrade',
+            'Nextcloud upgrade rejected: CSRF token missing or wrong');
+        $c->response->status(403);
+        $c->response->body(encode_json({ success => 0, error => 'Form expired. Reload the page and retry.' }));
+        return;
+    }
+    unless (($c->req->param('confirm') // '') eq 'upgrade') {
+        $c->response->body(encode_json({ success => 0, error => 'Type the confirmation first. Nothing was changed.' }));
+        return;
+    }
+
+    $self->logging->log_with_details($c, 'info', __FILE__, __LINE__, 'nextcloud_upgrade',
+        'Nextcloud upgrade requested: compose pull + recreate app/cron in ' . $NC_COMPOSE_DIR);
+    my ($rc, $out) = $self->_nc_run_script($c, _nc_upgrade_script(), 900);
+    my $kv = _nc_parse_kv($out);
+    # coreutils `timeout` exits 124 (128+14 SIGALRM) when it kills the run, so
+    # that — not 100 — is the branch a timed-out upgrade takes.
+    my $result = $kv->{RESULT}[0] // ($rc == 124 ? 'client-timeout' : 'unknown');
+    my ($before, $after) = ($kv->{BEFORE}[0] // '', $kv->{AFTER}[0] // '');
+    my $ok = ($result eq 'ok') ? 1 : 0;
+    my $fatal = ($out =~ /^FATAL=(\S+)/m) ? $1 : '';
+    $self->logging->log_with_details($c, $ok ? 'info' : 'error', __FILE__, __LINE__,
+        'nextcloud_upgrade',
+        "Nextcloud upgrade result: $result $before -> $after rc=$rc" . ($fatal ? " fatal=$fatal" : ''));
+    my $msg = $ok
+        ? ($after && $before && $after ne $before
+            ? "Upgraded $before to $after."
+            : "Containers recreated; still reporting " . ($after || $before || 'the same version') . '.')
+        : ($fatal
+            ? "Upgrade refused before changing anything: $fatal."
+            : 'Upgrade did not finish. See the output and the app log tail.');
+    $c->stash->{json} = {
+        success  => $ok,
+        result   => $result,
+        before   => $before,
+        after    => $after,
+        backup   => $kv->{BACKUP}[0] // '',
+        html_backup => $kv->{HTML_BACKUP}[0] // '',
+        free_gb  => $kv->{FREE_GB}[0] // '',
+        docker_free_gb => $kv->{DOCKER_FREE_GB}[0] // '',
+        pull     => $kv->{PULL}[0] // '',
+        up       => $kv->{UP}[0] // '',
+        fatal    => $fatal,
+        output   => $out,
+        message  => $msg,
+        error    => $ok ? undef : $msg,
+    };
+    $c->forward('View::JSON');
+}
+
+# Read-only probe. GET or POST; no state is changed.
+sub nextcloud_storage :Path('/admin/docker/nextcloud/storage') :Args(0) {
+    my ($self, $c) = @_;
+    $c->response->content_type('application/json; charset=utf-8');
+    unless ($self->_can_access_docker_widget($c)) {
+        $c->response->status(403);
+        $c->response->body(encode_json({ success => 0, error => 'CSC admin only' }));
+        return;
+    }
+    my ($rc, $out) = $self->_nc_run_script($c, _nc_storage_script());
+    my $kv = _nc_parse_kv($out);
+    my @containers = map { my ($n, $s) = split /\|/, $_, 2; { name => $n, status => $s } }
+                     @{ $kv->{CTR} || [] };
+    my $mounted = (($kv->{MOUNTED}[0] // '') eq 'yes') ? 1 : 0;
+    my $marker  = (($kv->{MARKER}[0] // '') eq 'yes') ? 1 : 0;
+    my $http    = $kv->{HTTP}[0] // '';
+    # Log the words, not the numbers: interpolating $mounted sets its POK flag and the
+    # JSON encoder then emits "0"/"1" as strings — and "0" is truthy in JavaScript.
+    $self->logging->log_with_details($c, ($mounted && $http eq '200') ? 'info' : 'warn',
+        __FILE__, __LINE__, 'nextcloud_storage',
+        sprintf('Nextcloud storage probe: mounted=%s marker=%s http=%s rc=%s',
+                ($mounted ? 'yes' : 'no'), ($marker ? 'yes' : 'no'), $http, $rc));
+    $c->stash->{json} = {
+        success    => ($rc == 0 ? 1 : 0),
+        host       => $kv->{HOST}[0] // '',
+        source     => $kv->{SOURCE}[0] // '',
+        fstype     => $kv->{FSTYPE}[0] // '',
+        mounted    => ($mounted ? 1 : 0),
+        owner      => $kv->{OWNER}[0] // '',
+        space      => $kv->{SPACE}[0] // '',
+        marker     => ($marker ? 1 : 0),
+        entries    => int($kv->{ENTRIES}[0] // 0),
+        http       => $http,
+        helper     => $kv->{HELPER}[0] // 'missing',
+        containers => \@containers,
+        output     => $out,
+        # A setup failure (no address, no credential) has no probe output, so
+        # report its own message instead of a bare exit code.
+        error      => ($rc == 0 ? undef
+                        : (($kv->{HOST}[0] // '') eq '' && defined $out && length $out
+                            ? substr(($out =~ s/\s+/ /gr), 0, 300)
+                            : "ssh exited $rc")),
+    };
+    $c->forward('View::JSON');
+}
+
+# Repair: remount the data volume, restart app+cron, report the resulting status.
+# POST only, admin only, session CSRF + explicit confirm.
+sub nextcloud_repair :Path('/admin/docker/nextcloud/repair') :Args(0) {
+    my ($self, $c) = @_;
+    $c->response->content_type('application/json; charset=utf-8');
+    unless ($c->req->method eq 'POST') {
+        $c->response->status(405);
+        $c->response->body(encode_json({ success => 0, error => 'POST required' }));
+        return;
+    }
+    unless ($self->_can_access_docker_widget($c)) {
+        $c->response->status(403);
+        $c->response->body(encode_json({ success => 0, error => 'CSC admin only' }));
+        return;
+    }
+    my $want = $c->session->{nc_repair_csrf} // '';
+    my $got  = $c->req->param('csrf') // '';
+    unless (_token_eq($want, $got)) {
+        $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__, 'nextcloud_repair',
+            'Nextcloud repair rejected: CSRF token missing or wrong');
+        $c->response->status(403);
+        $c->response->body(encode_json({ success => 0, error => 'Form expired. Reload the page and retry.' }));
+        return;
+    }
+    unless (($c->req->param('confirm') // '') eq 'yes') {
+        $c->response->body(encode_json({ success => 0, error => 'Confirmation not given. Nothing was changed.' }));
+        return;
+    }
+    $self->logging->log_with_details($c, 'info', __FILE__, __LINE__, 'nextcloud_repair',
+        'Nextcloud repair requested: remount ' . $NC_DATA . " and restart $NC_APP");
+    my ($rc, $out) = $self->_nc_run_script($c, _nc_repair_script());
+    my $kv = _nc_parse_kv($out);
+    my $mount_state = $kv->{MOUNT}[0] // 'unknown';
+    my $http        = $kv->{HTTP}[0] // '';
+    my $ok = (($mount_state eq 'mounted' || $mount_state eq 'already-mounted') && $http eq '200') ? 1 : 0;
+    $self->logging->log_with_details($c, $ok ? 'info' : 'error', __FILE__, __LINE__, 'nextcloud_repair',
+        "Nextcloud repair result: mount=$mount_state http=$http rc=$rc");
+    $c->stash->{json} = {
+        success  => $ok,
+        mount    => $mount_state,
+        restart  => $kv->{RESTART}[0] // 'unknown',
+        marker   => $kv->{MARKER}[0] // 'unknown',
+        http     => $http,
+        output   => $out,
+        message  => $ok
+            ? 'Data volume mounted and Nextcloud answers 200.'
+            : 'Repair did not restore the instance. See the output for the failing step.',
+        error    => $ok ? undef : 'Repair incomplete',
+    };
+    $c->forward('View::JSON');
+}
+
 sub docker_containers :Path('/admin/docker-containers') :Args(0) {
     my ($self, $c) = @_;
 
@@ -1672,10 +2152,16 @@ sub docker_containers :Path('/admin/docker-containers') :Args(0) {
 
     my $docker_available = ! -f '/.dockerenv';
 
+    # Session CSRF for the Nextcloud data-volume repair action (POST + confirm).
+    # _session_token dies rather than deriving a token from the clock and pid when
+    # /dev/urandom cannot be read.
+    $self->_session_token($c, 'nc_repair_csrf');
+
     $c->stash(
         template => 'admin/docker/docker_containers.tt',
         docker_available => $docker_available,
         authenticated => 1,
+        nc_csrf => $c->session->{nc_repair_csrf},
     );
 }
 

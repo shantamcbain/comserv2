@@ -1,129 +1,320 @@
 [% META
    title = "Account Settings"
-   description = "Update your account information and preferences"
+   description = "Your account dashboard: profile, security, sites and Nextcloud"
    roles = ""
    TemplateType = "Application"
    category = "User"
-   page_version = "0.02"
-   last_updated = "2026-02-23"
+   page_version = "0.04"
+   last_updated = "2026-12-08"
 %]
-[% PageVersion = 'user/settings.tt,v 0.02 2026/02/23 AI Assistant Exp AI Assistant ' %]
+[% PageVersion = 'user/settings.tt,v 0.04 2026/12/08 shanta Exp shanta - Multi-site Nextcloud accounts, Login Flow link (#2991)' %]
 [% IF debug_mode == 1 %]
   [% PageVersion %]
 [% END %]
+<link rel="stylesheet" href="[% c.uri_for('/static/css/components/account-dashboard.css') %]?v=20261208c">
 
 <div class="app-container">
 
     <div class="page-header">
         <h1>Account Settings</h1>
-        <h2 class="page-subtitle">Update your account information and preferences</h2>
+        <h2 class="page-subtitle">Your profile, security, sites and connected services</h2>
     </div>
 
     <div class="content-container">
-
         <div class="content-primary">
 
-            [% IF c.flash.success_msg %]
-                <div class="success">[% c.flash.success_msg %]</div>
-            [% END %]
-            [% IF c.flash.error_msg %]
-                <div class="error">[% c.flash.error_msg %]</div>
-            [% END %]
-            [% IF c.stash.error_msg %]
-                <div class="error">[% c.stash.error_msg %]</div>
-            [% END %]
+            [% IF c.flash.success_msg %]<div class="success">[% c.flash.success_msg | html %]</div>[% END %]
+            [% IF c.flash.error_msg %]<div class="error">[% c.flash.error_msg | html %]</div>[% END %]
+            [% IF c.stash.error_msg %]<div class="error">[% c.stash.error_msg | html %]</div>[% END %]
 
-            <div class="form-container">
-                <form method="POST" action="[% c.uri_for('/user/update_settings') %]" class="app-form">
+            <form id="settings-form" method="POST" action="[% c.uri_for('/user/update_settings') %]" class="app-form"></form>
 
-                    <div class="form-section">
-                        <h3>Personal Information</h3>
+            <div class="acct-grid">
 
-                        <div class="form-row">
-                            <div class="form-field">
-                                <label for="username">Username <small>(cannot be changed)</small></label>
-                                <input type="text" id="username" name="username"
-                                       value="[% user.username | html %]" class="form-input" readonly
-                                       style="background:#f5f5f5; cursor:not-allowed;">
-                            </div>
+                <!-- Profile -->
+                <section class="acct-card" id="profile">
+                    <h3><i class="fas fa-user"></i> Profile</h3>
+                    <p class="acct-sub">Username <strong>[% user.username | html %]</strong> (cannot be changed)</p>
+                    <div class="form-row">
+                        <div class="form-field">
+                            <label for="first_name">First name</label>
+                            <input form="settings-form" type="text" id="first_name" name="first_name" value="[% user.first_name | html %]" class="form-input" required>
                         </div>
-
-                        <div class="form-row">
-                            <div class="form-field">
-                                <label for="first_name">First Name</label>
-                                <input type="text" id="first_name" name="first_name"
-                                       value="[% user.first_name | html %]" class="form-input" required>
-                            </div>
-                            <div class="form-field">
-                                <label for="last_name">Last Name</label>
-                                <input type="text" id="last_name" name="last_name"
-                                       value="[% user.last_name | html %]" class="form-input" required>
-                            </div>
-                        </div>
-
-                        <div class="form-row">
-                            <div class="form-field">
-                                <label for="email">Email Address</label>
-                                <input type="email" id="email" name="email"
-                                       value="[% user.email | html %]" class="form-input" required>
-                            </div>
+                        <div class="form-field">
+                            <label for="last_name">Last name</label>
+                            <input form="settings-form" type="text" id="last_name" name="last_name" value="[% user.last_name | html %]" class="form-input" required>
                         </div>
                     </div>
+                    <div class="form-row">
+                        <div class="form-field">
+                            <label for="email">Email address</label>
+                            <input form="settings-form" type="email" id="email" name="email" value="[% user.email | html %]" class="form-input" required>
+                        </div>
+                    </div>
+                    <div class="form-actions">
+                        <button form="settings-form" type="submit" class="btn btn-primary">Save changes</button>
+                        <a href="[% c.uri_for('/user/profile') %]" class="btn btn-secondary">Cancel</a>
+                    </div>
+                </section>
 
-                    <div class="form-section">
-                        <h3>Preferences</h3>
+                <!-- Preferences (same form as Profile) -->
+                <section class="acct-card" id="preferences">
+                    <h3><i class="fas fa-sliders-h"></i> Preferences</h3>
+                    <p class="acct-sub">Saved with "Save changes" in Profile.</p>
+                    <div class="form-row">
+                        <div class="form-field">
+                            <label for="theme">Theme</label>
+                            <select form="settings-form" id="theme" name="theme" class="form-input">
+                                <option value="default" [% IF c.session.theme_name == 'default' || !c.session.theme_name %]selected[% END %]>Default</option>
+                                <option value="dark"    [% IF c.session.theme_name == 'dark'    %]selected[% END %]>Dark</option>
+                                <option value="light"   [% IF c.session.theme_name == 'light'   %]selected[% END %]>Light</option>
+                            </select>
+                        </div>
+                    </div>
+                    <p><label><input form="settings-form" type="checkbox" name="email_notifications" value="1" [% IF user.email_notifications %]checked[% END %]> Receive email notifications</label></p>
+                    <p><label><input form="settings-form" type="checkbox" name="debug_mode" value="1" [% IF debug_mode == 1 %]checked[% END %]> Enable debug mode</label></p>
+                    <button form="settings-form" type="submit" class="btn btn-secondary">Save preferences</button>
+                </section>
 
+                <!-- Security -->
+                <section class="acct-card" id="security">
+                    <h3><i class="fas fa-lock"></i> Security</h3>
+                    <p class="acct-sub">Change your Comserv password. Your Nextcloud app password is separate and is never shown.</p>
+                    <a href="[% c.uri_for('/user/change_password') %]" class="btn btn-primary">Change password</a>
+                </section>
+
+                <!-- Sites and memberships -->
+                <section class="acct-card" id="sites">
+                    <h3><i class="fas fa-sitemap"></i> Sites &amp; memberships</h3>
+                    <p class="acct-sub">Current site: <strong>[% c.session.SiteName | html %]</strong></p>
+                    [% IF site_roles.size %]
+                    <ul class="acct-list">
+                        [% FOREACH r IN site_roles %]<li>[% r.sitename | html %] <span class="acct-badge">[% r.role_name | html %]</span></li>[% END %]
+                    </ul>
+                    [% ELSE %]
+                    <p class="acct-sub">No site-specific roles.</p>
+                    [% END %]
+                    [% IF user.roles.size %]<p class="acct-sub">Session roles: [% user.roles.join(', ') | html %]</p>[% END %]
+                </section>
+
+                <!-- Nextcloud: one account per site -->
+                <section class="acct-card acct-card--wide" id="nextcloud"
+                         data-start-url="[% c.uri_for('/user/nextcloud/link/start') %]"
+                         data-poll-url="[% c.uri_for('/user/nextcloud/link/poll') %]"
+                         data-csrf="[% account_csrf | html %]"
+                         data-base="[% nextcloud.base_url | html %]"
+                         data-min="[% nextcloud.min_pw | html %]"
+                         data-username="[% user.username | html %]"
+                         data-settings-url="[% c.uri_for('/user/settings') %]#nextcloud">
+                    <h3><i class="fas fa-cloud"></i> Nextcloud</h3>
+                    [% IF nextcloud.error %]
+                        <p class="acct-sub">[% nextcloud.error | html %]</p>
+                    [% ELSE %]
+                    <p class="acct-sub">Files, Calendar and Talk at
+                        <a href="[% nextcloud.base_url | html %]" target="_blank" rel="noopener">[% nextcloud.base_url | html %]</a>.
+                        You can link one Nextcloud account for each of your sites. Comserv keeps only an app password for each (encrypted), never your Nextcloud password.</p>
+                    [% IF c.flash.nc_warning %]<div class="warning" role="alert">[% c.flash.nc_warning | html %]</div>[% END %]
+
+                    <!-- Linked accounts -->
+                    <h4 style="color: var(--text-color);">Your Nextcloud accounts</h4>
+                    [% IF nextcloud.accounts.size %]
+                    <ul class="acct-list" id="nc-accounts">
+                        [% FOREACH a IN nextcloud.accounts %]
+                        <li class="acct-cal">
+                            <span>
+                                <strong>[% a.label | html %]</strong>
+                                <span class="acct-badge acct-badge--ok">Linked</span>
+                                as <strong>[% a.nc_user | html %]</strong>
+                                [% IF a.linked_existing %]<span class="acct-badge">existing account</span>[% ELSE %]<span class="acct-badge">created from Comserv</span>[% END %]
+                                [% IF a.services.size %]&middot; services:
+                                    [% FOREACH t IN a.tiles %]<a href="[% t.url | html %]" target="_blank" rel="noopener">[% t.label | html %]</a>[% UNLESS loop.last %], [% END %][% END %]
+                                [% ELSE %]&middot; no services granted[% END %]
+                                [% IF a.since %]<span class="acct-sub">since [% a.since | html %] UTC</span>[% END %]
+                            </span>
+                            <span>
+                                <a class="btn btn-secondary" href="[% c.uri_for('/user/settings', { nc_site => a.site_id }) %]#nextcloud-cals">Calendars[% IF a.selected %] (shown below)[% END %]</a>
+                            </span>
+                        </li>
+                        [% END %]
+                    </ul>
+                    [% ELSE %]
+                    <p class="acct-sub">No Nextcloud account linked yet.</p>
+                    [% END %]
+
+                    <!-- Add an account -->
+                    [% IF nextcloud.available_sites.size %]
+                    [% mode = c.flash.nc_mode || nextcloud.default_mode %]
+                    [% sel_site = c.flash.nc_site_id || nextcloud.add_site_id %]
+                    <h4 style="color: var(--text-color);">Add a Nextcloud account</h4>
+                    [% IF nextcloud.detected.exists %]
+                        <div class="success" id="nc-found">
+                            We found a Nextcloud account named <strong>[% nextcloud.detected.nc_user | html %]</strong>[% IF nextcloud.detected.displayname %] ([% nextcloud.detected.displayname | html %])[% END %].
+                            [% IF nextcloud.detected.linked_sites.size %]It is already linked for [% nextcloud.detected.linked_sites.join(', ') | html %].[% END %]
+                            Link it instead of creating a new one.
+                        </div>
+                    [% END %]
+                    <form method="POST" action="[% c.uri_for('/user/nextcloud/connect') %]" autocomplete="off" class="app-form" id="nc-add-form">
+                        <input type="hidden" name="csrf" value="[% account_csrf | html %]">
                         <div class="form-row">
                             <div class="form-field">
-                                <label for="theme">Theme</label>
-                                <select id="theme" name="theme" class="form-input">
-                                    <option value="default" [% IF c.session.theme_name == 'default' || !c.session.theme_name %]selected[% END %]>Default</option>
-                                    <option value="dark"    [% IF c.session.theme_name == 'dark'    %]selected[% END %]>Dark</option>
-                                    <option value="light"   [% IF c.session.theme_name == 'light'   %]selected[% END %]>Light</option>
+                                <label for="nc_site_id">Site</label>
+                                <select id="nc_site_id" name="site_id" class="form-input">
+                                    [% FOREACH s IN nextcloud.available_sites %]<option value="[% s.site_id | html %]"[% IF s.site_id == sel_site %] selected[% END %]>[% s.label | html %]</option>[% END %]
                                 </select>
                             </div>
                         </div>
+                        <div class="acct-mode">
+                            <label><input type="radio" name="mode" value="link" [% IF mode == 'link' %]checked[% END %]> Link an existing Nextcloud account (sign in on Nextcloud; recommended, works with two-factor)</label>
+                            <label><input type="radio" name="mode" value="same" [% IF mode == 'same' %]checked[% END %]> Create one with my Comserv username (<strong>[% user.username | html %]</strong>) and password</label>
+                            <label><input type="radio" name="mode" value="other" [% IF mode == 'other' %]checked[% END %]> Create one with a different username and password</label>
+                            <label><input type="radio" name="mode" value="link_pw" [% IF mode == 'link_pw' %]checked[% END %]> Link an existing account with its username and password (no two-factor)</label>
+                        </div>
 
-                        <div class="form-row">
-                            <div class="form-field">
-                                <label>
-                                    <input type="checkbox" name="email_notifications" value="1"
-                                           [% IF user.email_notifications %]checked[% END %]>
-                                    Receive email notifications
-                                </label>
-                            </div>
-                            <div class="form-field">
-                                <label>
-                                    <input type="checkbox" name="debug_mode" value="1"
-                                           [% IF debug_mode == 1 %]checked[% END %]>
-                                    Enable debug mode
-                                </label>
+                        <p class="acct-sub warning" id="nc-short-warn" role="alert" hidden></p>
+
+                        <div class="acct-panel" data-mode="link">
+                            <p class="acct-sub">A Nextcloud tab opens. Sign in there and approve &ldquo;Comserv&rdquo;; this page finishes the link by itself.</p>
+                            <button type="button" class="btn btn-primary" id="nc-flow-start">Sign in on Nextcloud</button>
+                            <noscript><p class="acct-sub">This option needs JavaScript. Use one of the password options instead.</p></noscript>
+                            <p class="acct-sub" id="nc-flow-status" role="status" aria-live="polite"></p>
+                            <p class="acct-sub" id="nc-flow-link" hidden>Tab did not open? <a id="nc-flow-anchor" href="#" target="_blank" rel="noopener noreferrer">Open the Nextcloud sign-in</a>.</p>
+                            <button type="button" class="btn btn-secondary" id="nc-flow-check" hidden>Check again</button>
+                        </div>
+
+                        <div class="acct-panel" data-mode="same">
+                            <div class="form-row">
+                                <div class="form-field">
+                                    <label for="comserv_password">Retype your Comserv password</label>
+                                    <input type="password" id="comserv_password" name="comserv_password" class="form-input" autocomplete="current-password" maxlength="128">
+                                </div>
                             </div>
                         </div>
+
+                        <div class="acct-panel" data-mode="other">
+                            <div class="form-row">
+                                <div class="form-field">
+                                    <label for="nc_username">Nextcloud username</label>
+                                    <input type="text" id="nc_username" name="nc_username" class="form-input" maxlength="64" autocomplete="off" value="[% c.flash.nc_username | html %]">
+                                </div>
+                                <div class="form-field">
+                                    <label for="nc_password">Password ([% nextcloud.min_pw | html %]+ characters)</label>
+                                    <input type="password" id="nc_password" name="nc_password" class="form-input" maxlength="128" autocomplete="new-password">
+                                </div>
+                                <div class="form-field">
+                                    <label for="nc_password_confirm">Repeat password</label>
+                                    <input type="password" id="nc_password_confirm" name="nc_password_confirm" class="form-input" maxlength="128" autocomplete="new-password">
+                                </div>
+                            </div>
+                        </div>
+
+                        <div class="acct-panel" data-mode="link_pw">
+                            <div class="form-row">
+                                <div class="form-field">
+                                    <label for="link_username">Existing Nextcloud username</label>
+                                    <input type="text" id="link_username" name="link_username" class="form-input" maxlength="64" autocomplete="off" value="[% IF nextcloud.detected.exists %][% nextcloud.detected.nc_user | html %][% END %]">
+                                </div>
+                                <div class="form-field">
+                                    <label for="link_password">Its Nextcloud password</label>
+                                    <input type="password" id="link_password" name="link_password" class="form-input" maxlength="128" autocomplete="off">
+                                </div>
+                            </div>
+                        </div>
+
+                        <p class="acct-sub" id="nc-pw-note">Password options: Comserv uses the password once to get an app password from Nextcloud, stores only that, and forgets the password.</p>
+                        <button type="submit" class="btn btn-primary" id="nc-submit">Continue</button>
+                    </form>
+                    [% ELSIF nextcloud.accounts.size %]
+                    <p class="acct-sub">Every site you belong to already has a Nextcloud account linked.</p>
+                    [% END %]
+
+                    <!-- Selected account: calendars and disconnect -->
+                    [% IF nextcloud.selected %]
+                    [% sa = nextcloud.selected %]
+                    <hr>
+                    <div id="nextcloud-cals">
+                    <h4 style="color: var(--text-color);">Calendars for [% sa.label | html %] <span class="acct-badge">[% sa.nc_user | html %]</span></h4>
+                    [% IF nextcloud.accounts.size > 1 %]
+                    <p class="acct-sub">Switch account:
+                        [% FOREACH a IN nextcloud.accounts %][% IF a.selected %]<strong>[% a.label | html %]</strong>[% ELSE %]<a href="[% c.uri_for('/user/settings', { nc_site => a.site_id }) %]#nextcloud-cals">[% a.label | html %]</a>[% END %][% UNLESS loop.last %] &middot; [% END %][% END %]
+                    </p>
+                    [% END %]
+                    <div class="acct-tiles">
+                        [% FOREACH t IN sa.tiles %]
+                        <a class="acct-tile" href="[% t.url | html %]" target="_blank" rel="noopener">
+                            <i class="fas [% SWITCH t.module %][% CASE 'nextcloud_files' %]fa-folder[% CASE 'nextcloud_calendar' %]fa-calendar-alt[% CASE 'nextcloud_talk' %]fa-comments[% CASE %]fa-cloud[% END %]"></i>
+                            [% t.label | html %]
+                        </a>
+                        [% END %]
                     </div>
-
-                    <div class="form-actions">
-                        <button type="submit" class="btn btn-primary">Save Changes</button>
-                        <a href="[% c.uri_for('/user/profile') %]" class="btn btn-secondary">Cancel</a>
+                    [% IF sa.calendar_error %]
+                        <p class="acct-sub [% IF sa.rejected %]warning[% END %]">[% sa.calendar_error | html %][% IF sa.rejected %] Disconnect this account and link it again.[% END %]</p>
+                    [% ELSIF sa.calendars.size %]
+                        <ul class="acct-list">
+                        [% FOREACH cal IN sa.calendars %]
+                            [% bound = '' %][% FOREACH b IN sa.bindings %][% IF b.calendar == cal.uri %][% bound = b %][% END %][% END %]
+                            <li class="acct-cal">
+                                <span>
+                                    <strong>[% cal.name | html %]</strong>
+                                    [% IF cal.shared_by %]<span class="acct-badge">shared by [% cal.shared_by | html %]</span>[% END %]
+                                    [% IF bound %]<span class="acct-badge acct-badge--ok">[% bound.sitename | html %] &middot; [% bound.kind | html %] &middot; [% bound.direction | html %][% UNLESS bound.enabled %] &middot; off[% END %]</span>[% END %]
+                                </span>
+                                [% IF nextcloud.bindings_ready && cal.events %]
+                                <form method="POST" action="[% c.uri_for('/user/nextcloud/calendar/bind') %]">
+                                    <input type="hidden" name="csrf" value="[% account_csrf | html %]">
+                                    <input type="hidden" name="site_id" value="[% sa.site_id | html %]">
+                                    <input type="hidden" name="calendar" value="[% cal.uri | html %]">
+                                    <select name="kind" aria-label="Use for">
+                                        [% FOREACH k IN nextcloud.kinds %]<option value="[% k | html %]"[% IF (bound && bound.kind == k) || (!bound && k == 'none') %] selected[% END %]>[% k | html %]</option>[% END %]
+                                    </select>
+                                    <select name="direction" aria-label="Sync">
+                                        [% FOREACH d IN nextcloud.directions %]<option value="[% d | html %]"[% IF (bound && bound.direction == d) || (!bound && d == 'push') %] selected[% END %]>[% d | html %]</option>[% END %]
+                                    </select>
+                                    <label><input type="checkbox" name="enabled" value="1"[% IF !bound || bound.enabled %] checked[% END %]> on</label>
+                                    <button type="submit" class="btn btn-secondary">[% IF bound %]Update[% ELSE %]Use for [% sa.label | html %][% END %]</button>
+                                </form>
+                                [% END %]
+                            </li>
+                        [% END %]
+                        </ul>
+                        [% UNLESS nextcloud.bindings_ready %]<p class="acct-sub">Calendar settings are not available yet.</p>[% END %]
+                    [% ELSE %]
+                        <p class="acct-sub">No calendars yet.</p>
+                    [% END %]
+                    <details class="acct-details">
+                        <summary>Create a calendar in [% sa.nc_user | html %]</summary>
+                        <form method="POST" action="[% c.uri_for('/user/nextcloud/calendar/create') %]" class="form-row">
+                            <input type="hidden" name="csrf" value="[% account_csrf | html %]">
+                            <input type="hidden" name="site_id" value="[% sa.site_id | html %]">
+                            <div class="form-field"><label for="cal_name">Name</label><input type="text" id="cal_name" name="name" class="form-input" maxlength="100" required placeholder="HealthKitchen"></div>
+                            <div class="form-field"><label for="cal_uri">Id (optional)</label><input type="text" id="cal_uri" name="uri" class="form-input" maxlength="64" pattern="[a-z0-9][a-z0-9_-]{0,63}" placeholder="healthkitchen"></div>
+                            <div class="form-field" style="align-self: end;"><button type="submit" class="btn btn-primary">Create</button></div>
+                        </form>
+                    </details>
+                    <details class="acct-details">
+                        <summary>Disconnect [% sa.label | html %] ([% sa.nc_user | html %])</summary>
+                        <form method="POST" action="[% c.uri_for('/user/nextcloud/disconnect') %]">
+                            <input type="hidden" name="csrf" value="[% account_csrf | html %]">
+                            <input type="hidden" name="site_id" value="[% sa.site_id | html %]">
+                            <p class="acct-sub">Revokes Comserv's app password for this account on Nextcloud. Your Nextcloud account and files stay.</p>
+                            <label><input type="checkbox" name="confirm" value="yes"> Yes, disconnect</label>
+                            <button type="submit" class="btn btn-delete">Disconnect</button>
+                        </form>
+                    </details>
                     </div>
+                    [% END %]
+                    [% END %]
+                </section>
 
-                </form>
-            </div>
-
-            <div class="content-section" style="border-top: 2px solid #dc3545; margin-top: 2rem; padding-top: 1rem;">
-                <h3 style="color: #dc3545;">Danger Zone</h3>
-                <p>These actions are permanent and cannot be undone.</p>
-                <div class="form-actions">
-                    <a href="[% c.uri_for('/user/change_password') %]" class="btn btn-secondary">Change Password</a>
+                <!-- Danger zone -->
+                <section class="acct-card acct-card--danger acct-card--wide" id="danger">
+                    <h3><i class="fas fa-exclamation-triangle"></i> Danger zone</h3>
+                    <p>Deleting your account is permanent and cannot be undone.</p>
                     <a href="[% c.uri_for('/user/delete_account') %]" class="btn btn-delete"
-                       onclick="return confirm('Are you sure you want to delete your account? This cannot be undone.');">
-                        Delete Account
-                    </a>
-                </div>
+                       onclick="return confirm('Are you sure you want to delete your account? This cannot be undone.');">Delete account</a>
+                </section>
+
             </div>
-
         </div>
-
     </div>
-
 </div>
+<script src="[% c.uri_for('/static/js/account-nextcloud.js') %]?v=20261208c"></script>

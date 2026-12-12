@@ -229,7 +229,7 @@ code fragments of 2026-11-29/30. Todo #2666 done with its clock closed.
 
 ---
 
-## 12. Recent session — newsletter editor workflow docs (2026-12-05, mailnewletter)
+## 12. Recent session - newsletter editor workflow docs (2026-12-05, mailnewletter)
 
 The member guide and a new workflow plan now match the code: a newsletter is the named
 publication, an issue is one edition, management opens Create Issue, and that page creates

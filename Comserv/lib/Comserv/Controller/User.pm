@@ -1105,6 +1105,20 @@ sub settings :Local {
         return;
     }
 
+    # Dashboard cards (Dec 8 2026, todo #2991): sites/roles and the user's own
+    # Nextcloud link. Each block fails soft so the profile form always shows.
+    my @site_roles;
+    eval {
+        my $rs = $user->can('user_site_roles') ? $user->user_site_roles : undef;
+        while ($rs && (my $usr = $rs->next)) {
+            my $site = $usr->site_id ? $c->model('DBEncy')->resultset('Site')->find($usr->site_id) : undef;
+            push @site_roles, { sitename => ($site ? $site->name : 'site#' . ($usr->site_id // '?')), role_name => ($usr->role || 'Unknown') };
+        }
+        1;
+    } or $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__, 'settings', "Site roles not loaded: $@");
+    my $nc = eval { $c->controller('UserNextcloud')->dashboard_data($c, $user) };
+    $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__, 'settings', "Nextcloud card not loaded: $@") unless $nc;
+
     # Set template and stash data
     $c->stash(
         user => {
@@ -1113,7 +1127,11 @@ sub settings :Local {
             last_name => $user->last_name,
             email => $user->email,
             email_notifications => eval { $user->email_notifications } || 0,
+            roles => $c->session->{roles} || [],
         },
+        site_roles   => \@site_roles,
+        nextcloud    => $nc || { error => 'Nextcloud status could not be loaded.' },
+        account_csrf => eval { $c->controller('UserNextcloud')->csrf_token($c) } || '',
         template => 'user/settings.tt'
     );
 

@@ -61,13 +61,10 @@ our %THRASH_LIMITS = (
 # model.default 'openrouter/cohere/...' with provider openrouter -> HTTP 400 'not a valid
 # model ID' -> every new session fell through fallback_providers to paid v4-pro).
 our @CANDIDATES = (
-    # Nov 12 2026 (Shanta): ernie-5.5-flash-preview:free ahead of north-mini (Crouton Alpha gone).
-    # NOTE Dec 8 2026: ernie is no longer free on OpenRouter, so this hardcoded tail entry is a dead
-    # hop; data/ai_model_chains.json hermes_fallback_chain (_chains_20261208) no longer lists it.
-    # Removing it here needs t/ai_hermes_overrun_guard.t and $FREE_SAFE updated too - left for Shanta.
-    { name => 'openrouter/baidu/ernie-5.5-flash-preview:free', provider => 'openrouter',
-      default => 'baidu/ernie-5.5-flash-preview:free', base_url => 'https://openrouter.ai/api/v1',
-      api_mode => 'chat_completions', health => 'openrouter|baidu/ernie-5.5-flash-preview:free', free => 1 },
+    # Dec 11 2026: ernie-5.5-flash-preview:free removed. It is no longer free, and
+    # hermes_fallback_chain in data/ai_model_chains.json (_chains_20261208) does not
+    # list it. chain_candidates appends any leftover @CANDIDATES entry as a last-resort
+    # hop, so leaving ernie here still routed the guard to it.
     # Nov 22 2026 (Shanta): north-mini-code:free removed (gone from OpenRouter).
     # Oct 13 2026 (Shanta): north-mini free, then 64K Ollama, then the rest.
     { name => 'ollama-launch/gemma4-64k:latest', provider => 'ollama-launch',
@@ -98,9 +95,9 @@ our @PAID_WATCH     = ('deepseek-v4-pro', 'tencent/hy4-preview', 'x-ai/grok', 'q
 # every run sweeps config default, aliases, fallback, auxiliary and delegation (or_grok_block_plan).
 our $OR_GROK_RE     = qr{(?:^openrouter/.*grok|^x-ai/|/x-ai/|^~?x-ai/)}i;
 # Nov 12 2026 (Shanta): when Super Grok is unavailable the switch target is particle-1 (cap_exempt);
-# $FREE_SAFE is the first free step, ahead of north-mini.
+# $FREE_SAFE is the first free OpenRouter step still in the JSON chain (nemotron).
 our $SWITCH_SAFE    = { provider => 'openrouter', default => 'particle-ai/particle-1' };
-our $FREE_SAFE      = { provider => 'openrouter', default => 'baidu/ernie-5.5-flash-preview:free' };
+our $FREE_SAFE      = { provider => 'openrouter', default => 'nvidia/nemotron-3.5-lightning:free' };
 our $PAID_WATCH_RE  = do { my $a = join '|', map { quotemeta } @PAID_WATCH; qr/$a/i };
 our $OR_MODELS_URL  = 'https://openrouter.ai/api/v1/models';
 our $OR_CACHE_TTL   = 6 * 3600;
@@ -737,7 +734,7 @@ sub supergrok_daily_target {
     my ($sg) = @_;
     my $m = { provider => $sg->{switch_provider} || 'openrouter', default => $sg->{switch_model} || $SWITCH_SAFE->{default},
               base_url => $sg->{switch_base_url} || 'https://openrouter.ai/api/v1', api_mode => $sg->{switch_api_mode} || 'chat_completions' };
-    $m->{default} = $FREE_SAFE->{default} if $m->{default} =~ $BANNED_RE || $m->{default} =~ /glm/i;   # Oct 13: glm removed; Nov 12: free step is ernie
+    $m->{default} = $FREE_SAFE->{default} if $m->{default} =~ $BANNED_RE || $m->{default} =~ /glm/i;   # Oct 13: glm removed; Dec 11: free step is nemotron
     return $m;
 }
 

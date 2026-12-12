@@ -703,9 +703,9 @@ sub build_for_user {
         $class->load_user_day($schema, $user, $date, %opts);
     } || { date => $date, sites => [], items => [] };
     my $items = [ map { { %$_ } } @{ $out->{items} || [] } ];
-    # One agenda for every consumer: the email and My day both ask for the
-    # full form (no group cap, P8+ kept). Pass full => 0 for the short form.
-    my $full   = exists $opts{full} ? ($opts{full} ? 1 : 0) : 1;
+    # Short form unless the caller asks. My day passes full => 1, and
+    # send_agenda does too. Other callers keep the capped agenda.
+    my $full   = $opts{full} ? 1 : 0;
     my $agenda = $class->build($items, schema => $schema, full => $full);
     return {
         date     => $out->{date} || $date,
@@ -746,7 +746,10 @@ sub send_agenda {
     my $schema  = $opts{schema} || eval { $c->model('DBEncy') };
     return { ok => 0, error => 'no schema' } unless $schema;
 
-    my $day = $opts{day} || $class->build_for_user($schema, $user, $date, %opts);
+    # The email asks for the full form. build_for_user stays short unless told.
+    my $day = $opts{day} || $class->build_for_user(
+        $schema, $user, $date, %opts, (exists $opts{full} ? () : (full => 1)),
+    );
     my $agenda = $day->{agenda};
     my $label  = $class->date_label($date);
     my $html   = $class->render_html($agenda, date => $date, date_label => $label);

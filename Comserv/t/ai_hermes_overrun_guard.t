@@ -36,10 +36,10 @@ is $G->can('decide')->(thrash => 30, openrouter => { ok => 0 }, state => {})->{a
 
 # pick_target
 my $pick = $G->can('pick_target');
-is $pick->(health => {}, ollama_models => undef, or_ids => $IDS, kind => 'caps')->{name}, 'openrouter/baidu/ernie-5.5-flash-preview:free', 'cheapest free first (Nov 12: ernie ahead of north-mini)';
-is $pick->(health => {}, ollama_models => undef, or_ids => $IDS, kind => 'caps')->{default}, 'baidu/ernie-5.5-flash-preview:free', 'written id has no openrouter/ prefix';
-is $pick->(or_ids => $IDS, kind => 'caps', health => { 'openrouter|baidu/ernie-5.5-flash-preview:free' => { state => 'open' } })->{name},
-   'openrouter/nvidia/nemotron-3.5-lightning:free', 'skip open circuit (ernie down -> nemotron; north-mini removed Nov 22 2026)';
+is $pick->(health => {}, ollama_models => undef, or_ids => $IDS, kind => 'caps')->{name}, 'openrouter/nvidia/nemotron-3.5-lightning:free', 'cheapest free first (Dec 11: nemotron; ernie removed)';
+is $pick->(health => {}, ollama_models => undef, or_ids => $IDS, kind => 'caps')->{default}, 'nvidia/nemotron-3.5-lightning:free', 'written id has no openrouter/ prefix';
+is $pick->(or_ids => $IDS, kind => 'caps', ollama_models => ['gemma4-64k:latest'], health => { 'openrouter|nvidia/nemotron-3.5-lightning:free' => { state => 'open' } })->{name},
+   'ollama-launch/gemma4-64k:latest', 'skip open circuit (nemotron down -> gemma)';
 my $both_open = { 'openrouter|baidu/ernie-5.5-flash-preview:free' => { state => 'open' }, 'openrouter|cohere/north-mini-code:free' => { state => 'open' }, 'openrouter|nvidia/nemotron-3.5-lightning:free' => { state => 'open' } };
 is $pick->(or_ids => $IDS, health => $both_open, ollama_models => ['gemma4-64k:latest'])->{provider}, 'ollama-launch', 'ollama when OR free open';
 is $pick->(or_ids => $IDS, health => $both_open, ollama_models => undef), undef, 'none working -> undef (pause)';
@@ -199,16 +199,16 @@ is $G->can('restore_model_decision')->(current_default => 'openrouter/cohere/nor
     my $t = $pick->(or_ids => $IDS, supergrok => $SG_OK, kind => 'thrash', ollama_models => []);
     is $t->{provider}, 'xai-oauth', 'thrash prefers Super Grok'; is $t->{default}, 'grok-4.7', 'Super Grok id (Oct 31: grok-4.7)';
     is $pick->(or_ids => $IDS, supergrok => $SG_OK, kind => 'caps')->{default}, 'grok-4.7', '$ caps + Super Grok budget -> grok-4.7 (proposal #34a, eval report 35)';
-    is $pick->(or_ids => $IDS, supergrok => { %$SG_OK, locked => 1 }, kind => 'caps')->{default}, 'baidu/ernie-5.5-flash-preview:free', '$ caps, Super Grok locked -> free';
-    is $pick->(or_ids => $IDS, supergrok => { %$SG_OK, locked => 1 }, kind => 'thrash')->{default}, 'baidu/ernie-5.5-flash-preview:free', 'locked Super Grok -> free';
-    is $pick->(or_ids => $IDS, supergrok => { %$SG_OK, mode => 'openrouter' }, kind => 'thrash')->{default}, 'baidu/ernie-5.5-flash-preview:free', 'Super Grok exhausted -> free';
+    is $pick->(or_ids => $IDS, supergrok => { %$SG_OK, locked => 1 }, kind => 'caps')->{default}, 'nvidia/nemotron-3.5-lightning:free', '$ caps, Super Grok locked -> free';
+    is $pick->(or_ids => $IDS, supergrok => { %$SG_OK, locked => 1 }, kind => 'thrash')->{default}, 'nvidia/nemotron-3.5-lightning:free', 'locked Super Grok -> free';
+    is $pick->(or_ids => $IDS, supergrok => { %$SG_OK, mode => 'openrouter' }, kind => 'thrash')->{default}, 'nvidia/nemotron-3.5-lightning:free', 'Super Grok exhausted -> free';
     is $pick->(or_ids => { 'nvidia/nemotron-3.5-lightning:free' => 1 }, kind => 'caps')->{default}, 'nvidia/nemotron-3.5-lightning:free', 'id missing from OR list skipped';
     is $pick->(or_ids => undef, kind => 'caps', ollama_models => ['gemma4-64k:latest'])->{provider}, 'ollama-launch', 'OR list unknown -> no OpenRouter write';
 
     my $fc = $G->can('fallback_chain')->(or_ids => $IDS, supergrok => $SG_OK, ollama_models => undef);
     is_deeply [ map { "$_->{provider}/$_->{model}" } @$fc ],
-        [ 'openrouter/baidu/ernie-5.5-flash-preview:free', 'ollama-launch/gemma4-64k:latest',
-          'openrouter/nvidia/nemotron-3.5-lightning:free' ], 'permanent chain (Nov 22: ernie > 64K Ollama > nemotron; north-mini removed)';
+        [ 'ollama-launch/gemma4-64k:latest',
+          'openrouter/nvidia/nemotron-3.5-lightning:free' ], 'permanent chain (Dec 11: 64K Ollama > nemotron; ernie removed)';
     ok !grep({ $_->{model} =~ /grok-build/ } @$fc), 'chain never grok-build';
     ok !grep({ $_->{model} =~ /v4-pro/ } @$fc), 'chain never v4-pro';
 
@@ -223,7 +223,7 @@ is $G->can('restore_model_decision')->(current_default => 'openrouter/cohere/nor
         title_generation => { provider => 'openrouter', model => 'deepseek/deepseek-v4-flash' },
         compression => { provider => 'auto', model => '' },
         vision => { provider => 'openrouter', model => 'nvidia/nemotron-3.5-lightning:free' } });
-    is_deeply $ax, { title_generation => { provider => 'openrouter', model => 'baidu/ernie-5.5-flash-preview:free' } }, 'aux paid -> valid :free; free/auto kept';
+    is_deeply $ax, { title_generation => { provider => 'openrouter', model => 'nvidia/nemotron-3.5-lightning:free' } }, 'aux paid -> valid :free; free/auto kept';
     is_deeply $G->can('aux_plan')->(or_ids => undef, auxiliary => { t => { provider => 'openrouter', model => 'deepseek/deepseek-v4-pro' } }),
         { t => { provider => 'auto', model => '' } }, 'aux with no validated free -> auto';
 
@@ -299,7 +299,7 @@ sub cb_for {
     unlike $cfg, qr/v4-pro/, 'trip removed v4-pro fallback';
     like $cfg, qr/fallback_providers:\n(?:  - provider: xai\n    model: grok-4\.7\n)?  - provider: openrouter\n    model: baidu\/ernie-5\.5-flash-preview:free/, q{fallback chain: optional paid x.ai, then first free (Nov 12: ernie)};
     unlike $cfg, qr/grok-build-0\.1\n  - provider/, 'no grok-build fallback entry';
-    like $cfg, qr/title_generation:\n    provider: openrouter\n    model: baidu\/ernie-5\.5-flash-preview:free/, 'aux title_generation -> :free';
+    like $cfg, qr/title_generation:\n    provider: openrouter\n    model: nvidia\/nemotron-3\.5-lightning:free/, 'aux title_generation -> :free';
     like $cfg, qr/toolsets:\n  - hermes-cli/, 'rest of config intact';
     is $g->read_aliases->{code}, 'xai-oauth/grok-build-0.1', 'Super Grok coding alias untouched';
     is $g->read_aliases->{delegate}, 'xai-oauth/grok-4.7', 'paid delegate alias -> Super Grok grok-4.7 while tripped';
@@ -559,7 +559,7 @@ sub cb_for {
     my $p = $G->can('build_restore_plan')->(%ctx, state => $st, supergrok => $sg, now => $now);
     is $p->{model}{default}, 'cohere/north-mini-code:free', 'restore during daily lock -> cheap model, not grok-4.7';
     is $p->{aliases}{code}, 'openrouter/cohere/north-mini-code:free', '... code alias cheap';
-    is $G->can('supergrok_daily_target')->({ switch_model => 'z-ai/glm-5.3-flash' })->{default}, 'baidu/ernie-5.5-flash-preview:free', 'stale glm switch_model -> first free (Nov 12: ernie)';
+    is $G->can('supergrok_daily_target')->({ switch_model => 'z-ai/glm-5.3-flash' })->{default}, 'nvidia/nemotron-3.5-lightning:free', 'stale glm switch_model -> first free (Dec 11: nemotron)';
     ok $p->{daily_lock}, '... flagged';
     $p = $G->can('build_restore_plan')->(%ctx, state => $st, supergrok => { %$sg, lock_date => '2026-10-08' }, now => $now);
     is $p->{model}{default}, 'grok-4.7', 'new PT day -> restore grok-4.7';
@@ -586,7 +586,7 @@ sub cb_for {
     ok !$G->can('is_or_grok')->('xai-oauth', 'grok-4.7'), 'xai-oauth grok-4.7 allowed';
     ok !$G->can('is_or_grok')->('', 'xai-oauth/grok-4.7'), 'xai-oauth alias allowed';
     is $G->can('fix_alias_value')->('openrouter/x-ai/grok-4.7', $open), 'xai-oauth/grok-4.7', 'alias -> Super Grok when open';
-    is $G->can('fix_alias_value')->('openrouter/x-ai/grok-4.7', $shut), 'openrouter/baidu/ernie-5.5-flash-preview:free', 'alias -> first free when Super Grok shut';
+    is $G->can('fix_alias_value')->('openrouter/x-ai/grok-4.7', $shut), 'openrouter/nvidia/nemotron-3.5-lightning:free', 'alias -> first free when Super Grok shut';
     is $G->can('fix_alias_value')->('openrouter/tencent/hy3', $open), 'openrouter/tencent/hy3', 'non-grok untouched';
     my $p = $G->can('or_grok_block_plan')->(
         current_model => { provider => 'openrouter', default => 'x-ai/grok-4.7', base_url => 'https://openrouter.ai/api/v1', api_mode => 'chat_completions' },
@@ -596,7 +596,7 @@ sub cb_for {
         delegation => { provider => 'openrouter', model => 'deepseek/deepseek-v4-flash' },
         supergrok => $shut);
     is $p->{model}{provider}, 'openrouter', 'model rewritten';
-    is $p->{model}{default}, 'baidu/ernie-5.5-flash-preview:free', 'to first free when shut';
+    is $p->{model}{default}, 'nvidia/nemotron-3.5-lightning:free', 'to first free when shut';
     is_deeply [ keys %{ $p->{aliases} } ], ['paidgrok'], 'only the grok alias rewritten';
     is scalar @{ $p->{fallback} }, 2, 'fallback grok replaced with first free (ernie) and north-mini kept';
     ok $p->{auxiliary}{vision}, 'aux grok rewritten';
@@ -612,7 +612,7 @@ sub cb_for {
     is $pick->(or_ids => $IDS, supergrok => $SG, kind => 'caps')->{default}, 'grok-4.7', 'caps + SG 60% -> grok-4.7 (xai-oauth)';
     is $pick->(or_ids => $IDS, supergrok => $SG, kind => 'caps')->{provider}, 'xai-oauth', 'grok-4.7 via xai-oauth';
     my $hi = { %$SG, build => 98, daily_budget => { remaining_today_pct => '10', used_now_pct => '98' } };
-    is $pick->(or_ids => $IDS, supergrok => $hi, kind => 'caps')->{default}, 'baidu/ernie-5.5-flash-preview:free', 'caps + SG 98% -> first free';
+    is $pick->(or_ids => $IDS, supergrok => $hi, kind => 'caps')->{default}, 'nvidia/nemotron-3.5-lightning:free', 'caps + SG 98% -> first free';
     is $pick->(or_ids => {}, supergrok => $hi, kind => 'caps', ollama_models => []), undef, 'caps, no SG budget, no free -> pause, not Super Grok build';
 }
 

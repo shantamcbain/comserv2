@@ -56,8 +56,10 @@
             <div class="doc-info">
                 <p class="doc-body"><strong>Verified live.</strong> On 3 Dec 2026 at 7:09 AM PT, Shanta confirmed
                 <code>https://cloud.computersystemconsulting.ca/status.php</code> returns HTTP 200 from her workstation.
-                Installed Nextcloud version is 34.0.6 (<code>nextcloud:stable-apache</code>). 35.0.3 is available; do not update until backups in
-                <a href="#backups" class="doc-link">section 8</a> exist.</p>
+                That observation was 34.0.6; the instance has since been upgraded to <strong>35.0.4.3</strong> on the floating
+                <code>nextcloud:stable-apache</code> tag (see <a href="#updates" class="doc-link">section 9</a>). The three-part backup in
+                <a href="#backups" class="doc-link">section 8</a> is still incomplete - the dashboard now snapshots the database and the
+                <code>nextcloud_html</code> volume before an upgrade, but the NFS copy is manual.</p>
             </div>
             <p class="doc-backtop"><a href="#toc">&#8593; Back to Top</a></p>
         </div>
@@ -116,7 +118,7 @@
                 <tr>
                     <td class="doc-td"><code>app</code></td>
                     <td class="doc-td"><code>nextcloud:stable-apache</code></td>
-                    <td class="doc-td">Currently 34.0.6. Published on host port 8080. Application data is mounted from <code>/mnt/ncdata</code>. The HTML/config volume is a Docker volume, separate from NFS data.</td>
+                    <td class="doc-td">Runs <strong>35.0.4.3</strong>, upgraded 2026-12-11. Published on host port 8080. Application data is mounted from <code>/mnt/ncdata</code>. The HTML/config tree is the named Docker volume <code>nextcloud_html</code> at <code>/var/www/html</code>, separate from NFS data. Store-installed apps live in its <code>custom_apps</code>, which the image's upgrade sync excludes from its <code>--delete</code> pass, so they survive an image update.</td>
                 </tr>
                 <tr class="doc-tr-alt">
                     <td class="doc-td"><code>cloudflared</code></td>
@@ -257,9 +259,10 @@ docker compose exec -u www-data app php occ status</pre></div>
             <p class="doc-body">A complete backup needs all three of the following, together. Restoring only one of them is not enough:</p>
             <ol class="doc-body">
                 <li><strong>Database dump</strong> of the MariaDB <code>db</code> service (the Nextcloud schema).</li>
-                <li><strong>HTML / config volume</strong> of the <code>app</code> service (Nextcloud code, <code>config.php</code>, apps).</li>
+                <li><strong>HTML / config volume</strong> - the named volume <code>nextcloud_html</code> mounted at <code>/var/www/html</code> of the <code>app</code> service (Nextcloud code, <code>config.php</code>, and <code>custom_apps</code>, where store apps are installed).</li>
                 <li><strong>NFS data</strong> at <code>/mnt/ncdata</code> (user files on Sunfire). Include this in the existing NFS / vzdump backup routine when #2832 is carried out.</li>
             </ol>
+            <p class="doc-body">The dashboard's <em>Rebuild container</em> action takes the first two of these automatically before it pulls: a MariaDB dump and a <code>tar.gz</code> of <code>nextcloud_html</code>, both written to <code>/mnt/ncdata/upgrade-backups</code> and pruned after 14 days. It aborts before recreating anything if either dump fails or looks too small. The NFS copy is still manual, so #2832 remains open.</p>
             <p class="doc-body">#2832 also still needs written restore steps, monitoring, and a first successful update or dry-run of the procedure in the next section.</p>
             <p class="doc-backtop"><a href="#toc">&#8593; Back to Top</a></p>
         </div>
@@ -268,10 +271,10 @@ docker compose exec -u www-data app php occ status</pre></div>
     <div class="row">
         <div class="col-100">
             <h2 id="updates" class="doc-h2">9. Update policy</h2>
-            <p class="doc-body">Current release is Nextcloud 34.0.6. 35.0.3 is already available on the <code>stable</code> channel. <strong>Do not move to 35.x until #2832 backups exist.</strong> Before any major or minor update:</p>
+            <p class="doc-body">The instance runs <strong>35.0.4.3</strong>, upgraded 2026-12-11 17:49 UTC from 34.0.6.2 through the dashboard's Rebuild container button: database and html-volume dumps, then an image pull, then <code>occ upgrade</code> in the entrypoint. That upgrade ran before #2832's three-part backup existed, so the NFS data copy is the piece still missing. Before any later major or minor update:</p>
             <ol class="doc-body">
                 <li>Take a database dump, a copy of the HTML/config volume, and a consistent copy of <code>/mnt/ncdata</code>.</li>
-                <li>Read the upstream Nextcloud 35 release notes and app compatibility (Calendar, Contacts, and any later apps).</li>
+                <li>Read the upstream release notes for the target version and its app compatibility. The apps on this instance are <code>calendar</code>, <code>contacts</code>, <code>spreed</code> (Talk), plus <code>openrouter_connector</code> and <code>regibase</code> in <code>custom_apps</code>; an app that the new version will not load is disabled by <code>occ upgrade</code>, not deleted.</li>
                 <li>Update the compose image pin / <code>nextcloud:stable-apache</code> in a planned window, then run <code>occ upgrade</code> as <code>www-data</code> if the image does not do it automatically.</li>
                 <li>Confirm login at the public hostname and <code>/status.php</code> after the update.</li>
             </ol>

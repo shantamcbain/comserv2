@@ -1,0 +1,58 @@
+/* Account dashboard (user/settings.tt) - v1.0 2026-12-08, todo #2991.
+   Theme-aware: colours come from the theme variables, no hardcoded light backgrounds. */
+.acct-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+    gap: var(--spacing-medium, 1rem);
+    align-items: start;
+}
+.acct-card {
+    border: 1px solid var(--border-color, #dee2e6);
+    border-radius: 8px;
+    background-color: var(--card-bg, var(--bg-secondary, transparent));
+    color: var(--text-color, #212529);
+    padding: var(--spacing-medium, 1rem);
+    min-width: 0;
+}
+.acct-card--wide { grid-column: 1 / -1; }
+.acct-card h3 { margin: 0 0 0.5rem; color: var(--text-color, #212529); }
+.acct-card .acct-sub { color: var(--text-muted-color, #6c757d); margin: 0 0 0.75rem; font-size: 0.9rem; }
+.acct-card .form-row { display: flex; flex-wrap: wrap; gap: 0.75rem; }
+.acct-card .form-field { flex: 1 1 180px; min-width: 0; }
+.acct-card .form-input, .acct-card select { width: 100%; box-sizing: border-box; }
+.acct-card--danger { border-color: var(--danger-color, #dc3545); }
+.acct-card--danger h3 { color: var(--danger-color, #dc3545); }
+.acct-list { list-style: none; padding: 0; margin: 0; }
+.acct-list li { padding: 0.35rem 0; border-bottom: 1px solid var(--border-color, #dee2e6); }
+.acct-list li:last-child { border-bottom: 0; }
+.acct-badge {
+    display: inline-block; padding: 0.1rem 0.5rem; border-radius: 999px; font-size: 0.8rem;
+    border: 1px solid var(--border-color, #dee2e6); color: var(--text-color, #212529);
+}
+.acct-badge--ok { border-color: var(--success-color, #28a745); }
+.acct-tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(110px, 1fr)); gap: 0.5rem; margin: 0.5rem 0 1rem; }
+.acct-tile {
+    display: block; text-align: center; padding: 0.75rem 0.5rem; border-radius: 6px;
+    border: 1px solid var(--border-color, #dee2e6); color: var(--link-color, var(--text-color, #212529));
+    text-decoration: none; background-color: var(--bg-secondary, transparent);
+}
+.acct-tile:hover, .acct-tile:focus { box-shadow: 0 3px 10px rgba(0, 0, 0, 0.12); }
+.acct-tile i { display: block; font-size: 1.4rem; margin-bottom: 0.25rem; }
+.acct-cal { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0.5rem; align-items: center; }
+.acct-cal form { display: flex; flex-wrap: wrap; gap: 0.35rem; align-items: center; }
+.acct-details summary { cursor: pointer; margin: 0.5rem 0; }
+.acct-mode label { display: block; margin: 0.25rem 0; }
+@media (max-width: 600px) {
+    .acct-grid { grid-template-columns: 1fr; }
+    .acct-cal form { width: 100%; }
+}
+/* v1.1 2026-12-08: multi-account Nextcloud card */
+.acct-panel { margin: 0.5rem 0; }
+.acct-panel[hidden], #nc-short-warn[hidden], #nc-flow-link[hidden] { display: none; }
+.acct-card .warning { border: 1px solid var(--warning-color, #ffc107); border-radius: 6px; padding: 0.5rem 0.75rem; margin: 0.5rem 0; color: var(--text-color, #212529); }
+.acct-card hr { border: 0; border-top: 1px solid var(--border-color, #dee2e6); margin: 1rem 0; }
+/* v1.2 2026-12-08: Login Flow status states */
+.acct-card .acct-flow--wait { color: var(--text-color, #212529); font-weight: 600; }
+.acct-card .acct-flow--ok { color: var(--success-color, #28a745); font-weight: 600; }
+.acct-card .acct-flow--error { color: var(--danger-color, #dc3545); font-weight: 600; }
+#nc-flow-check { margin-top: 0.25rem; }

@@ -140,4 +140,38 @@ for my $rule ('daily', 'FREQ=DAILY') {
     is("$e{start_dt}|$e{end_dt}", '2026-12-08 23:30:00|2026-12-09 00:30:00', 'duration crossing midnight kept');
 }
 
+# ---- link back to the todo (Dec 9 2026): URL property + first DESCRIPTION line
+{
+    my $NC = 'Comserv::Util::NextcloudCalDAV';
+    local $ENV{COMSERV_PUBLIC_BASE_URL};
+    delete $ENV{COMSERV_PUBLIC_BASE_URL};
+    is($NC->public_base_url, 'https://computersystemconsulting.ca', 'default public base URL');
+    is($NC->todo_link(2989), 'https://computersystemconsulting.ca/todo/details?record_id=2989', 'todo link');
+    $ENV{COMSERV_PUBLIC_BASE_URL} = 'http://workstation.local:3001/';
+    is($NC->todo_link(5), 'http://workstation.local:3001/todo/details?record_id=5', 'env overrides base URL, trailing slash dropped');
+    $ENV{COMSERV_PUBLIC_BASE_URL} = 'javascript:alert(1)';
+    is($NC->public_base_url, 'https://computersystemconsulting.ca', 'invalid env ignored');
+    delete $ENV{COMSERV_PUBLIC_BASE_URL};
+    ok(!defined $NC->todo_link('abc'), 'non-numeric id -> no link');
+
+    my $e = { uid => 'todo-2989@comserv', summary => 'Dentist', start_date => '2026-12-10', description => "Bring card\nSecond line" };
+    $NC->add_todo_link($e, 2989);
+    is($e->{url}, 'https://computersystemconsulting.ca/todo/details?record_id=2989', 'URL field set');
+    is($e->{description}, "Open in Comserv: https://computersystemconsulting.ca/todo/details?record_id=2989\n\nBring card\nSecond line",
+        'description: link line, blank line, existing text');
+    my $again = $e->{description};
+    $NC->add_todo_link($e, 2989);
+    is($e->{description}, $again, 'not duplicated on a second pass');
+    my $empty = { uid => 'todo-1@comserv', summary => 'x', start_date => '2026-12-10' };
+    $NC->add_todo_link($empty, 1);
+    is($empty->{description}, 'Open in Comserv: https://computersystemconsulting.ca/todo/details?record_id=1', 'empty description -> just the link line');
+
+    my $ics = $NC->ics_for($e, '2026-12-09 00:00:00');
+    (my $flat = $ics) =~ s/\r\n //g;
+    like($flat, qr/^URL:https:\/\/computersystemconsulting\.ca\/todo\/details\?record_id=2989\r$/m, 'ICS has URL property');
+    like($flat, qr/^DESCRIPTION:Open in Comserv: https:\/\/computersystemconsulting\.ca\/todo\/details\?record_id=2989\\n\\nBring card\\nSecond line\r$/m,
+        'ICS DESCRIPTION starts with the link line');
+    is(scalar(() = $flat =~ /Open in Comserv:/g), 1, 'link line appears once in the ICS');
+}
+
 done_testing;

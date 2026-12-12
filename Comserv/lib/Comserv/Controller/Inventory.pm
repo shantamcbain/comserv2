@@ -612,6 +612,18 @@ sub item_add :Path('/Inventory/item/add') :Args(0) {
     );
 }
 
+# Public entry points. Other controllers (FilamentSheet) call these, not the
+# underscored helpers, so the argument order stays in one place.
+sub find_item_by_barcode {
+    my $self = shift;
+    return $self->_find_item_by_barcode(@_);
+}
+
+sub create_inventory_item {
+    my $self = shift;
+    return $self->_create_item(@_);
+}
+
 # Find one inventory item by barcode. barcode has no unique constraint, so this
 # is search()->first, never find(). $type only narrows; omit it for the
 # duplicate guard. Numeric codes are also matched in normalised form.
@@ -633,8 +645,10 @@ sub _find_item_by_barcode {
     if ($norm) {
         push @or, \[ "REPLACE(REPLACE(barcode, ' ', ''), '-', '') = ?", $norm ];
     }
-    # barcode is varchar(100). A long datasheet URL is stored in notes instead.
-    if ($raw =~ m{\Ahttps?://}i && length($raw) > 100) {
+    # barcode is varchar(100). Anything longer cannot live in the column, so
+    # _create_item/_barcode_store keep it in notes — a datasheet URL and any
+    # other over-long code alike — and the match has to happen there.
+    if (length($raw) > 100) {
         my $esc = $raw;
         $esc =~ s/([%_\\])/\\$1/g;
         push @or, { notes => { like => '%' . $esc . '%' } };
@@ -654,7 +668,10 @@ sub _barcode_store {
     $raw =~ s/^\s+|\s+$//g;
     require Comserv::Util::HealthKitchen;
     my $norm = Comserv::Util::HealthKitchen->new->normalize_upc($raw);
-    # Column is varchar(100). A longer datasheet URL is kept in notes, not truncated here.
+    # Column is varchar(100), so an over-long value cannot be stored here. It is
+    # NOT dropped: the caller puts it in notes (see _create_item / api_item_update)
+    # and _find_item_by_barcode matches long codes there. Callers must treat undef
+    # as "keep the long value in notes", never as "clear the barcode".
     return undef if length($raw) > 100;
     return $norm || $raw;
 }
@@ -670,12 +687,22 @@ sub _apply_filament_pdf {
     # Caller (Controller::FilamentSheet) already fetched the datasheet; do not fetch twice.
     return if $p->{filament_pdf_checked};
     return unless defined $p->{barcode} && $p->{barcode} =~ m{\Ahttps?://\S+\z}i;
+    require Comserv::Util::ProductLookup;
+    # Same gate the filament sheet page uses. This path is reachable from a
+    # plain Add Item with category 3d_filament, so it must not rely on the
+    # caller having checked the URL: a private or non-web address is refused
+    # here before any fetch.
+    my ($url_ok, $url_why) = Comserv::Util::ProductLookup->url_is_public($p->{barcode});
+    unless ($url_ok) {
+        $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__, '_create_item',
+            "filament PDF fill skipped: URL refused ($url_why)");
+        return;
+    }
     my $look = eval {
-        require Comserv::Util::ProductLookup;
         Comserv::Util::ProductLookup->lookup($c, barcode => $p->{barcode}, save => 0);
     };
     if ($@) {
-        $self->logging->log_with_details($c, 'warning', __FILE__, __LINE__, '_create_item',
+        $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__, '_create_item',
             "filament PDF fill failed: $@");
         return;
     }
@@ -733,15 +760,22 @@ sub _create_item {
     $cat = $p->{category} unless defined $cat && $cat ne '';
 
     my $stored_barcode = $self->_barcode_store($p->{barcode});
-    # barcode is varchar(100), so a long datasheet URL is kept in notes. That is
-    # how the spool is found again. After the PDF fill so its notes survive.
-    if (!defined $stored_barcode && defined $p->{barcode} && $p->{barcode} =~ m{\Ahttps?://\S+\z}i) {
-        my $url = $p->{barcode};
-        $url =~ s/^\s+|\s+$//g;
-        if (!defined $p->{notes} || $p->{notes} eq '') {
-            $p->{notes} = $url;
-        } elsif (CORE::index($p->{notes}, $url) < 0) {
-            $p->{notes} = $url . "\n" . $p->{notes};
+    # barcode is varchar(100). Anything longer is kept in notes, not dropped:
+    # a datasheet URL, and a long non-URL code the same way. After the PDF fill
+    # so its notes survive. The column stays empty either way.
+    if (!defined $stored_barcode && defined $p->{barcode} && $p->{barcode} =~ /\S/) {
+        my $raw = $p->{barcode};
+        $raw =~ s/^\s+|\s+$//g;
+        if (length($raw) > 100) {
+            if (!defined $p->{notes} || $p->{notes} eq '') {
+                $p->{notes} = $raw;
+            } elsif (CORE::index($p->{notes}, $raw) < 0) {
+                $p->{notes} = $raw . "\n" . $p->{notes};
+            }
+            if ($raw !~ m{\Ahttps?://}i) {
+                $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__, '_create_item',
+                    'barcode longer than 100 characters is not a URL; stored in notes, barcode column left empty');
+            }
         }
     }
 
@@ -3930,6 +3964,15 @@ sub api_item_update :Path('/Inventory/api/item/update') :Args(0) {
         }
     }
 
+    # barcode is varchar(100): an over-long posted value cannot be stored in the
+    # column. Keep it in notes, the way _create_item does, instead of writing
+    # undef over the barcode the row already has.
+    my $long_barcode = '';
+    if (exists $p->{barcode} && defined $p->{barcode} && !ref $p->{barcode}) {
+        (my $b = $p->{barcode}) =~ s/^\s+|\s+$//g;
+        $long_barcode = $b if length($b) > 100;
+    }
+
     my %upd;
     my @updated;
     for my $col (qw(
@@ -3937,8 +3980,18 @@ sub api_item_update :Path('/Inventory/api/item/update') :Args(0) {
         reorder_point reorder_quantity unit_cost unit_price barcode barcode_type image_path
     )) {
         next unless exists $p->{$col};
+        next if $col eq 'barcode' && $long_barcode ne '';
         $upd{$col} = $col eq 'barcode' ? $self->_barcode_store($p->{$col}) : $p->{$col};
         push @updated, $col;
+    }
+    if ($long_barcode ne '') {
+        my $notes = exists $upd{notes} ? ($upd{notes} // '') : ($item->notes // '');
+        $upd{notes} = CORE::index($notes, $long_barcode) >= 0
+            ? $notes
+            : ($notes eq '' ? $long_barcode : $long_barcode . "\n" . $notes);
+        push @updated, 'notes';
+        $self->logging->log_with_details($c, 'info', __FILE__, __LINE__, 'api_item_update',
+            'barcode longer than 100 characters kept in notes; barcode column left unchanged');
     }
     if (exists $p->{is_assemblable}) {
         $upd{is_assemblable} = $p->{is_assemblable} ? 1 : 0;

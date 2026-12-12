@@ -198,11 +198,7 @@
         var web = document.getElementById('ai-form-web-search');
         var body = {
             prompt: promptText,
-            system: (function() {
-                var live = document.getElementById('ai-form-meta');
-                var text = live ? (live.getAttribute('data-system') || '') : '';
-                return text || SYSTEM;
-            })(),
+            system: SYSTEM,
             agent_id: formAgentId(),
             page_path: window.location.pathname,
             page_title: document.title,

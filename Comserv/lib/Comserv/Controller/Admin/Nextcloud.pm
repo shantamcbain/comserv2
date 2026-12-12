@@ -6,6 +6,8 @@ use Try::Tiny;
 use Digest::SHA qw(sha256_hex);
 use Comserv::Util::Logging;
 use Comserv::Util::NextcloudAdmin;
+use Comserv::Util::NextcloudBindings;
+use Comserv::Util::AppTime;
 
 BEGIN { extends 'Comserv::Controller::Base'; }
 
@@ -53,9 +55,19 @@ sub _csrf_token {
     my ($self, $c) = @_;
     my $t = $c->session->{nextcloud_admin_csrf};
     unless ($t) {
+        # 32 bytes from the kernel CSPRNG, no fallback: a token derived from the
+        # clock, the pid and rand() when /dev/urandom cannot be read is guessable,
+        # so fail the page instead of minting one.
+        open my $fh, '<:raw', '/dev/urandom'
+            or die "Cannot read /dev/urandom to mint the Nextcloud form token: $!\n";
         my $rand = '';
-        if (open(my $fh, '<:raw', '/dev/urandom')) { read($fh, $rand, 32); close $fh }
-        $t = sha256_hex($rand . time . $$ . rand());
+        while (length($rand) < 32) {
+            my $got = read $fh, $rand, 32 - length($rand), length($rand);
+            die "Short read from /dev/urandom while minting the Nextcloud form token\n"
+                unless $got;
+        }
+        close $fh;
+        $t = sha256_hex($rand);
         $c->session->{nextcloud_admin_csrf} = $t;
     }
     return $t;
@@ -100,7 +112,18 @@ sub index :Path('/admin/infrastructure/nextcloud') :Args(0) {
             base_url            => Comserv::Util::NextcloudAdmin::base_url(),
             admin_user          => 'cscadmin',
             credentials         => 'unreadable',
-            status              => { ok => 0, error => 'Dashboard data could not be loaded.' },
+            # This hash exists to survive a NextcloudAdmin failure. If deploy_facts
+            # is what raised, an unprotected call here dies again and the dashboard
+            # answers with an exception instead of the fault block.
+            # undef (not {}) on failure: the template's `IF deploy` block hides the
+            # card instead of rendering blank rows.
+            deploy              => eval { Comserv::Util::NextcloudAdmin::deploy_facts() },
+            status              => { ok => 0, error => 'Dashboard data could not be loaded.',
+                                     title => 'Dashboard data could not be loaded',
+                                     cause => 'The Nextcloud admin helper raised an error before it could check the server.',
+                                     fix   => ['Check the Comserv app log for the NextcloudAdmin stack trace.'] },
+            update              => { state => 'unknown', installed => '',
+                                     error => 'Dashboard data could not be loaded.' },
             users               => [],
             groups              => [],
             assignable_groups   => [],
@@ -110,11 +133,29 @@ sub index :Path('/admin/infrastructure/nextcloud') :Args(0) {
     }
     $self->logging->log_with_details($c, 'info', __FILE__, __LINE__, 'index',
         'Loaded Nextcloud dashboard');
+
+    # Is the running image behind the newest stable release on Docker Hub?
+    # Only asked when the instance answered: a 503 means the fault block is the story.
+    my $update = eval {
+        Comserv::Util::NextcloudAdmin::update_check($snap->{status} && $snap->{status}{ok}
+            ? ($snap->{status}{version} // '') : '');
+    } || { state => 'unknown', installed => '', error => 'Update check failed' };
+    $snap->{update} = $update;
+    # Calendar bindings (#2892): which Nextcloud calendar is for which site/user/kind.
+    my $schema = eval { $c->model('DBEncy') };
+    my $b_ready = $schema ? Comserv::Util::NextcloudBindings->table_ready($schema) : 0;
+    my @bindings = $b_ready ? Comserv::Util::NextcloudBindings->all($schema) : ();
     $c->stash(
         %$snap,
+        bindings_ready   => $b_ready,
+        bindings         => \@bindings,
+        binding_kinds    => [@Comserv::Util::NextcloudBindings::KINDS],
+        binding_dirs     => [@Comserv::Util::NextcloudBindings::DIRECTIONS],
+        binding_seed     => [Comserv::Util::NextcloudBindings->seed_rows],
         notice       => $notice,
         nc_can_write => $self->_is_admin($c),
         nc_csrf      => $self->_csrf_token($c),
+        nc_upgrade_csrf => $self->_csrf_token($c),
         template     => 'admin/infrastructure/nextcloud.tt',
     );
 }
@@ -194,6 +235,45 @@ sub user :Path('/admin/infrastructure/nextcloud/user') :Args(0) {
         $res->{ok} ? $done{$action} : ($res->{error} || 'The change was not made.'),
         $id,
     );
+}
+
+# Add or edit one calendar binding (admin + CSRF, POST only). Never deletes;
+# untick "enabled" to switch a binding off.
+sub binding :Path('/admin/infrastructure/nextcloud/binding') :Args(0) {
+    my ($self, $c) = @_;
+    return $self->_deny_get($c) unless $c->req->method eq 'POST';
+    return unless $self->_require_write($c);
+    my $schema = $c->model('DBEncy');
+    return $self->_flash($c, 'error', 'The calendar_binding table does not exist yet (run Schema Compare). Nothing saved.')
+        unless Comserv::Util::NextcloudBindings->table_ready($schema);
+    my $p = $c->req->body_parameters;
+    my ($row, $err) = Comserv::Util::NextcloudBindings->normalize({ map { $_ => (ref $p->{$_} ? undef : $p->{$_}) }
+        qw(nc_user calendar owner_nc_user label sitename username kind project_id project_code todo_type direction enabled) });
+    return $self->_flash($c, 'error', "Not saved: $err.") unless $row;
+    return $self->_flash($c, 'error', "Not saved: Comserv user '$row->{username}' does not exist.")
+        unless $schema->resultset('User')->search({ username => $row->{username} })->count;
+    return $self->_flash($c, 'error', "Not saved: project $row->{project_id} does not exist.")
+        if $row->{project_id} && !$schema->resultset('Project')->find($row->{project_id});
+    my $now = Comserv::Util::AppTime->now_utc;
+    my $id = $p->{id} // '';
+    my $res = eval {
+        if ($id =~ /\A\d+\z/) {
+            my $b = $schema->resultset('CalendarBinding')->find($id) or die "no such binding\n";
+            $b->update({ %$row, updated_by => $c->session->{username}, updated_at => $now });
+        } else {
+            $schema->resultset('CalendarBinding')->create({ %$row, updated_by => $c->session->{username},
+                created_at => $now, updated_at => $now });
+        }
+        1;
+    };
+    unless ($res) {
+        $self->logging->log_with_details($c, 'error', __FILE__, __LINE__, 'binding',
+            "Calendar binding save failed for $row->{calendar}");
+        return $self->_flash($c, 'error', 'Not saved (duplicate calendar or database error).');
+    }
+    $self->logging->log_with_details($c, 'info', __FILE__, __LINE__, 'binding',
+        "Calendar binding saved: $row->{nc_user}/$row->{calendar} -> $row->{sitename}/$row->{username} $row->{kind} $row->{direction} enabled=$row->{enabled}");
+    return $self->_flash($c, 'ok', "Binding for $row->{calendar} saved.");
 }
 
 sub _flash {

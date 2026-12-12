@@ -1,12 +1,10 @@
-[% PageVersion = 'newsletter/publication_create.tt,v 0.04 2026/12/05 shanta Exp shanta ' %]
-[% IF c.session.debug_mode == 1 %][% PageVersion %][% END %]
 [% META title = 'Create Newsletter' %]
 
 <div class="admin-content">
     <div class="admin-header">
         <h1>Create Newsletter</h1>
         <nav style="font-size:0.9em;color:var(--text-muted-color);">
-            <a href="[% c.uri_for('/mail/newsletters') %]">Newsletters</a> &rsaquo; New Newsletter
+            <a href="[% c.uri_for('/mail/newsletters') %]">Newsletters</a> &rsaquo; New Publication
         </nav>
     </div>
 
@@ -16,32 +14,9 @@
 
     <div class="admin-card">
         <p style="color:var(--text-muted-color);margin-bottom:16px;">
-            A newsletter is the named publication (for example <em>Beemaster Class Newsletters</em>), with a description of who it is for.
-            After you save it, add an issue — one edition you publish and email.
+            A <strong>newsletter</strong> is the named publication (e.g. <em>Hosting News</em>) with a description of who it is for.
+            After creating it, add <strong>issues</strong> underneath — each issue is one edition you can publish and email.
         </p>
-
-        [% SET nl_pub_ai_system = 'You name a Comserv newsletter. A newsletter is the publication people subscribe to, not one edition. Return ONLY raw JSON: title, description.
-title is the newsletter name. description is one or two sentences of who it is for.
-Do not write an issue body, a month, or a mailing-list id.
-Do not reuse a newsletter name already listed in APPLICATION DATA.' %]
-
-        [% PROCESS 'ai/partials/ai_form_assistant.tt'
-           ai_form_entity_label = 'newsletter'
-           ai_form_context      = 'named publication people subscribe to; issues are added later'
-           ai_form_fields       = 'title, description'
-           ai_form_system       = nl_pub_ai_system
-        %]
-
-        <div style="margin:0 0 16px;font-size:0.85em;color:var(--text-muted-color);">
-            <strong>Try:</strong>
-            <span class="nl-ai-prompt" role="button" tabindex="0"
-                  style="cursor:pointer;margin:0 6px;text-decoration:underline;"
-                  data-prompt="Name a class newsletter for Beemaster students. Yard and class notices. Preview until the teacher approves send.">Beemaster class notices</span>
-            ·
-            <span class="nl-ai-prompt" role="button" tabindex="0"
-                  style="cursor:pointer;margin:0 6px;text-decoration:underline;"
-                  data-prompt="Name a site newsletter for members of this SiteName. Short practical notices, not a newsletter about newsletters.">site member notices</span>
-        </div>
 
         <form method="POST" action="[% c.uri_for('/mail/newsletter/publication/create') %]">
             [% IF is_csc %]
@@ -186,21 +161,5 @@ Do not reuse a newsletter name already listed in APPLICATION DATA.' %]
         }
         toggleListName();
     }
-    fetch('[% c.uri_for('/mail/newsletter/ai_context') %]', { credentials: 'include' })
-        .then(function(r) { return r.json(); })
-        .then(function(data) {
-            if (!data.ok || !data.context) return;
-            var meta = document.getElementById('ai-form-meta');
-            if (!meta) return;
-            var sys = meta.getAttribute('data-system') || '';
-            meta.setAttribute('data-system', sys + '\n\nAPPLICATION DATA:\n' + data.context);
-        })
-        .catch(function() {});
-    document.querySelectorAll('.nl-ai-prompt').forEach(function(el) {
-        el.addEventListener('click', function() {
-            var inp = document.getElementById('ai-form-entity-name');
-            if (inp) inp.value = el.getAttribute('data-prompt') || '';
-        });
-    });
 })();
 </script>

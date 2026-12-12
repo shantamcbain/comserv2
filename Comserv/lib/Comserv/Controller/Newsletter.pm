@@ -1970,6 +1970,32 @@ sub _can_admin_sitename {
     return $target_site eq $sitename;
 }
 
+# Other publications that link to one subscription list. A MailingList row owns
+# its site_id and every subscription under it, so re-siting the row drags the
+# subscribers of every publication that links it, and the caller's txn only
+# undoes a failure, not that side effect.
+sub _publications_sharing_list {
+    my ($self, $c, $list_id, $exclude_pub_id) = @_;
+    return [] unless defined $list_id && $list_id =~ /^\d+$/;
+    my $rs = eval {
+        $c->model('DBEncy')->resultset('Page')->search({
+            page_type => 'newsletter_pub',
+            keywords  => { like => '%nl_mailing_list_id%' },
+        });
+    };
+    return [] unless $rs;
+    my @shared;
+    my $guard = 0;
+    while (my $p = $rs->next) {
+        last if ++$guard > 2000;
+        next if defined $exclude_pub_id && $p->id == $exclude_pub_id;
+        my $m = eval { $self->_parse_publication_meta($p->keywords, $p->title) };
+        next unless $m && defined $m->{mailing_list_id} && $m->{mailing_list_id} == $list_id;
+        push @shared, $p;
+    }
+    return \@shared;
+}
+
 # Move a publication's subscription list and issues onto a new SiteName.
 # The page row itself is updated by the caller.
 sub _reassign_publication_site {
@@ -2012,6 +2038,27 @@ sub _reassign_publication_site {
                 $pub_meta->{mailing_list}    = $clash->name;
             }
             else {
+                # Moving the row moves its subscriptions. If another publication
+                # links the same list it would follow, silently, to another site.
+                # Refuse and say which, so the user can split the list first.
+                my $shared = eval { $self->_publications_sharing_list($c, $list->id, $pub->id) } || [];
+                if (@$shared) {
+                    my @names = map {
+                        (defined $_->title && $_->title =~ /\S/) ? $_->title : ('#' . $_->id)
+                    } @$shared;
+                    my $names = join ', ', @names;
+                    $names = substr($names, 0, 60) . '...' if length $names > 60;
+                    $self->logging->log_with_details($c, 'error', __FILE__, __LINE__, '_reassign_publication_site',
+                        'Refused list move: subscription list ' . $list->id
+                        . ' is also linked by ' . join(', ', @names));
+                    # Short and quote-free: _user_safe_error only shows a message the
+                    # page can print as-is, otherwise the user sees a generic sentence.
+                    my $shown = $list->name // 'this list';
+                    $shown = substr($shown, 0, 30) . '...' if length $shown > 30;
+                    my $msg = "Subscription list $shown is also used by $names. Give this newsletter its own list first. Nothing was changed.";
+                    $msg = substr($msg, 0, 190) . '...' if length $msg > 190;
+                    die "$msg\n";
+                }
                 $list->update({ site_id => $new_id });
                 $pub_meta->{mailing_list_id} = $list->id;
                 $pub_meta->{mailing_list}    = $list->name;
@@ -2025,8 +2072,37 @@ sub _reassign_publication_site {
     }
 
     my $pub_id = $pub->id;
+    my @issues = $self->_issue_rows_for_publication($c, $pub_id);
+    my @clashes;
+    for my $issue (@issues) {
+        next if ($issue->sitename // '') eq $new_site;
+        my $code = $issue->page_code;
+        next unless defined $code && length $code;
+        my $other = eval {
+            $c->model('DBEncy')->resultset('Page')->find({
+                sitename  => $new_site,
+                page_code => $code,
+            });
+        };
+        if ($@) {
+            $self->logging->log_with_details($c, 'error', __FILE__, __LINE__, '_reassign_publication_site',
+                "Issue page_code check failed: $@");
+            die "Could not check issue codes on $new_site.\n";
+        }
+        if ($other && $other->id != $issue->id) {
+            push @clashes, $code;
+        }
+    }
+    if (@clashes) {
+        my $shown = join ', ', @clashes;
+        $shown = substr($shown, 0, 120) . '...' if length($shown) > 120;
+        $self->logging->log_with_details($c, 'error', __FILE__, __LINE__, '_reassign_publication_site',
+            "Issue page_code already on $new_site: " . join(', ', @clashes));
+        die "An issue code already exists on $new_site ($shown). Rename it before moving the newsletter.\n";
+    }
     eval {
-        for my $issue ($self->_issue_rows_for_publication($c, $pub_id)) {
+        for my $issue (@issues) {
+            next if ($issue->sitename // '') eq $new_site;
             $issue->update({ sitename => $new_site });
         }
     };
@@ -2208,11 +2284,15 @@ sub _issue_rows_for_publication {
     my @rows;
     return @rows unless $pub_id;
     my $want = $pub_id + 0;
+    # Narrow at the database, not in Perl: the id itself must appear in the
+    # JSON blob, so the LIKE never has to walk every newsletter page. Two
+    # spellings cover a space after the colon. The LIKE is a superset (12 also
+    # matches 120), so _keywords_pub_id below still makes the exact decision.
     my $crit = {
         page_type => 'newsletter',
         -or       => [
-            { keywords => { -like => '%"nl_pub_id":%' } },
-            { keywords => { -like => '%"nl_pub_id": %' } },
+            { keywords => { -like => '%"nl_pub_id":'  . $want . '%' } },
+            { keywords => { -like => '%"nl_pub_id": ' . $want . '%' } },
         ],
     };
     $crit->{status} = { -in => $status_in } if $status_in && @$status_in;
@@ -2710,12 +2790,22 @@ sub _build_newsletter_description {
     return sprintf('%s — %s, issue %d.', $meta->{audience_label}, $month_year, $meta->{version});
 }
 
+# A title that already names its issue is the label. Any other title keeps the
+# series/month/issue decoration the archive has always shown, so an existing
+# issue's label does not change shape just because the row has a title.
 sub _newsletter_issue_display_label {
     my ($self, $meta, $title) = @_;
-    return $title if defined $title && $title =~ /\S/;
-    my $label = $meta->{series_label} || 'Newsletter';
+    return $title if defined $title && $title =~ /issue\s*\d+/i;
+    my $month_year;
+    if (defined $title && $title =~ /((?:January|February|March|April|May|June|July|August|September|October|November|December)\s+\d{4})/i) {
+        $month_year = $1;
+    } else {
+        $month_year = strftime('%B %Y', localtime);
+    }
+    my $label = ($meta->{series_label} && $meta->{series_label} =~ /\S/)
+        ? $meta->{series_label} : 'Newsletter';
     my $ver   = $meta->{version} || 1;
-    return sprintf('%s (Issue %d)', $label, $ver);
+    return sprintf('%s — %s (Issue %d)', $label, $month_year, $ver);
 }
 
 sub _newsletter_display_label { shift->_newsletter_issue_display_label(@_) }

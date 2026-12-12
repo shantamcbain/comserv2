@@ -292,6 +292,16 @@ is($pis_calls, 2, '404 then the current sheet');
     is($m->{name}, 'PETG', 'non-Polymaker sheet: name falls back to the type');
     is($m->{brand}, '', 'non-Polymaker sheet: no brand guessed');
     is($PL->_alternate_pdf_url('https://acme.example/Download_File/x.pdf'), '', 'no alternate URL for other vendors');
+
+    my ($pub_ok, $pub_why) = $PL->url_is_public('http://127.0.0.1/sheet.pdf');
+    ok(!$pub_ok, 'url_is_public refuses loopback');
+    is($pub_why, 'ipv4_loopback', 'url_is_public names loopback');
+    ($pub_ok, $pub_why) = $PL->url_is_public('http://10.1.2.3:8080/x');
+    ok(!$pub_ok, 'url_is_public refuses a non-web port');
+    is($pub_why, 'bad_port', 'url_is_public names the port');
+    ($pub_ok, $pub_why) = $PL->url_is_public('http://10.1.2.3/x');
+    ok(!$pub_ok, 'url_is_public refuses a private address');
+    is($pub_why, 'ipv4_private', 'url_is_public names private');
 }
 
 sub ProductLookup_reset {

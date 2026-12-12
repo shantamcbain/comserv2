@@ -398,6 +398,13 @@ sub _save_nutrient {
 # This name check runs before the fetch. LWP resolves the name again when it
 # connects, so _peer_reason re-checks the address it really connected to.
 # Returns (1) or (0, $reason).
+# Public wrapper for controllers. Same decision the fetch uses, so a caller
+# can refuse before lookup() instead of discovering the block from the result.
+sub url_is_public {
+    my ($class, $url) = @_;
+    return $class->_guard_url($url);
+}
+
 sub _guard_url {
     my ($class, $url) = @_;
     return (0, 'unresolved') unless defined $url && length $url;

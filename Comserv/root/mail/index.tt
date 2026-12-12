@@ -1,4 +1,4 @@
-[% PageVersion = 'Comserv/root/mail/index.tt,v 1.01 2026/12/05 shanta Exp shanta ' %]
+[% PageVersion = 'Comserv/root/mail/index.tt,v 1.0 2025/01/27 shanta Exp shanta ' %]
 [% IF c.session.debug_mode == 1 %]
     [% PageVersion %]
 [% END %]
@@ -77,12 +77,10 @@
                 <a href="/newsletters" class="btn btn-secondary">
                     <i class="fas fa-newspaper"></i> Newsletter Archive
                 </a>
-                [% IF c.session.roles.match('admin') || c.session.roles.match('editor') || c.check_user_roles('admin') || c.check_user_roles('editor') %]
+                [% IF c.session.roles.match('admin') || c.check_user_roles('admin') %]
                     <a href="/mail/newsletters" class="btn btn-secondary">
                         <i class="fas fa-edit"></i> Manage Newsletters
                     </a>
-                [% END %]
-                [% IF c.session.roles.match('admin') || c.check_user_roles('admin') %]
                     <a href="/mail/lists" class="btn btn-secondary">
                         <i class="fas fa-list"></i> Manage Lists
                     </a>

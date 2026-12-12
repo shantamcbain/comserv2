@@ -3,7 +3,6 @@ use Moose;
 use namespace::autoclean;
 use Comserv::Util::Logging;
 use Comserv::Util::Printing3d;
-use Crypt::URandom ();
 use Digest::SHA ();
 
 has 'logging' => (
@@ -46,10 +45,31 @@ sub _csrf_token {
     my ($self, $c) = @_;
     my $t = $c->session->{filament_sheet_csrf};
     unless (defined $t && $t =~ /\A[0-9a-f]{64}\z/) {
-        $t = Digest::SHA::sha256_hex(Crypt::URandom::urandom(32));
+        my $bytes = eval { $self->_csprng_bytes(32) };
+        if ($@ || !defined $bytes || length($bytes) != 32) {
+            $self->logging->log_with_details($c, 'critical', __FILE__, __LINE__, '_csrf_token',
+                'filament sheet token failed: ' . ($@ || 'short read'));
+            die "The form token could not be created.\n";
+        }
+        $t = Digest::SHA::sha256_hex($bytes);
         $c->session->{filament_sheet_csrf} = $t;
     }
     return $t;
+}
+
+# Kernel CSPRNG, core Perl only. This new controller must still compile if the
+# CPAN module is absent from a deploy. Crypt::URandom stays required for the
+# rest of the app (cpanfile); on Linux it reads this same device.
+sub _csprng_bytes {
+    my ($self, $n) = @_;
+    open my $fh, '<:raw', '/dev/urandom' or die "urandom open failed: $!\n";
+    my $buf = '';
+    while (length($buf) < $n) {
+        my $got = read $fh, $buf, $n - length($buf), length($buf);
+        die "urandom short read\n" unless $got;
+    }
+    close $fh;
+    return $buf;
 }
 
 sub _csrf_ok {
@@ -91,40 +111,20 @@ sub sheet :Path('/3d/filament_sheet') :Args(0) {
         $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__, 'sheet',
             'filament sheet POST refused: form token missing or wrong');
     } elsif ($url =~ m{\Ahttps?://\S+\z}i) {
-        $sheet = eval {
-            require Comserv::Util::ProductLookup;
-            Comserv::Util::ProductLookup->lookup($c, barcode => $url, save => 0);
-        } || {};
-        if ($@) {
-            $error = 'The sheet could not be read.';
-            $self->logging->log_with_details($c, 'warning', __FILE__, __LINE__, 'sheet',
-                "filament sheet lookup failed: $@");
-        } elsif (!$sheet->{found}) {
-            $error = 'The spool link did not return a filament sheet.';
-            $self->logging->log_with_details($c, 'warning', __FILE__, __LINE__, 'sheet',
-                "filament sheet not found for $url");
+        require Comserv::Util::ProductLookup;
+        # url_is_public is ProductLookup::_guard_url. It refuses a private,
+        # loopback, link-local, CGNAT, or metadata address, and any port other
+        # than 80 or 443, before a byte is fetched. lookup() then uses a 6s
+        # timeout, an 8 MB body cap, and re-checks every redirect hop. PDF text
+        # stops at 10s and 4 MB (ProductLookup::_default_fetch and _pdf_text).
+        my ($url_ok, $url_why) = Comserv::Util::ProductLookup->url_is_public($url);
+        if (!$url_ok) {
+            $error = 'That link is not a public web address.';
+            $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__, 'sheet',
+                "filament sheet URL refused ($url_why)");
         } else {
-            # Reading the sheet is allowed for any logged-in user; only an admin
-            # may turn it into an inventory row. Not being allowed is not an error.
-            if ($self->_can_create_inventory($c)) {
-                $saved = eval { $self->_store_sheet($c, $url, $sheet, $sitename) };
-                if ($@) {
-                    $error = 'The sheet was read, but it was not saved.';
-                    $self->logging->log_with_details($c, 'warning', __FILE__, __LINE__, 'sheet',
-                        "filament sheet save failed: $@");
-                }
-            } else {
-                $save_blocked = 1;
-                $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__, 'sheet',
-                    'filament sheet save blocked: user ' . ($c->session->{username} || 'guest')
-                    . ' may not create inventory');
-            }
-            @models = eval { $self->_stl_estimates($c, $sheet) };
-            if ($@) {
-                $self->logging->log_with_details($c, 'warning', __FILE__, __LINE__, 'sheet',
-                    "STL estimate failed: $@");
-                @models = ();
-            }
+            ($sheet, $error, $saved, $save_blocked, @models)
+                = $self->_read_and_store_sheet($c, $url, $sitename);
         }
     } elsif (length $url) {
         $error = 'Paste the spool sheet link. It has to be an http or https URL.';
@@ -147,6 +147,60 @@ sub sheet :Path('/3d/filament_sheet') :Args(0) {
     );
 }
 
+# Reads an already-vetted public URL and saves the spool when allowed.
+# Returns ($sheet, $error, $saved, $save_blocked, @models). Kept out of the
+# action so the guard branch above stays flat and readable.
+sub _read_and_store_sheet {
+    my ($self, $c, $url, $sitename) = @_;
+    my ($error, $saved, $save_blocked, @models);
+
+    my $sheet = eval {
+        Comserv::Util::ProductLookup->lookup($c, barcode => $url, save => 0);
+    } || {};
+    if ($@) {
+        $error = 'The sheet could not be read.';
+        $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__, 'sheet',
+            "filament sheet lookup failed: $@");
+        return ($sheet, $error, $saved, $save_blocked, @models);
+    }
+    if (!$sheet->{found}) {
+        $error = 'The spool link did not return a filament sheet.';
+        $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__, 'sheet',
+            "filament sheet not found for $url");
+        return ($sheet, $error, $saved, $save_blocked, @models);
+    }
+
+    # Reading the sheet is allowed for any logged-in user; only an admin may
+    # turn it into an inventory row. Not being allowed is not an error.
+    if ($self->_can_create_inventory($c)) {
+        if (!length $sitename) {
+            $error = 'No site is selected, so the sheet was not saved.';
+            $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__, 'sheet',
+                'filament sheet save refused: empty sitename');
+        } else {
+            $saved = eval { $self->_store_sheet($c, $url, $sheet, $sitename) };
+            if ($@) {
+                $error = 'The sheet was read, but it was not saved.';
+                $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__, 'sheet',
+                    "filament sheet save failed: $@");
+            }
+        }
+    } else {
+        $save_blocked = 1;
+        $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__, 'sheet',
+            'filament sheet save blocked: user ' . ($c->session->{username} || 'guest')
+            . ' may not create inventory');
+    }
+
+    @models = eval { $self->_stl_estimates($c, $sheet) };
+    if ($@) {
+        $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__, 'sheet',
+            "STL estimate failed: $@");
+        @models = ();
+    }
+    return ($sheet, $error, $saved, $save_blocked, @models);
+}
+
 sub _store_sheet {
     my ($self, $c, $url, $sheet, $sitename) = @_;
     my $schema = $c->model('DBEncy');
@@ -156,8 +210,10 @@ sub _store_sheet {
     # escapes % _ \ in the LIKE and also matches a >100-char URL kept in notes
     # (barcode is varchar(100)). A hand-rolled like => '%'.$url.'%' let % and _
     # act as wildcards and could match the wrong row.
+    die "No site is selected, so the sheet was not saved.\n"
+        unless defined $sitename && $sitename =~ /\S/;
     my $inv = $c->controller('Inventory');
-    my $existing = $inv->_find_item_by_barcode($c, $sitename, $url);
+    my $existing = $inv->find_item_by_barcode($c, $sitename, $url);
     return $existing if $existing;
 
     my $name = $sheet->{name} || 'Filament sheet';
@@ -172,7 +228,7 @@ sub _store_sheet {
     }
     my $note = join "\n", grep { defined && length }
         ($url, $sheet->{fetched_url}, $sheet->{description});
-    return $inv->_create_item($c, {
+    return $inv->create_inventory_item($c, {
         sitename       => $sitename,
         sku            => $sku,
         name           => $name,

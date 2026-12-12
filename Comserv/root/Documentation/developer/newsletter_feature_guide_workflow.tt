@@ -11,8 +11,8 @@
     <tr><th>What</th><th>Where</th><th>When to touch</th></tr>
     <tr>
         <td><strong>Code change log</strong></td>
-        <td><a href="/Documentation/CHANGELOG">Changelog reader</a>. Add <code>changelog/entries/YYYY-MM-DD-slug.inc</code>. Do not edit CHANGELOG.tt.</td>
-        <td>Every behaviour change — one new fragment, not a dated page</td>
+        <td><a href="/Documentation/CHANGELOG">CHANGELOG.tt</a> only</td>
+        <td>Every behaviour-changing commit — append a dated section</td>
     </tr>
     <tr>
         <td><strong>Member how-to</strong> (newsletters, nav, workflows)</td>
@@ -44,11 +44,8 @@
 
 <h2>Newsletters</h2>
 <ol>
-    <li>A newsletter is the named publication (<a href="/mail/newsletter/publication/create">Create Newsletter</a>). An issue is one edition (<a href="/mail/newsletter/create">Create Issue</a>).</li>
-    <li>Management <strong>+ New Newsletter</strong> opens Create Issue. That page has <strong>Create a new newsletter</strong>. There is no New Series button.</li>
-    <li>Tick guides (for example <a href="/Documentation/helpdesk-how-to-use">helpdesk</a>) → <strong>Insert into body</strong>. Ask AI may draft from those guides. It must not invent features.</li>
-    <li>Email teaser: <code>[FIRST_NAME]</code> <code>[LAST_NAME]</code> <code>[EMAIL]</code> <code>[USERNAME]</code> per subscriber.</li>
-    <li>Full editor path: <a href="/Documentation/NewsletterWorkflow">Newsletter workflow</a>.</li>
+    <li><a href="/mail/newsletter/create">Create issue</a> → tick guides (e.g. <a href="/Documentation/helpdesk-how-to-use">helpdesk</a>) → <strong>Insert into body</strong></li>
+    <li>Email teaser: <code>[FIRST_NAME]</code> <code>[LAST_NAME]</code> <code>[EMAIL]</code> <code>[USERNAME]</code> per subscriber</li>
 </ol>
 
 <p><a href="/Documentation/DevelopmentStandards#doc-compliance">Development Standards</a> ·
