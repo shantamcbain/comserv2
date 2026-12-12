@@ -4,16 +4,16 @@
    roles = "admin,developer"
    TemplateType = "Documentation"
    category = "system"
-   page_version = "0.2"
-   last_updated = "2026-11-26"
+   page_version = "0.3"
+   last_updated = "2026-12-12"
    site_specific = "false"
    project_id = "138"
    project_code = "PLANNING"
 %]
-[% PageVersion = 'Documentation/SessionWorkdayStandard.tt,v 0.2 2026/11/26 hermes-agent Exp shanta' %]
+[% PageVersion = 'Documentation/SessionWorkdayStandard.tt,v 0.3 2026/12/12 hermes-agent Exp shanta' %]
 <div class="container">
 <h1 class="doc-h1">Session workday standard</h1>
-<p class="doc-muted">Last updated 2026-11-26. Version 0.2. Status: in use on main after the next merge of the Documentation branch.</p>
+<p class="doc-muted">Last updated 2026-12-12. Version 0.3. Status: in use. 0.3 adds the daily orphaned-clock sweep.</p>
 
 <div id="toc" class="row">
 <div class="col-100">
@@ -22,13 +22,14 @@
 <p class="doc-navrow"><a class="doc-navlink" href="#prompt">First prompt</a></p>
 <p class="doc-navrow"><a class="doc-navlink" href="#check">Interval check</a></p>
 <p class="doc-navrow"><a class="doc-navlink" href="#freshness">Stale docs, projects and todos</a></p>
+<p class="doc-navrow"><a class="doc-navlink" href="#orphans">Orphaned clocks</a></p>
 <p class="doc-navrow"><a class="doc-navlink" href="#day">End of day</a></p>
 </div>
 </div>
 
 <h2 id="why" class="doc-h2">Why</h2>
 <p class="doc-body">A Hermes dashboard left up overnight keeps the host lock. The next morning's open binds a port and is observe-only. A todo set to status 5 with no log row has no time. An open log left for days bills nothing honest until it is closed. The check names those. It does not invent hours.</p>
-<p class="doc-backtop"><a href="#toc">Back to top</a></p>
+<p class="doc-backtop"><a href="#toc">&#8593; Back to Top</a></p>
 
 <h2 id="prompt" class="doc-h2">First prompt</h2>
 <p class="doc-body">On the first prompt of a session:</p>
@@ -41,12 +42,12 @@
 <li>If the task is not finished, Stop with <code>close_log</code>. If it is finished, Done with <code>done_with_log</code>. Do not leave status 5.</li>
 <li>Close the session: docs, the plan, and the todo log.</li>
 </ol>
-<p class="doc-backtop"><a href="#toc">Back to top</a></p>
+<p class="doc-backtop"><a href="#toc">&#8593; Back to Top</a></p>
 
 <h2 id="check" class="doc-h2">Interval check</h2>
 <p class="doc-body"><code>script/workday_standard.pl --check</code> is read-only. It reports open logs older than 12 hours, status-5 todos with no log row, Hermes processes, branch servers other than :4006, and branch HEADs older than 14 days that are still ahead of main. Exit 2 means something was found. The same report is <code>GET /api/workday/check</code>.</p>
 <p class="doc-body">On this workstation the check runs every 30 minutes from the user crontab, against the main checkout. Other workstations get the script on the next merge. Add the same crontab line there. The health evaluator does not run from a PycharmProjects checkout, so cron is the interval.</p>
-<p class="doc-backtop"><a href="#toc">Back to top</a></p>
+<p class="doc-backtop"><a href="#toc">&#8593; Back to Top</a></p>
 
 <h2 id="freshness" class="doc-h2">Stale docs, projects and todos</h2>
 <p class="doc-body">The same report carries a <code>freshness</code> section: plans that no longer match their code or their project rows, projects that should be closed or revived, and todos whose status no longer matches their clock. <code>script/workday_standard.pl --freshness</code> prints that section alone (<code>GET /api/workday/check</code> returns all of it).</p>
@@ -54,12 +55,24 @@
 <p class="doc-body">Scope is the branch and its responsibilities. A feature branch declares one <code>project_id</code> in <code>worktrees.json</code> and is audited only against it: its own todos, its own pages. Rows outside that scope are counted as skipped, never listed. <code>main</code> is the exception and is declared <code>scope: "all"</code> - it is the branch we build from, the merge point for every branch, and the proving ground for the docker image that becomes the production version, so it is responsible for every project. A branch with neither a <code>project_id</code> nor <code>scope: "all"</code> runs unscoped and the report says so (<code>scope.declared = 0</code>).</p>
 <p class="doc-body">Findings are filed to the branch that owns the work, not to the trunk. <code>route_findings</code> reads each finding's <code>project_id</code>, looks up the branch that declares that project, and files one todo per owning branch per group — so the 3D branch gets its own stale todos, git gets its own, schema gets its own. Documentation is the exception: when <code>worktrees.json</code> gives the Documentation branch a <code>project_id</code>, every docs finding (stale plans, parse errors, a database hash that does not match the <code>.tt</code>, and code with no page) files to that project. A page that names another project's id does not send the fix to that feature branch. main keeps projects and todos no branch has claimed. Those go to <code>project_id 311</code> (Release Engineering) when no owner is declared. Two branches declaring one project id is reported as <code>drift</code>.</p>
 <p class="doc-body">Todo subjects carry no counts - <code>Stale todos on git</code>, not <code>... on git: 23 need a decision</code> - because a count that moves every 30 minutes would file a new todo on every run. The count and the evidence go in the description, dated, so the same todo is updated in place.</p>
-<p class="doc-body">Status 5 is repaired by evidence, not by guessing: unfinished work uses <code>close_log</code> (row returns to 2), finished work uses <code>done_with_log</code>. <code>close_log</code> accepts <code>duration_mins</code>, and that is where real or estimated time from the branch's session goes. The only field corrected is the log end time; a span over 1440 minutes is capped as a day, with the correction written into the log summary.</p>
+<p class="doc-body">Status 5 is repaired by evidence, not by guessing: unfinished work uses <code>close_log</code> (row returns to 2), finished work uses <code>done_with_log</code>. <code>close_log</code> accepts <code>duration_mins</code>, and that is where real or estimated time from the branch's session goes. The daily sweep in <a class="doc-link" href="#orphans">Orphaned clocks</a> applies the same rule unattended, with the minutes measured from the session record. The only field corrected is the log end time; a span over 1440 minutes is capped as a day, with the correction written into the log summary.</p>
 <p class="doc-body"><code>script/workday_standard.pl --raise-audit-todos</code> files the findings as at most one todo per owning branch per group - stale todos, stale projects, stale documentation. A second run updates that open todo instead of creating a twin, so the 30-minute cron cannot fill the list. The audit's own todos are excluded from the stale set.</p>
-<p class="doc-backtop"><a href="#toc">Back to top</a></p>
+<p class="doc-backtop"><a href="#toc">&#8593; Back to Top</a></p>
+
+<h2 id="orphans" class="doc-h2">Orphaned clocks</h2>
+<p class="doc-body">The interval check names an open clock; it never closes one. A start that no session closed stays at status 5 and bills nothing honest until somebody stops it. The day's forgotten clocks are closed by a sweep that measures the work instead of reading the wall clock. The measurement is the session record: Hermes keeps every message with an epoch UTC timestamp in <code>~/.hermes/state.db</code>, so the spans of the messages that mention a todo, inside that log row's own window (its <code>start_date</code> + <code>start_time</code> to now), are the time that row may bill. A gap longer than 20 minutes counts as away time, and one row is capped at 8 hours - a longer span is a terminal left open, not a person working.</p>
+<p class="doc-body">The guards matter as much as the measurement. A clock whose log or sessions were touched in the last 30 minutes is left alone, because a developer is at the desk. Triage and review sessions are skipped: they mention every todo in the list and would inflate all of them. The sweep never bills less than 5 minutes - it leaves the clock open and reports it rather than inventing a placeholder. It marks nothing Done, because <code>done_with_log</code> on a closed clock credits <code>estimated_man_hours</code>; it flags finished-looking rows for a human instead.</p>
+<p class="doc-body">Where it lives: <code>~/.hermes/scripts/reconcile_todo_clocks.py</code> (dry run by default, <code>--apply</code> writes) with <code>reconcile_todo_clocks_cron.sh</code> as the cron entry point. A Hermes cron job (<code>b7d555853484</code>, 23:45 <code>America/Denver</code>) runs it daily and reports the closed rows, the rows it left open with the reason, and the finished-looking candidates to the inbox. Each run writes <code>~/.hermes/cron/output/orphan-todo-clocks-&lt;date&gt;.json</code>, and every closed row carries the sessions and spans behind its minutes in the log comments. Multi-day work is the sum of its daily sessions, a span that crosses midnight is one span, and a night shift is credited where it fell - all of it epoch arithmetic, never the clock.</p>
+<p class="doc-body">Stop and Done bill identically: a log row is a measured span and the rows on a todo accumulate into its total. Leaving a clock open for a later Done is what loses the hours. After closing, the sweep also recomputes <code>todo.accumulative_time</code>, because <code>/api/todo/close_log</code> leaves that denormalised column stale while the todo list reads it.</p>
+<p class="doc-body">A row that was already closed has no API. Correcting one is a single <code>UPDATE log</code> through the app's own DB layer inside the <code>comserv2-web-prod</code> container (the host shell has no MariaDB grant), with the measured minutes and the sessions written into the comments so the number stays auditable. On 2026-12-12 that corrected nine placeholder rows - 1 minute each on clocks that had been open 1 to 11 days - restoring 7 h 52 m across six todos.</p>
+<p class="doc-backtop"><a href="#toc">&#8593; Back to Top</a></p>
 
 <h2 id="day" class="doc-h2">End of day</h2>
-<p class="doc-body"><code>script/workday_standard.pl --end-of-day</code> files the freshness audit first, while the API is still up, then stops every registered branch server except :4006 and signals Hermes dashboard, gateway, and TUI processes. :4006 stays. Todo logs are not closed by that action, because closing a 166-hour clock would bill time that was not work. Close those with <code>close_log</code> and say they were left open. <code>POST /api/workday/end_of_day</code> still only stops servers; the crontab uses the script, which is the path that files.</p>
+<p class="doc-body"><code>script/workday_standard.pl --end-of-day</code> files the freshness audit first, while the API is still up, then stops every registered branch server except :4006 and signals Hermes dashboard, gateway, and TUI processes. :4006 stays. Todo logs are not closed by that action, because closing a 166-hour clock would bill time that was not work. They are closed by the 23:45 orphaned-clock sweep with measured minutes (see <a class="doc-link" href="#orphans">Orphaned clocks</a>), or by hand with <code>close_log</code> and the measured span. <code>POST /api/workday/end_of_day</code> still only stops servers; the crontab uses the script, which is the path that files.</p>
 <p class="doc-body">The 22:00 crontab line on this host runs that stop from the main checkout. A Documentation-branch change to the script is what that line runs after the next merge to main. Change the hour in crontab if the day ends earlier.</p>
+<h2 id="see-also" class="doc-h2">See also</h2>
+<p class="doc-body"><a class="doc-link" href="[% c.uri_for('/Documentation/STANDARD') %]">STANDARD</a> - the one documentation system. <a class="doc-link" href="[% c.uri_for('/Documentation/PlanningLanguageStandard') %]">Planning Language Standard</a> - project, phase, step, gate. <a class="doc-link" href="[% c.uri_for('/Documentation/DocumentationTtTemplate') %]">DocumentationTtTemplate</a> - the page this one follows. <a class="doc-link" href="[% c.uri_for('/Documentation/DevelopmentStandards') %]">DevelopmentStandards</a> - code and commit rules.</p>
+<p class="doc-backtop"><a href="#toc">&#8593; Back to Top</a></p>
+
 <p class="doc-footer">Files: Comserv/lib/Comserv/Util/WorkdayStandard.pm, Comserv/script/workday_standard.pl, Comserv/lib/Comserv/Controller/Api.pm.</p>
 </div>
