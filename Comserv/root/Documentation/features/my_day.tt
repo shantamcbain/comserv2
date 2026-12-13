@@ -6,7 +6,7 @@
 [% META roles = 'admin developer' %]
 
 <h1>My day, all sites</h1>
-<p><em>Last updated: November 27, 2026</em></p>
+<p><em>Last updated: December 12, 2026</em></p>
 
 <p>
 The <a href="/planning/my_day">My day, all sites</a> view lists one day's todos from every SiteName
@@ -24,6 +24,30 @@ A calendar-feed token works when its scope is <code>calendar,todo</code> / <code
 There is no LAN bypass. The same list is included in the existing
 <a href="/calendar/subscribe">calendar .ics feed</a>.
 </p>
+<p>
+The reply is <code>{ success, date, username, sites, items, agenda }</code>. Each item carries
+<code>record_id</code>, <code>subject</code>, <code>sitename</code>, <code>time_lbl</code>,
+<code>scheduled_start</code>, <code>is_personal</code>, <code>url</code>, and — for a Health Kitchen day slot —
+<code>hk_slot</code>, <code>hk_started</code>, <code>hk_ended</code>, <code>hk_done</code> and
+<code>hk_duration</code>. <code>agenda</code> groups the same items: <code>personal</code> first, then up to four
+<code>work_groups</code>, then <code>data_entry</code> (with <code>work_overflow_groups</code> counting any work
+groups left out).
+</p>
+<p>
+A feed link has to exist: <a href="/calendar/subscribe">Subscribe</a> creates it and shows it once. Without a
+session or a token the API answers <code>401</code> — it never falls back to a LAN bypass.
+</p>
+
+<h2>Health Kitchen check-off</h2>
+<p>
+A row that is a Health Kitchen day slot (<code>first_drink</code>, <code>breakfast</code>,
+<code>plate_1000</code>, <code>plate_1700</code>, <code>happy_hour</code>) shows its state and
+<strong>Start</strong> / <strong>Done</strong> buttons. A click posts
+<code>action</code>, <code>slot</code>, <code>ajax=1</code> and the row's own <code>sitename</code> to
+<code>/healthkitchen/slot_log</code> and updates the row in place. <code>IntakeLog</code> is the record,
+so the recurring todo itself is not edited and nothing is written by reading the page.
+</p>
+
 
 <h2>Secretary</h2>
 <p>
