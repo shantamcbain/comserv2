@@ -47,11 +47,12 @@ is _starman_max_requests(), 500, 'recycle after 500 requests';
     is_deeply \@rest, ['-p', '3001', '-r'], 'server flags stripped from argv';
 }
 
-is _select_server_mode(1, 1, 1, 1, 1), 'starman', 'CLI --starman wins over --twiggy';
-is _select_server_mode(0, 1, 1, 0, 0), 'twiggy',  'explicit --twiggy beats starman.enabled (WebSockets)';
-is _select_server_mode(0, 0, 1, 1, 1), 'starman', 'starman.enabled beats twiggy.enabled and COMSERV_TWIGGY';
-is _select_server_mode(0, 0, 0, 1, 0), 'twiggy',  'twiggy.enabled used when no starman flag';
-is _select_server_mode(0, 0, 0, 0, 1), 'twiggy',  'COMSERV_TWIGGY used when no flag files';
+is _select_server_mode(1, 1, 1, 1, 1), 'starman', 'CLI --starman selects Starman; Twiggy inputs ignored';
+is _select_server_mode(0, 1, 1, 0, 0), 'starman', '--twiggy does not override starman.enabled';
+is _select_server_mode(0, 0, 1, 1, 1), 'starman', 'starman.enabled selects Starman';
+is _select_server_mode(0, 0, 0, 1, 0), 'catalyst', 'twiggy.enabled does not select Twiggy';
+is _select_server_mode(0, 0, 0, 0, 1), 'catalyst', 'COMSERV_TWIGGY does not select Twiggy';
+is _select_server_mode(0, 1, 0, 1, 1), 'catalyst', 'explicit --twiggy is ignored';
 is _select_server_mode(0, 0, 0, 0, 0), 'catalyst', 'default is Catalyst test server';
 
 {

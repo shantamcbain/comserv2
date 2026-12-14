@@ -224,14 +224,10 @@ sub _apply_safe_restart_defaults {
     return @args;
 }
 
-sub _strip_twiggy_flag {
-    my @args = @_;
-    my ($starman, $twiggy, @remaining) = _strip_server_flags(@args);
-    $twiggy ||= ($ENV{COMSERV_TWIGGY} // '') eq '1';
-    return ($twiggy, @remaining);
-}
-
-# --starman and --twiggy/-w are starter flags, not Catalyst::Script::Server options.
+# --starman is a starter flag, not a Catalyst::Script::Server option.
+# --twiggy/-w are still stripped so they are not passed through to Catalyst,
+# but they do not select a server. Twiggy's event loop stops accepting and
+# spins at 100% CPU; var/twiggy.enabled made every plain start exec it.
 sub _strip_server_flags {
     my @args = @_;
     my $twiggy  = 0;
@@ -249,14 +245,12 @@ sub _strip_server_flags {
     return ($starman, $twiggy, @remaining);
 }
 
-# CLI --starman wins; explicit --twiggy still starts Twiggy (WebSockets) even if
-# var/starman.enabled exists; otherwise starman.enabled beats twiggy.enabled.
+# Starman only when --starman or var/starman.enabled is set. Twiggy is not a
+# startup mode: --twiggy/-w, var/twiggy.enabled, and COMSERV_TWIGGY are ignored.
+# The extra arguments stay so older callers keep the same signature.
 sub _select_server_mode {
-    my ($starman_cli, $twiggy_cli, $starman_flag, $twiggy_flag, $twiggy_env) = @_;
-    return 'starman' if $starman_cli;
-    return 'twiggy'  if $twiggy_cli;
-    return 'starman' if $starman_flag;
-    return 'twiggy'  if $twiggy_flag || $twiggy_env;
+    my ($starman_cli, undef, $starman_flag, undef, undef) = @_;
+    return 'starman' if $starman_cli || $starman_flag;
     return 'catalyst';
 }
 
@@ -308,43 +302,6 @@ sub _parse_port_and_reload {
     }
 
     return ($port, $reload);
-}
-
-sub _run_twiggy_server {
-    my ($port, $reload) = @_;
-
-    my $root = $ENV{CATALYST_HOME} || "$FindBin::Bin/..";
-    my $plackup = -x "$root/local/bin/plackup" ? "$root/local/bin/plackup" : 'plackup';
-
-    my @cmd = (
-        $plackup,
-        '-s', 'Twiggy',
-        '--host', '0.0.0.0',
-        '-p', $port,
-        '-E', 'development',
-        '-I', 'lib',
-        '-I', 'local/lib/perl5',
-        '-a', 'script/comserv_server.psgi',
-    );
-    # Watch lib/ only: -R lib,root restarts when theme CSS is written under root/.
-    push @cmd, '-R', 'lib' if $reload;
-
-    print "Starting Comserv with Twiggy (WebSocket support) on port $port...\n";
-    if ($reload) {
-        print "Twiggy reload watches lib/ only (.tt changes under root/ need a manual restart).\n";
-    }
-    print "Press Ctrl+C to stop\n" if $ENV{CATALYST_DEBUG};
-
-    $ENV{COMSERV_TWIGGY}          = '1';
-    $ENV{PLACK_SERVER_SOFTWARE} = 'Twiggy';
-    require File::Path;
-    File::Path::make_path("$root/var");
-    open my $tf, '>', "$root/var/twiggy.enabled" or warn "Cannot write twiggy.enabled: $!";
-    close $tf if $tf;
-
-    chdir $root or die "Cannot chdir to $root: $!";
-    exec @cmd;
-    die "Failed to exec $plackup: $!";
 }
 
 sub _run_starman_server {
@@ -739,30 +696,25 @@ my $_is_dev_worktree =
 # The port comes from this server's -p only (set in the child; an inherited COMSERV_GUARD_PORT never wins).
 _start_health_evaluator((_parse_port_and_reload(@ARGV))[0]) unless ($ENV{DISABLE_HEALTH_MONITOR} // '') eq '1' || $_is_dev_worktree;
 
-{
-    my $root = $ENV{CATALYST_HOME} || "$FindBin::Bin/..";
-    my $mode = _select_server_mode(
-        $use_starman,
-        $use_twiggy,
-        (-f "$root/var/starman.enabled" ? 1 : 0),
-        (-f "$root/var/twiggy.enabled"  ? 1 : 0),
-        (($ENV{COMSERV_TWIGGY} // '') eq '1' ? 1 : 0),
-    );
-    if ($mode eq 'starman' || $mode eq 'twiggy') {
-        my ($port, $reload) = _parse_port_and_reload(@ARGV);
-        if ($mode eq 'starman') {
-            _run_starman_server($port, $reload);
-        } else {
-            _run_twiggy_server($port, $reload);
-        }
-    }
+if ($use_twiggy) {
+    print STDERR "[startup] Ignoring --twiggy/-w. Twiggy is not started: its event loop stops accepting and spins at 100% CPU. Use the Catalyst server, or --starman.\n";
 }
 
-# Catalyst test server path — WebSocket terminal disabled.
 {
     my $root = $ENV{CATALYST_HOME} || "$FindBin::Bin/..";
-    my $flag = "$root/var/twiggy.enabled";
-    unlink $flag if -f $flag;
+    my $twiggy_flag = "$root/var/twiggy.enabled";
+    unlink $twiggy_flag if -f $twiggy_flag;
+    my $mode = _select_server_mode(
+        $use_starman,
+        0,
+        (-f "$root/var/starman.enabled" ? 1 : 0),
+        0,
+        0,
+    );
+    if ($mode eq 'starman') {
+        my ($port, $reload) = _parse_port_and_reload(@ARGV);
+        _run_starman_server($port, $reload);
+    }
 }
 
 # Restrict -r/--restart file watching to 'lib' only (when no explicit --restart_directory given).
@@ -774,7 +726,6 @@ _start_health_evaluator((_parse_port_and_reload(@ARGV))[0]) unless ($ENV{DISABLE
 #
 # lib/ changes (.pm etc.) still auto-restart. For .tt / root/ / config changes, manually
 # restart the server or `touch lib/Comserv.pm` (or any watched .pm) to force a cycle.
-# This is consistent with the Twiggy (-w) path which already does `-R lib`.
 if ( grep { $_ eq '-r' || $_ eq '--restart' } @ARGV ) {
     unless ( grep { /--?restart_directory/ } @ARGV ) {
         push @ARGV, '--restart_directory', 'lib';
@@ -820,14 +771,11 @@ comserv_server.pl [options]
    -k --keepalive       enable keep-alive connections
    -r --restart         restart when files get modified
                         (defaults to false)
-   -w --twiggy          use Twiggy via plackup for WebSocket support
-                        (e.g. coding CLI terminal on port 3001)
    --starman            use Starman via plackup (prefork, 2 workers, request
                         watchdog per worker). var/starman.enabled also selects
-                        this and takes priority over var/twiggy.enabled.
-                        Explicit --twiggy still starts Twiggy (WebSockets).
-                        With -r, plackup -R lib restarts master+workers when
-                        lib/ changes (Starman itself has no -R).
+                        this. --twiggy/-w are ignored. With -r, plackup -R lib
+                        restarts master+workers when lib/ changes (Starman
+                        itself has no -R).
    -rd --restart_delay  delay between file checks
                         (ignored if you have Linux::Inotify2 installed)
    -rr --restart_regex  regex match files that trigger

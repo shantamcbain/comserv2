@@ -32,20 +32,12 @@ use Plack::Util;
 # falls back to text/plain and Android saves ComservInventory.apk.txt.
 Plack::MIME->add_type('.apk' => Comserv::Util::ApkDownload::CONTENT_TYPE);
 
-# Survives plackup -R restarts: marks Twiggy mode for WebSocket terminal detection.
-my $_app_root = $ENV{CATALYST_HOME} ? $ENV{CATALYST_HOME} : "$FindBin::Bin/..";
-if (-f "$_app_root/var/twiggy.enabled") {
-    $ENV{COMSERV_TWIGGY}         = '1';
-    $ENV{PLACK_SERVER_SOFTWARE} ||= 'Twiggy';
-}
-
 my $app = Comserv->psgi_app;
 
-# Twiggy (:3001): a client that disconnects while a big page is still being
-# sent (e.g. a cancelled browser prefetch of /admin) made AnyEvent::Handle
-# croak out of the event loop, which stopped the server and left it spinning
-# at 100% CPU. See Comserv::Util::TwiggyWriterGuard. No effect under Starman.
-if (($ENV{PLACK_SERVER_SOFTWARE} // '') eq 'Twiggy' || ($ENV{COMSERV_TWIGGY} // '') eq '1') {
+# Guard only when this process is actually Twiggy (a hand-run plackup -s Twiggy).
+# comserv_server.pl does not start Twiggy, and var/twiggy.enabled must not
+# mark a Catalyst server as Twiggy.
+if (($ENV{PLACK_SERVER_SOFTWARE} // '') eq 'Twiggy') {
     require Comserv::Util::TwiggyWriterGuard;
     Comserv::Util::TwiggyWriterGuard->install(logger => sub {
         my ($msg) = @_;
