@@ -320,7 +320,10 @@ PYSCRIPT
 
     {
         open(my $sf, '>', $status_file) or do { };
-        print $sf encode_json({ status => 'processing', started => $timestamp });
+        # owner binds the job to this session: status() refuses a poll whose
+        # session username does not match, so a guessed time_pid job id cannot
+        # read or unlink someone else's transcript.
+        print $sf encode_json({ status => 'processing', started => $timestamp, owner => $username });
         close $sf;
     }
 
@@ -369,14 +372,14 @@ PYSCRIPT
 
             if ($@ || !$json_out) {
                 unlink $tmp_file;
-                open(my $sf, '>', $status_file); print $sf encode_json({ status => 'error', error => "Whisper failed: $@" }); close $sf;
+                open(my $sf, '>', $status_file); print $sf encode_json({ status => 'error', error => "Whisper failed: $@", owner => $username }); close $sf;
                 POSIX::_exit(0);
             }
 
             my $result = eval { decode_json($json_out) };
             unless ($result && $result->{transcript}) {
                 unlink $tmp_file;
-                open(my $sf, '>', $status_file); print $sf encode_json({ status => 'error', error => 'Empty transcript' }); close $sf;
+                open(my $sf, '>', $status_file); print $sf encode_json({ status => 'error', error => 'Empty transcript', owner => $username }); close $sf;
                 POSIX::_exit(0);
             }
 
@@ -435,7 +438,7 @@ PYSCRIPT
             close $rf;
 
             open(my $sf, '>', $status_file);
-            print $sf encode_json({ status => 'done' });
+            print $sf encode_json({ status => 'done', owner => $username });
             close $sf;
 
             POSIX::_exit(0);
@@ -463,6 +466,16 @@ sub status {
     my ($self, $c) = @_;
     $c->response->content_type('application/json; charset=utf-8');
 
+    # Same login bar as run(): the transcript and its file live in /tmp under a
+    # guessable time_pid name, and a completed poll unlinks them. Without this,
+    # an anonymous GET both reads another user's transcript and destroys it.
+    my $username = $c->session->{username} || '';
+    if (!$username || lc($username) eq 'guest') {
+        $c->response->status(403);
+        $c->response->body(encode_json({ success => JSON::false, error => 'Login required' }));
+        return;
+    }
+
     my $job_id = $c->request->param('job_id') // '';
     unless ($job_id =~ /^\d+_\d+$/) {
         $c->response->body(encode_json({ success => JSON::false, error => 'Invalid job_id' }));
@@ -477,6 +490,15 @@ sub status {
 
     my $status_json = do { local $/; open(my $f, '<', $status_file) or return; <$f> };
     my $status = eval { decode_json($status_json) } || { status => 'processing' };
+
+    # A status file with no owner predates this check; treat it as not ours
+    # rather than readable by anyone who can guess the id.
+    my $owner = $status->{owner} // '';
+    unless ($owner ne '' && $owner eq $username) {
+        $c->response->status(403);
+        $c->response->body(encode_json({ success => JSON::false, error => 'Job not found or expired' }));
+        return;
+    }
 
     if ($status->{status} eq 'done') {
         my $result_file = "/tmp/whisper_job_${job_id}_result.json";

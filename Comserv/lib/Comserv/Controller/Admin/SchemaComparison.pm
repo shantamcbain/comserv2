@@ -673,7 +673,16 @@ sub sync_primary_key_to_result :Path('/schema-comparison/sync_primary_key_to_res
 
 sub sync_primary_key_to_table :Path('/schema-comparison/sync_primary_key_to_table') :Args(0) {
     my ($self, $c) = @_;
-    
+
+    # begin() admits any logged-in account, but this rewrites a table's primary
+    # key, so require admin the same way remove_field_from_table does.
+    unless ($self->admin_auth->check_admin_access($c, 'sync_primary_key_to_table')) {
+        $c->response->status(403);
+        $c->stash(json => { success => 0, error => 'Access denied' });
+        $c->forward('View::JSON');
+        return;
+    }
+
     my $json_data;
     try {
         my $body = $c->req->body;
@@ -741,7 +750,16 @@ sub sync_primary_key_to_table :Path('/schema-comparison/sync_primary_key_to_tabl
 
 sub sync_unique_constraint_to_table :Path('/schema-comparison/sync_unique_constraint_to_table') :Args(0) {
     my ($self, $c) = @_;
-    
+
+    # begin() admits any logged-in account, but this adds or drops a unique
+    # constraint, so require admin the same way remove_field_from_table does.
+    unless ($self->admin_auth->check_admin_access($c, 'sync_unique_constraint_to_table')) {
+        $c->response->status(403);
+        $c->stash(json => { success => 0, error => 'Access denied' });
+        $c->forward('View::JSON');
+        return;
+    }
+
     my $json_data;
     try {
         my $body = $c->req->body;
