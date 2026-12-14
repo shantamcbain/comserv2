@@ -66,7 +66,7 @@
     Place this file include just before </body> in footer/layout
     ================================================ %]
 
-[%- SET cv = c.stash.css_v || c.stash.version || '20261127' -%]
+[%- SET cv = c.stash.css_v || c.stash.version || '20261215' -%]
 
 <!-- ================================================ -->
 <!-- CONFIRMED PRESENT FILES (as of 2026-06-30) -->
@@ -97,6 +97,9 @@
 
 <!-- Core utilities & common functionality (early load) -->
 <script src="/static/js/common/ui.js?v=[% cv %]" defer></script>
+<!-- Tab attention: amber icon badge + title flash while the tab is in the background
+     and the page needs the user (health, support chat, AI reply, failed post). -->
+<script src="/static/js/common/tab-attention.js?v=[% cv %]" defer></script>
 <script src="/static/js/common/scroll-memory.js?v=[% cv %]" defer></script>
 <script src="/static/js/common/form-filler.js?v=[% cv %]" defer></script>
 <script src="/static/js/common/tab-targets.js?v=[% cv %]" defer></script>
