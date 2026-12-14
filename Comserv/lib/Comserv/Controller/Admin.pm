@@ -906,7 +906,7 @@ sub system_shell_terminal :Path('/admin/system-shell-terminal') :Args(0) {
 
     unless ($self->_interactive_ws_available($c)) {
         $c->response->status(503);
-        $c->response->body('WebSocket terminal requires Twiggy. Start with: perl script/comserv_server.pl --twiggy -p PORT -r');
+        $c->response->body('WebSocket terminal is unavailable. This server is not started under Twiggy.');
         return;
     }
 

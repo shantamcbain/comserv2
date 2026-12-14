@@ -15,12 +15,9 @@
 #          `systemctl --user daemon-reload` and prints enable instructions only;
 #          --only=BRANCH rewrites just that worktree's unit)
 #
-# A branch entry may set "twiggy": true in root/config/worktrees.json. Its unit
-# then starts with -w: comserv_server.pl execs `plackup -s Twiggy -a
-# script/comserv_server.psgi` instead of Catalyst::ScriptRunner. That is what
-# enables the browser WebSocket terminal (_interactive_ws_available) and loads
-# the PSGI middleware chain (trusted-proxy X-Forwarded-For, PortlessHost,
-# static MIME/APK headers). Branch entries without it keep the plain dev server.
+# Units always start the Catalyst dev server. Twiggy (-w) is not used: its
+# event loop stops accepting and spins at 100% CPU. A "twiggy" key in
+# worktrees.json is ignored.
 use strict; use warnings;
 use JSON::MaybeXS qw(decode_json);
 use File::Path qw(make_path);
@@ -52,13 +49,11 @@ for my $key (sort keys %{ $cfg->{branches} // {} }) {
     my $ent  = $cfg->{branches}{$key};
     my $port = ref $ent eq 'HASH' ? $ent->{port} : $ent;
     next unless defined $port && $port =~ /^\d+$/;
-    # "twiggy": true -> start under plackup/Twiggy (-w) instead of the Catalyst dev
-    # server, so script/comserv_server.psgi (WebSockets + PSGI middleware) is loaded.
-    my $twiggy = (ref $ent eq 'HASH' && $ent->{twiggy}) ? 1 : 0;
-    my $start_args = $twiggy ? ' -w' : '';
-    my $twiggy_note = $twiggy
-        ? "# Twiggy (-w): app is served from script/comserv_server.psgi (WebSocket terminal +\n# PSGI middleware: trusted-proxy X-Forwarded-For, PortlessHost, static/APK headers).\n"
-        : '';
+    # Twiggy (-w) is not a start argument. A "twiggy" key is ignored.
+    my $start_args = '';
+    if (ref $ent eq 'HASH' && $ent->{twiggy}) {
+        warn "$key: \"twiggy\" is ignored; the unit starts the Catalyst server\n";
+    }
     my $wd = "$base/$key/Comserv/Comserv";
     unless (-d $wd) { warn "skip $key : $wd is not a checkout\n"; next; }
 
@@ -68,7 +63,7 @@ for my $key (sort keys %{ $cfg->{branches} // {} }) {
 # :$port = $key worktree. No -r: the process is supervised here (Restart=on-failure),
 # so a bulk main merge cannot trigger a restart storm mid-merge; the Git dashboard
 # restarts the unit once when the merge is done.
-${twiggy_note}[Unit]
+[Unit]
 Description=Comserv $key dev server on :$port (branch $key)
 After=network-online.target
 Wants=network-online.target
