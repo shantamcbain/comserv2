@@ -15,8 +15,6 @@
         if (!window.AI_CHAT_USER_CONFIG || !window.AI_CHAT_USER_CONFIG.isAdmin) return;
         var _adminNotifPerm = (typeof Notification !== 'undefined') ? Notification.permission : 'denied';
         var _adminLastPending = 0;
-        var _adminTitleFlashTimer = null;
-        var _adminOrigTitle = null;
 
         function _requestAdminNotifPerm() {
             if (typeof Notification === 'undefined') return;
@@ -40,23 +38,6 @@
                 osc.start(ctx.currentTime);
                 osc.stop(ctx.currentTime + 0.5);
             } catch (e) {}
-        }
-
-        function _adminTitleFlash(n) {
-            if (_adminTitleFlashTimer) return;
-            if (!_adminOrigTitle) _adminOrigTitle = document.title;
-            var alertTitle = '💬 ' + n + ' Support Request' + (n > 1 ? 's' : '') + '!';
-            var on = true;
-            var count = 0;
-            _adminTitleFlashTimer = setInterval(function() {
-                document.title = on ? alertTitle : _adminOrigTitle;
-                on = !on;
-                if (++count >= 20) {
-                    clearInterval(_adminTitleFlashTimer);
-                    _adminTitleFlashTimer = null;
-                    document.title = _adminOrigTitle;
-                }
-            }, 800);
         }
 
         function _adminShowToast(n) {
@@ -97,7 +78,12 @@
                         });
                     }
                     _adminBeep();
-                    _adminTitleFlash(n);
+                    // Shared tab attention: amber dot on the site/port icon plus a
+                    // flashing title while the tab is in the background.
+                    if (window.ComservTabAttention) {
+                        window.ComservTabAttention.flag(
+                            '💬 ' + n + ' Support Request' + (n > 1 ? 's' : '') + ' awaiting reply');
+                    }
                     _adminShowToast(n);
                 }
                 _adminLastPending = n;

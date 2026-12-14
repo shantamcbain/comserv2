@@ -160,6 +160,12 @@
         try {
             if (sessionStorage.getItem('comserv_admin_sys_notify') === sig) return;
         } catch (e) { /* ignore */ }
+
+        // Tab attention runs whether or not the OS notification is allowed.
+        if (window.ComservTabAttention) {
+            window.ComservTabAttention.flag('Comserv admin: ' + msgs[0]);
+        }
+
         var show = function () {
             msgs.forEach(function (m) {
                 try {
