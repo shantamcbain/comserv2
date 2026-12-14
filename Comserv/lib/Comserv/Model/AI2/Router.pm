@@ -2271,15 +2271,26 @@ sub get_available_branches {
 
     try {
         my $project_root = $c->path_to('')->stringify;
-        chdir $project_root or die "Cannot chdir to $project_root: $!";
-        my @branches = `git branch --format='%(refname:short)' 2>&1`;
-        chdir $ENV{'PWD'};
+        # git -C, never chdir: a request handler must not move the process cwd
+        # (see Admin/Git.pm). The old chdir/`chdir $ENV{PWD}` pair "restored" the
+        # cwd to $PWD, but under a systemd unit PWD is inherited from the user
+        # manager and equals $HOME - so the first branch-list call parked the
+        # whole server in /home/shanta. commit-gate verifies a Git-page server by
+        # its cwd, so every merge then failed with "ancestor 'perl' is not a
+        # Comserv server" (2026-12-14). List-form open: no shell, no quoting.
+        my @branches;
+        if (open(my $bf, '-|', 'git', '-C', $project_root, 'branch',
+                 '--format=%(refname:short)')) {
+            local $/;
+            my $out = <$bf>;
+            close $bf;
+            @branches = grep { length } split /\n/, ($out // '');
+        }
         if ($? != 0) {
             $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__,
-                'get_available_branches', "Git failed: @branches");
+                'get_available_branches', "Git failed for $project_root");
             return ['main'];
         }
-        chomp @branches;
         return \@branches || ['main'];
     } catch {
         $self->logging->log_with_details($c, 'error', __FILE__, __LINE__,

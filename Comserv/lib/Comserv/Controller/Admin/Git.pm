@@ -1314,6 +1314,13 @@ sub index :Path('/admin/git') :Args(0) {
         recent_commits  => $self->get_recent_commits($c),
         git_status      => $status,
         stash_list      => $self->get_git_stash_list($c),
+        # A merge commit refused by a hook leaves MERGE_HEAD behind. Render the
+        # Abort button visible on load in that case, so the checkout can always
+        # be unwedged from the page (2026-12-14).
+        git_merge_in_progress => do {
+            my $ms = eval { $self->git_service->merge_target_state($c, $tinfo->{repo}) } || {};
+            $ms->{merge_in_progress} ? 1 : 0;
+        },
         tracking        => $self->get_tracking_info($c),
         git_targets     => $self->git_service->list_targets($c),
         git_target      => $target_key,
@@ -3837,12 +3844,15 @@ sub merge_abort :Path('/admin/git/merge/abort') :Args(0) {
 
     my $res = $self->git_service->merge_abort($c);
     $self->logging->log_with_details($c, $res->{success} ? 'info' : 'error', __FILE__, __LINE__,
-        'git_merge_abort', "success=" . ($res->{success} // 0));
+        'git_merge_abort', "success=" . ($res->{success} // 0)
+        . ' aborted=' . join(',', @{ $res->{aborted_repos} || [] }));
 
     $c->response->body(encode_json({
         success => $res->{success} ? 1 : 0,
         output  => $res->{output},
         error   => $res->{error_msg},
+        message => $res->{success_msg},
+        aborted_repos => $res->{aborted_repos} || [],
     }));
 }
 

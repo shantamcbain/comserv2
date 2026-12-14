@@ -623,7 +623,7 @@
                         <button type="button" class="admin-btn admin-btn-sm admin-btn-danger"
                                 data-git-merge-abort="1"
                                 data-merge-abort-url="[% c.uri_for('/admin/git/merge/abort') %]"
-                                style="display:none;">
+                                [% IF !git_merge_in_progress %]style="display:none;"[% END %]>
                             <i class="fas fa-ban"></i> Abort merge
                         </button>
                     </div>
