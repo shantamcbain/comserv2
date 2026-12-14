@@ -523,7 +523,7 @@
                 sessionStorage.removeItem(MERGE_RESULT_KEY);
                 var p = JSON.parse(raw);
                 if (!p || !p.title) { return; }
-                showMergeResult(!!p.success, !!p.conflict, p.title, p.output || '');
+                showMergeResult(!!p.success, !!p.conflict, p.title, p.output || '', '', !!p.mergeInProgress);
             } catch (e) {
                 try { sessionStorage.removeItem(MERGE_RESULT_KEY); } catch (e2) {}
             }
@@ -590,7 +590,7 @@
             }
         }
 
-        function showMergeResult(success, conflict, title, output, autostashNote) {
+        function showMergeResult(success, conflict, title, output, autostashNote, canAbort) {
             if (!mergeStatus) { return; }
             mergeStatus.innerHTML = '';
             var badge = document.createElement('span');
@@ -610,7 +610,10 @@
                 mergeOutput.textContent = output || '';
             }
             if (mergeAbortBtn) {
-                mergeAbortBtn.style.display = conflict ? '' : 'none';
+                // Show Abort whenever a merge is still open in the checkout, not
+                // only on conflicts: a merge commit refused by a hook leaves
+                // MERGE_HEAD behind and there was no way to clear it (2026-12-14).
+                mergeAbortBtn.style.display = (conflict || canAbort) ? '' : 'none';
             }
         }
 
@@ -721,6 +724,10 @@
                       if (r.reason === 'merge_in_progress') {
                           return 'blocked \u2014 merge already in progress';
                       }
+                      if (r.reason === 'commit_blocked') {
+                          return r.aborted ? 'rolled back \u2014 merge commit refused'
+                                           : 'blocked \u2014 merge commit refused';
+                      }
                       if (r.reason === 'secret_guard') {
                           return 'blocked \u2014 secret guard';
                       }
@@ -744,7 +751,8 @@
                       });
                       reloadGitDashboardSoon();
                   } else {
-                      showMergeResult(false, false, failTitle(res), buildFailBody(res), stashNote);
+                      showMergeResult(false, false, failTitle(res), buildFailBody(res), stashNote,
+                          !!res.merge_in_progress && !res.aborted);
                       renderGuardHits(res.hits);
                   }
               })

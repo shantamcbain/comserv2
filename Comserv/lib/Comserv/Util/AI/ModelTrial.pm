@@ -37,8 +37,9 @@ sub model_cost {
     };
 }
 
-# evaluate(trial => {...}, spent => $usd, tasks_done => N, alerted => 0|1, bot_pct => N|undef, live_ok => 0|1)
-# -> { action => 'run'|'stop', reason, spent, alert => 0|1 (post the one-time spend check now) }
+# evaluate(trial => {...}, spent => $usd, tasks_done => N, alerted => 0|1, bot_pct => N|undef, live_ok => 0|1,
+#          today_spent => $usd)
+# -> { action => 'run'|'stop'|'pause_today', reason, kind, spent, alert => 0|1 (post the one-time spend check now) }
 sub evaluate {
     my (%in) = @_;
     my $t = $in{trial} or return { action => 'stop', reason => 'no trial settings', spent => 0, alert => 0 };
@@ -56,6 +57,29 @@ sub evaluate {
         return $pstop->('OpenRouter live usage unreadable: cannot count spend') unless $in{live_ok};
         return $pstop->(sprintf('Bot usage %s%% is over %s%%', $in{bot_pct}, $botstop)) if defined $in{bot_pct} && $in{bot_pct} > $botstop;
         return { action => 'run', reason => sprintf('probation: $%.2f of $%s, session %d of %d', $spent, $cap + 0, $tasks + 1, $max), spent => $spent, alert => 0, probation => 1 };
+    }
+    # Dec 14 2026 (Shanta, rotation plan approved 8:03 AM PT): ROTATION (trial.selectable_by = "rotation"): the model is
+    # one of the capped alternatives an interactive turn may be handed while Super Grok is locked. Its limits are the
+    # WINDOW spend (hard_cap_usd, cleared by each 14-day window), the daily pause (daily_cap_usd -> pause_today, cleared
+    # tomorrow) and max_tasks (sessions; reaching it stops the trial until Shanta approves, like a probation). A :free
+    # model has no cash limit at all, so it never stops on cost.
+    if (($t->{selectable_by} // '') eq 'rotation') {
+        my $tasks = $in{tasks_done} // 0;
+        my $max   = $t->{max_tasks};
+        my $free  = (($t->{model} // '') =~ /:free\z/) ? 1 : 0;
+        my $cap   = $free ? undef : $t->{hard_cap_usd};
+        my $daily = $free ? undef : $t->{daily_cap_usd};
+        my $today = $in{today_spent} // 0;
+        my $rstop = sub { return { action => 'stop', reason => $_[0], kind => $_[1], spent => $spent, alert => 0, rotation => 1 } };
+        return $rstop->("session limit reached: $tasks of $max - awaiting Shanta's approval", 'sessions')
+            if defined $max && $tasks >= $max;
+        return { action => 'pause_today', reason => sprintf('daily cap reached: $%.2f of $%s today', $today, $daily + 0), spent => $spent, alert => 0, rotation => 1 }
+            if defined $daily && $today >= $daily;
+        return $rstop->(sprintf('window cap reached: $%.2f of $%s', $spent, $cap + 0), 'window')
+            if defined $cap && $spent >= $cap;
+        return $rstop->('OpenRouter live usage unreadable: cannot count spend', 'window') unless $in{live_ok} || $free;
+        return $rstop->(sprintf('Bot usage %s%% is over %s%%', $in{bot_pct}, $botstop), 'window') if defined $in{bot_pct} && $in{bot_pct} > $botstop;
+        return { action => 'run', reason => sprintf('%s: $%.2f of $%s, session %d of %d', $free ? 'free' : 'window', $spent, defined $cap ? $cap + 0 : 'no cash cap', $tasks + 1, $max), spent => $spent, alert => 0, rotation => 1 };
     }
     my $alert = (!$in{alerted} && $spent >= $alert_at) ? 1 : 0;
     my $stop = sub { return { action => 'stop', reason => $_[0], spent => $spent, alert => $alert } };
