@@ -432,6 +432,12 @@ around 'finalize_error' => sub {
 };
 
 __PACKAGE__->_initialize_database_config();
+# Strict-Transport-Security on EVERY response (todo #2854, not #2618).
+# PSGI middleware, not Root::end: end() does not run for an early admin
+# redirect or for /static. Catalyst::Utils::build_middleware loads this
+# class, calls ->new, then instance->wrap. wrap also accepts a class call.
+# See Comserv::Util::SecurityHeaders.
+__PACKAGE__->setup_middleware('+Comserv::Util::SecurityHeaders');
 __PACKAGE__->setup();
 
 # Replace logger AFTER setup() so health polling is silent when env var is set

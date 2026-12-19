@@ -864,6 +864,7 @@ sub process {
                 : eval {
                     $code_read->prepare_turn($c,
                         prompt       => $prompt,
+                        model        => $args{model},
                         page_path    => $args{page_path} || '',
                         page_content => $args{page_content} || '',
                     );
@@ -877,13 +878,17 @@ sub process {
                 push @files_read, @{ $prep->{files_read} || [] };
                 $code_skip = $prep->{skip};
                 # 2026-10-15: add the code that shows how the open page works
-                # (rendering controller sub, Site.pm, chat route), 90K total cap.
+                # (rendering controller sub, Site.pm, chat route). Budget is the
+                # reader's total_prompt_chars cap (data/ai_editor_reader.json,
+                # per model) minus what the user prompt already spends.
                 my $rel = eval {
                     $code_read->related_context($c,
                         prompt => $prompt,
                         open   => $args{page_path} || '',
+                        model  => $args{model},
                         skip   => { %{ $prep->{skip} || {} }, %have },
-                        budget => 90000 - length($prompt),
+                        budget => $code_read->total_prompt_chars($c, $args{model})
+                                  - length($prompt),
                     );
                 };
                 if ($rel && $rel->{blocks}) {
@@ -1198,9 +1203,10 @@ sub process {
     # Coding agent: if the model asked [READ_FILE:], load and continue (bounded).
     if ($code_read && $resp && $resp->{success} && !$args{_page_debug}) {
         my $loop = 0;
-        my $max_fu = eval { $code_read->max_followups } || 2;
+        my $max_fu = eval { $code_read->max_followups($c, $use_model) } || 2;
         while ($loop < $max_fu) {
-            my $fu = eval { $code_read->follow_up_context($c, $resp->{response}, $code_skip) };
+            my $fu = eval { $code_read->follow_up_context($c, $resp->{response}, $code_skip,
+                model => $use_model) };
             if ($@) {
                 $self->logging->log_with_details($c, 'error', __FILE__, __LINE__, 'process',
                     "CodeRead follow_up_context threw: $@");

@@ -1705,11 +1705,12 @@ if [ -n "${DEPLOY_MODE:-}" ] && [ "$DEPLOY_MODE" != "monitor" ]; then
                 export CATALYST_HOME="$HOST_APP_DIR"
                 export CATALYST_ENV=production
                 export COMSERV_LOG_DIR="$HOST_APP_DIR"
-                if perl -Mlocal::lib=local -S starman --daemonize --listen ":5000" --workers 3 "$PSGI_FILE" >/tmp/host_starman_start.log 2>&1; then
+                STARMAN_LOG=$(resolve_starman_log "$HOST_APP_DIR")
+                if perl -Mlocal::lib=local -S starman --daemonize --listen ":5000" --workers 3 "$PSGI_FILE" >"$STARMAN_LOG" 2>&1; then
                     echo "✅ Manual Starman started successfully on port 5000."
                 else
                     echo "❌ Failed to start manual Starman. Log:"
-                    cat /tmp/host_starman_start.log || true
+                    cat "$STARMAN_LOG" || true
                 fi
             else
                 echo "Could not find Catalyst PSGI file on host."
@@ -2978,14 +2979,15 @@ else
             export COMSERV_LOG_DIR="$HOST_APP_DIR"
             
             # Start Host starman daemon using the last git pull code
-            if perl -Mlocal::lib=local -S starman --daemonize --listen ":5000" --workers 3 "$PSGI_FILE" >/tmp/host_starman_start.log 2>&1; then
+            STARMAN_LOG=$(resolve_starman_log "$HOST_APP_DIR")
+            if perl -Mlocal::lib=local -S starman --daemonize --listen ":5000" --workers 3 "$PSGI_FILE" >"$STARMAN_LOG" 2>&1; then
                 echo "   ✅ [Emergency] Successfully started manual starman server on host port 5000 (running last git pull)!"
                 HOST_STARMAN_STARTED=1
                 STATUS_MSG="EMERGENCY_HOST_STARMAN_ONLINE (local git code)"
                 SUBJECT="⚠ Emergency: Host-level manual Starman started (Docker down)"
             else
                 echo "   ❌ [Emergency] Failed to start manual starman on host. Log:"
-                cat /tmp/host_starman_start.log || true
+                cat "$STARMAN_LOG" || true
             fi
         fi
         

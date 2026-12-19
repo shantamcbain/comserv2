@@ -10,6 +10,7 @@ use Try::Tiny;
 use Cwd qw(abs_path);
 use Comserv::Util::Logging;
 use Comserv::Util::EditorFile;
+use Comserv::Util::AI2::ReaderLimits;
 
 extends 'Catalyst::Model';
 
@@ -20,12 +21,33 @@ has 'logging' => (
 );
 
 my @ALLOWED_TOP = qw(lib root sql script t);
-my $MAX_CHARS   = 48_000;
-my $MAX_FILES   = 6;
-my $MAX_FOLLOW  = 2;
 
-sub max_followups { $MAX_FOLLOW }
-sub max_files     { $MAX_FILES }
+# How much source the editor may inject, and the outline we send instead of a
+# blind head for a file over the cap, live in Comserv::Util::AI2::ReaderLimits
+# (caps: data/ai_editor_reader.json, per model, defaults = the old hardcoded
+# 48k/6/2/90k). These thin wrappers keep the model API stable: Chat.pm and the
+# tests call $code_read->reader_caps / max_followups / total_prompt_chars.
+sub default_caps        { Comserv::Util::AI2::ReaderLimits->defaults }
+sub reader_caps         { Comserv::Util::AI2::ReaderLimits->caps($_[1], $_[2]) }
+sub reader_config_path  { Comserv::Util::AI2::ReaderLimits->config_path($_[1]) }
+sub parse_reader_config { Comserv::Util::AI2::ReaderLimits->parse_config($_[1]) }
+sub _spec_key           { Comserv::Util::AI2::ReaderLimits->spec_key($_[1]) }
+
+# Kept as methods so existing callers (Chat.pm) keep working; each accepts an
+# optional $c + model so a per-model budget applies.
+sub max_followups {
+    my ($self, $c, $model) = @_;
+    ($self->reader_caps($c, $model))->{max_follow};
+}
+sub max_files {
+    my ($self, $c, $model) = @_;
+    ($self->reader_caps($c, $model))->{max_files};
+}
+sub total_prompt_chars {
+    my ($self, $c, $model) = @_;
+    ($self->reader_caps($c, $model))->{total_prompt_chars};
+}
+
 
 # ---------------------------------------------------------------------------
 # Path hygiene. EditorFile concatenates root+rel and only prefix-matches the
@@ -123,10 +145,12 @@ sub extract_read_requests {
     for my $r (@raw) {
         my $spec = $self->parse_read_spec($r);
         next unless $spec;
-        my $key = lc($spec->{path});
+        # Keyed by path AND range: two slices of one file are two requests, and
+        # collapsing them here starved the reader before load_paths ever ran.
+        my $key = $self->_spec_key($spec);
         next if $seen{$key}++;
         push @out, $spec;
-        last if @out >= $MAX_FILES;
+        last if @out >= $self->default_caps->{max_files} * 4;   # load_paths applies the real cap
     }
     return \@out;
 }
@@ -150,10 +174,10 @@ sub extract_path_mentions {
     while ($text =~ m{(?:^|[^A-Za-z0-9_./])((?:lib|root|sql|script|t)/[A-Za-z0-9_./-]+\.(?:pm|pl|tt|js|css|json|t|sql|inc))}g) {
         my $spec = $self->parse_read_spec($1);
         next unless $spec;
-        my $key = lc($spec->{path});
+        my $key = $self->_spec_key($spec);
         next if $seen{$key}++;
         push @out, $spec;
-        last if @out >= $MAX_FILES;
+        last if @out >= $self->default_caps->{max_files} * 4;   # load_paths applies the real cap
     }
     return \@out;
 }
@@ -197,7 +221,7 @@ sub safe_git_query {
 
 sub truncate_text {
     my ($self, $text, $limit) = @_;
-    $limit ||= $MAX_CHARS;
+    $limit ||= $self->default_caps->{max_chars};
     return $text unless defined $text && length($text) > $limit;
     return substr($text, 0, $limit) . "\n... [truncated at $limit chars of " . length($text)
         . "; request a slice with [READ_FILE: path:START-END]]\n";
@@ -207,8 +231,29 @@ sub format_file_block {
     my ($self, $path, $content, %opts) = @_;
     return '' unless $path && defined $content;
     my $note = $opts{source} ? " ($opts{source})" : '';
-    my $body = $self->truncate_text($content);
-    return "[FILE: $path]$note\n```\n$body\n```\n[/FILE]";
+    my $caps = $opts{caps} || $self->default_caps;
+    my $cap  = $caps->{max_chars} || $self->default_caps->{max_chars};
+    return "[FILE: $path]$note\n```\n$content\n```\n[/FILE]" if length($content) <= $cap;
+    # The model asked for this exact range: it already has the map, so plain
+    # truncation with a pointer is right.
+    if ($opts{sliced}) {
+        my $body = substr($content, 0, $cap)
+            . "\n... [slice cut at $cap chars of " . length($content)
+            . "; request a smaller range]\n";
+        return "[FILE: $path]$note\n```\n$body\n```\n[/FILE]";
+    }
+    return $self->_outline_block($path, $content, $cap, $caps, $note);
+}
+
+# A file too big to inject whole used to arrive as its first 48k: a blind head.
+# The model cannot see where anything is and cannot ask for a slice it does not
+# know exists, so it guesses. Send a navigable outline (declaration line
+# numbers) plus a small head instead, and say how to request a slice.
+# Big-file handling lives in ReaderLimits: a navigable outline (declaration
+# line numbers + head) instead of a blind first-N-chars head.
+sub _outline_block {
+    my ($self, $path, $content, $cap, $caps, $note) = @_;
+    return Comserv::Util::AI2::ReaderLimits->outline_block($path, $content, $cap, $caps, $note);
 }
 
 # Shared with the editor agent prompts in Model::AI2::Chat (todo #2924, E3):
@@ -228,6 +273,7 @@ sub editor_contract {
         "The server loads files from disk. NEVER say you lack filesystem access or ask the user to paste code.",
         "To load another file emit exactly: [READ_FILE: lib/Comserv/Controller/AI2.pm]",
         "Optional line slice: [READ_FILE: lib/Comserv/Controller/AI2.pm:100-200]",
+        "Ask for several ranges in ONE reply, including several ranges of the SAME file; each is loaded. A file too large to inject whole arrives as an OUTLINE with line numbers — request the ranges you need from it.",
         "Only lib/, root/, sql/, script/, t/ — never .env, secrets, or credentials.",
         "For git (investigator mode): include [GIT: recent commits] or [GIT: diff HEAD~1] in your thinking; server will attach safe output.",
         "After files load, answer from the code. " . block_label_rule() . " " . tls_rule(),
@@ -264,7 +310,7 @@ sub _abs_under_root {
 }
 
 sub read_snippet {
-    my ($self, $c, $spec) = @_;
+    my ($self, $c, $spec, %opts) = @_;
     $spec = $self->parse_read_spec($spec) unless ref $spec eq 'HASH';
     return { error => 'Bad path' } unless $spec && $spec->{path};
 
@@ -290,32 +336,59 @@ sub read_snippet {
     }
     my $content = $result->{content};
     my ($start, $end) = ($spec->{start}, $spec->{end});
+    my $sliced = 0;
+    my $total_lines;
     if ($start) {
         my ($chunk, $s, $e, $total) = $self->_slice_lines($content, $start, $end);
-        $content = $chunk;
+        $content    = $chunk;
+        $total_lines = $total;
+        $sliced     = 1;
         $rel = "$rel:$s-$e (of $total lines)";
     }
-    return { path => $rel, content => $content, abs => $abs };
+    return { path => $rel, content => $content, abs => $abs,
+             sliced => $sliced, total_lines => $total_lines };
 }
 
 sub load_paths {
     my ($self, $c, $specs, %opts) = @_;
     $specs = [] unless ref $specs eq 'ARRAY';
     my $skip = $opts{skip} || {};
+    my $caps = $opts{caps} || $self->reader_caps($c, $opts{model});
+    my $max_files = $caps->{max_files} || $self->default_caps->{max_files};
+    # Injection budget: a per-turn ceiling on the chars of source we paste into
+    # the prompt. Without it a big-cap model asking for 8 whole files can build
+    # a prompt far past the budget total_prompt_chars exists to protect.
+    my $budget = $opts{budget};
+    my $used   = 0;
     my @blocks;
     my @files;
-    my $n = 0;
+    my $n     = 0;   # successful reads
+    my $tried = 0;   # attempts, so a run of misses cannot loop forever
     for my $spec (@$specs) {
-        last if $n >= $MAX_FILES;
+        last if $n >= $max_files;
+        last if $tried >= $max_files * 3;
         my $parsed = ref $spec eq 'HASH' ? $spec : $self->parse_read_spec($spec);
         next unless $parsed;
-        my $key = lc($parsed->{path});
-        next if $skip->{$key};
-        $skip->{$key} = 1;
-        my $got = $self->read_snippet($c, $parsed);
-        $n++;
+        my $key = $self->_spec_key($parsed);
+        next if $key && $skip->{$key};
+        $skip->{$key} = 1 if $key;
+        $tried++;
+        my $got = $self->read_snippet($c, $parsed, caps => $caps);
         if ($got->{content}) {
-            push @blocks, $self->format_file_block($got->{path}, $got->{content});
+            my $block = $self->format_file_block($got->{path}, $got->{content},
+                caps => $caps, sliced => $got->{sliced});
+            if (defined $budget && $budget > 0 && ($used + length $block) > $budget) {
+                push @blocks, "[FILE: $parsed->{path}] not sent: this turn's "
+                    . "$budget-char source budget is used up. Request fewer or "
+                    . "narrower ranges.";
+                $self->logging->log_with_details($c, 'info', __FILE__, __LINE__,
+                    'load_paths', "reader budget $budget reached; skipped $parsed->{path}")
+                    if $c;
+                last;
+            }
+            $used += length $block;
+            $n++;
+            push @blocks, $block;
             push @files, $got->{path};
         }
         else {
@@ -338,6 +411,7 @@ sub prepare_turn {
     my $prompt = $args{prompt} // '';
     my @files;
     my %skip;
+    my $caps = $self->reader_caps($c, $args{model});
 
     my $open = $self->sanitize_rel_path($args{page_path} // '');
     my $open_content = $args{page_content};
@@ -356,22 +430,25 @@ sub prepare_turn {
 
     # Evaluate/inspect: always load live disk sources first (not the Ace buffer).
     if ($inspect) {
-        my $defs = $self->load_paths($c, [ $self->default_app_paths ], skip => \%skip);
+        my $defs = $self->load_paths($c, [ $self->default_app_paths ],
+            skip => \%skip, caps => $caps);
         push @file_blocks, $defs->{blocks} if $defs->{blocks};
         push @files, @{ $defs->{files_read} || [] };
     }
 
     if ($open && !$inspect && defined $open_content && length $open_content) {
-        push @file_blocks, $self->format_file_block($open, $open_content, source => 'open-editor');
+        push @file_blocks, $self->format_file_block($open, $open_content,
+            source => 'open-editor', caps => $caps);
         push @files, $open;
-        $skip{lc $open} = 1;
+        $skip{ $self->_spec_key({ path => $open }) } = 1;
     }
-    elsif ($open && $inspect && !$skip{lc $open}) {
-        my $got = $self->read_snippet($c, { path => $open });
+    elsif ($open && $inspect && !$skip{ $self->_spec_key({ path => $open }) }) {
+        my $got = $self->read_snippet($c, { path => $open }, caps => $caps);
         if ($got && $got->{content}) {
-            push @file_blocks, $self->format_file_block($open, $got->{content}, source => 'disk');
+            push @file_blocks, $self->format_file_block($open, $got->{content},
+                source => 'disk', caps => $caps);
             push @files, $open;
-            $skip{lc $open} = 1;
+            $skip{ $self->_spec_key({ path => $open }) } = 1;
         }
     }
 
@@ -389,7 +466,9 @@ sub prepare_turn {
         push @reqs, { path => 'lib/Comserv/Model/AI2/UsageMonitor.pm', start => 1373, limit => 150 };  # fallover_summary
     }
 
-    my $loaded = $self->load_paths($c, [ @reqs, @mentions ], skip => \%skip);
+    my $loaded = $self->load_paths($c, [ @reqs, @mentions ],
+        skip => \%skip, caps => $caps,
+        budget => $caps->{total_prompt_chars} - length($prompt));
     push @file_blocks, $loaded->{blocks} if $loaded->{blocks};
     push @files, @{ $loaded->{files_read} || [] };
 
@@ -610,6 +689,7 @@ sub page_extra_context {
     my ($self, $c, $route, %o) = @_;
     return { blocks => '', files_read => [] } unless $self->authorized($c);
     my $skip = $o{skip} || {};
+    my $caps = $self->reader_caps($c, $o{model});
     my (@blocks, @files);
     for my $e ($self->page_extra_specs($route)) {
         my ($path, $re, $before, $after) = @$e;
@@ -622,9 +702,11 @@ sub page_extra_context {
         close $fh;
         next unless $hit;
         my $s = $hit - $before; $s = 1 if $s < 1;
-        my $got = $self->read_snippet($c, { path => $rel, start => $s, end => $hit + $after });
+        my $got = $self->read_snippet($c, { path => $rel, start => $s, end => $hit + $after },
+            caps => $caps);
         next unless $got && $got->{content};
-        push @blocks, $self->format_file_block($rel, $got->{content}, source => 'page-behaviour');
+        push @blocks, $self->format_file_block($rel, $got->{content},
+            source => 'page-behaviour', caps => $caps, sliced => 1);
         push @files, "$rel:$s-" . ($hit + $after);
     }
     return { blocks => join("\n\n", @blocks), files_read => \@files };
@@ -632,12 +714,16 @@ sub page_extra_context {
 
 # Follow-up: if the model asked for files, load them for a second LLM turn.
 sub follow_up_context {
-    my ($self, $c, $reply, $skip) = @_;
+    my ($self, $c, $reply, $skip, %opts) = @_;
     $skip ||= {};
     # Code Guard: only authorized readers get files loaded; the fake-tool nudge
     # below reads nothing, so it stays available.
     my $need = $self->authorized($c) ? $self->extract_read_requests($reply // '') : [];
-    my $loaded = @$need ? $self->load_paths($c, $need, skip => $skip) : {};
+    my $caps = $self->reader_caps($c, $opts{model});
+    my $loaded = @$need
+        ? $self->load_paths($c, $need, skip => $skip, caps => $caps,
+            budget => $caps->{total_prompt_chars})
+        : {};
     if ($loaded->{blocks}) {
         my $user = "Loaded files you requested:\n\n"
             . $loaded->{blocks}
@@ -743,12 +829,15 @@ sub related_context {
     my $root = eval { abs_path(q{}.$c->path_to(q{})) };
     return { blocks => q{}, files_read => [] } unless $root && -d $root;
     my $specs = $self->related_specs($root, $args{prompt}, $args{open} // '');
+    my $caps = $self->reader_caps($c, $args{model});
     my @blocks; my @files;
     for my $s (@$specs) {
-        next if $args{skip} && $args{skip}{lc $s->{path}};
-        my $got = $self->read_snippet($c, $s);
+        # Bare path (pre-existing callers pass lc paths) or the ranged key.
+        next if $args{skip} && ($args{skip}{lc $s->{path}} || $args{skip}{ $self->_spec_key($s) });
+        my $got = $self->read_snippet($c, $s, caps => $caps);
         next unless $got && $got->{content};
-        my $b = $self->format_file_block($got->{path}, $got->{content}, source => 'related');
+        my $b = $self->format_file_block($got->{path}, $got->{content},
+            source => 'related', caps => $caps, sliced => $got->{sliced});
         last if length($b) > $budget;
         $budget -= length $b;
         push @blocks, $b; push @files, $got->{path};
