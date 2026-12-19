@@ -82,32 +82,32 @@ ok(!$A->is_work_item({ priority => 10 }), 'P10 recurring is not work');
     is($ag->{data_entry}[1]{subject}, 'Verify pantry counts', 'P7 follows in data entry');
 
     my $text = $A->render_text($ag, date_label => 'Tuesday, December 01, 2026');
-    like($text, qr/Personal and HealthKitchen/, 'text has personal section heading');
+    like($text, qr/1\. Personal and HealthKitchen/, 'text has personal section heading');
     like($text, qr/Morning beverage/, 'text includes HK item');
-    like($text, qr/Priority and blocking work/, 'text has work section heading');
+    like($text, qr/2\. Parallel coding projects by worktree/, 'text has work section heading');
     like($text, qr/aisystem:/, 'text names first work group');
     like($text, qr/1 more work group not shown/, 'text mentions overflow cap');
     unlike($text, qr/Encyclopedia page/, 'overflow work item is not in the text body');
-    like($text, qr/Data entry/, 'text has data-entry heading');
+    like($text, qr/3\. Data entry/, 'text has data-entry heading');
     like($text, qr/Enter yesterday receipts/, 'text includes data-entry item');
     unlike($text, qr/Someday rewrite/, 'P8 omitted from text');
     unlike($text, qr/Daily standup residual/, 'P10 omitted from text');
-    like($text, qr{http://workstation\.local:3001/planning/daily}, 'daily planning workstation link');
-    like($text, qr{http://172\.30\.131\.126:3001/planning/daily}, 'daily planning IP link');
-    like($text, qr{http://workstation\.local:4006/planning/my_day}, 'my day workstation link');
-    like($text, qr{http://172\.30\.131\.126:4006/planning/my_day}, 'my day IP link');
+    like($text, qr{https://computersystemconsulting\.ca/planning/daily}, 'daily planning public link');
+    like($text, qr{https://computersystemconsulting\.ca/healthkitchen}, 'HealthKitchen public link');
+    like($text, qr{https://computersystemconsulting\.ca/planning/my_day}, 'my day public link');
+    like($text, qr{https://cloud\.computersystemconsulting\.ca/apps/calendar/}, 'Nextcloud calendar link');
 
     my $html = $A->render_html($ag, date_label => 'Tuesday, December 01, 2026');
-    like($html, qr/<h2[^>]*>Personal and HealthKitchen<\/h2>/, 'html personal heading');
+    like($html, qr/<h2[^>]*>1\. Personal and HealthKitchen<\/h2>/, 'html personal heading');
     like($html, qr/Morning beverage/, 'html includes HK item');
-    like($html, qr/<h2[^>]*>Priority and blocking work<\/h2>/, 'html work heading');
+    like($html, qr/<h2[^>]*>2\. Parallel coding projects by worktree<\/h2>/, 'html work heading');
     like($html, qr/<h3[^>]*>aisystem<\/h3>/, 'html work group heading');
     like($html, qr/1 more work group not shown/, 'html mentions overflow');
-    like($html, qr/<h2[^>]*>Data entry<\/h2>/, 'html data-entry heading');
+    like($html, qr/<h2[^>]*>3\. Data entry<\/h2>/, 'html data-entry heading');
     unlike($html, qr/Someday rewrite/, 'P8 omitted from html');
     # Section order: personal, then work, then data entry.
     my $p = index($html, 'Personal and HealthKitchen');
-    my $w = index($html, 'Priority and blocking work');
+    my $w = index($html, 'Parallel coding projects by worktree');
     my $d = index($html, 'Data entry');
     ok($p >= 0 && $w > $p && $d > $w, 'html section order is personal, work, data entry');
 }
@@ -257,6 +257,30 @@ local $ENV{COMSERV_STATE_DIR} = $tmp;   # file store goes to a temp dir, never ~
     my $n = @calls;
     $A->maybe_run($c2, %run, now => $late, users => [{ %$user, user_id => 22 }]);
     is(scalar @calls, $n, 'outside the 05:15-06:45 window: not sent');
+}
+
+# CD-32: public todo links labelled "#N short title", no workstation/port links, sort footer.
+{
+    my $ag = $A->build([
+        { record_id => 2992, subject => 'My day and agenda email share one agenda source',
+          priority => 2, sitename => 'CSC', url => '/todo/details?record_id=2992' },
+        { record_id => 7, subject => 'Morning beverage', is_personal => 1, hk_slot => 'first_drink',
+          time_lbl => '05:00', sitename => 'Shanta', url => 'http://workstation.local:3001/todo/details?record_id=7' },
+    ], no_enrich => 1, worktree_map => {});
+    my $html = $A->render_html($ag, date_label => 'x');
+    my $text = $A->render_text($ag, date_label => 'x');
+    like($html, qr{<a href="https://computersystemconsulting\.ca/todo/details\?record_id=2992">[^<]*\#2992 My day and agenda email share one agenda source}, 'html todo link is public and labelled #N title');
+    like($html, qr{href="https://computersystemconsulting\.ca/todo/details\?record_id=7"}, 'workstation url on item replaced by public todo link');
+    like($text, qr/\#7 Morning beverage \(Shanta\) \[HealthKitchen first_drink not started\] <https:\/\/computersystemconsulting\.ca\/todo\/details\?record_id=7>/, 'text item has #N title and public link');
+    unlike($html . $text, qr/workstation\.local|172\.30\.|\.local:\d+|https?:\/\/[^\/"\s]+:\d+/, 'no workstation, LAN or port links');
+    like($html, qr/no AI model used for sorting/, 'html footer says sorting is rule-based');
+    like($text, qr/no AI model used for sorting/, 'text footer says sorting is rule-based');
+    {
+        local $ENV{COMSERV_PUBLIC_BASE_URL} = 'http://workstation.local:3001';
+        is($A->public_base_url, 'https://computersystemconsulting.ca', 'workstation base url refused');
+        local $ENV{COMSERV_PUBLIC_BASE_URL} = 'https://example.org/';
+        is($A->public_base_url, 'https://example.org', 'valid public base url used, trailing slash trimmed');
+    }
 }
 
 done_testing;
