@@ -127,6 +127,135 @@ sub _slot_action {
     return { ok => 0, error => 'Could not log (has Schema Compare added the IntakeLog timing columns?).' };
 }
 
+# THE meal writer. One meal event = the intake log row (consumption) and, when
+# consume=1, the ingredient deduction (stock), in ONE transaction: either both land
+# or neither does. Used by Done on My day / the Health Kitchen page / Android and by
+# Chat with AI (typed or spoken). consume=0 is the restaurant case: log only.
+# A slot already finished today is not logged or deducted twice (the same rule the
+# Done button has always had).
+sub log_meal {
+    my ( $class, $c, $args ) = @_;
+    $args ||= {};
+    # Android and the JSON APIs pass an explicit site; honour it for this call only.
+    if ( defined $args->{sitename} && length $args->{sitename} ) {
+        require Comserv::Util::HealthKitchen::IntakeSite;
+        return Comserv::Util::HealthKitchen::IntakeSite->with_site(
+            $c, $args->{sitename},
+            sub { $class->log_meal( $c, { %$args, sitename => undef } ) } );
+    }
+    my $o = $MS->owner($c);
+    return { ok => 0, error => 'Please log in.' } unless $o->{user_id} && $o->{sitename};
+
+    my $key = $args->{slot} // '';
+    return { ok => 0, error => 'Unknown slot.' } unless $key =~ /\A[a-z][a-z0-9_]{0,31}\z/;
+    my $slot = $class->_slot( $c, $key ) or return { ok => 0, error => 'Unknown slot.' };
+
+    my $want_consume = $args->{consume} ? 1 : 0;
+    my $want_rid     = ( $args->{recipe_id} // '' ) =~ /\A\d+\z/ ? $args->{recipe_id} + 0 : undef;
+    my $batches      = $args->{batches};
+
+    my ( $date, $now ) = $class->_now($c);
+    # An explicit date is honoured (the JSON API and a back-dated log pass one);
+    # anything malformed falls back to today rather than writing a bogus day.
+    if ( Comserv::Util::AppTime->is_ymd( $args->{date} ) ) {
+        $date = $args->{date};
+    }
+
+    # One meal event per slot per day, exactly as the Done button behaves.
+    my $st = $class->slot_state( $c, $key, $date );
+    if ( $st && $st->{done} && !$st->{started} ) {
+        return { ok => 1, already => 1, date => $date,
+                 consumed => 0, deducted => [], skipped => [] };
+    }
+
+    my ( $recipe_id, $entry_id, $name ) =
+        $class->_slot_recipe( $c, $slot, $date, { recipe_id => $want_rid } );
+    # A caller-supplied name (meal out, or what the user said to Chat) becomes the
+    # food name when the slot has no recipe of its own.
+    my $food_name = $name;
+    if ( !$recipe_id && defined $args->{food_name} && length $args->{food_name} ) {
+        $food_name = substr( $args->{food_name}, 0, 255 );
+    }
+    my $where = ( defined $args->{location} && length $args->{location} )
+        ? substr( $args->{location}, 0, 255 ) : undef;
+
+    my ( $out, $open );
+    # A hashref, not undef: _consume_recipe_locked records the failing ingredient in
+    # here, and a by-value undef would discard it and report 'database error'.
+    my $state = {};
+    my $ok = eval {
+        $c->model('DBEncy')->txn_do( sub {
+            if ( $open = $class->_open_row( $c, $o, $date, $key ) ) {
+                # A running timer: close that row, never open a second one.
+                $open->update( {
+                    ended_at     => $now,
+                    duration_min => $class->_minutes( $open->started_at, $now ),
+                    ( $recipe_id ? ( recipe_id => $recipe_id ) : () ),
+                    ( $where     ? ( location  => $where )     : () ),
+                } );
+                $out = { id => $open->id + 0 };
+            }
+            else {
+                my $row = $class->_rs($c)->create( {
+                    user_id   => $o->{user_id}, sitename => $o->{sitename}, log_date => $date,
+                    meal_slot => ( $slot->{kind} eq 'meal' ? 'meal' : 'drink' ),
+                    kind      => $slot->{kind}, slot_key => $key,
+                    recipe_id => $recipe_id, meal_plan_entry_id => $entry_id,
+                    food_name => $food_name, servings => 1,
+                    started_at => $now, ended_at => $now, duration_min => 0, source => 'slot',
+                    ( $where ? ( location => $where ) : () ),
+                } );
+                $out = { id => $row->id + 0 };
+            }
+
+            my ( @deducted, @skipped );
+            if ( $want_consume && $recipe_id ) {
+                require Comserv::Util::HealthKitchen;
+                my $hk = Comserv::Util::HealthKitchen->new;
+                my $b  = $hk->valid_batches( $c, $batches );
+                $b = 1 unless defined $b;
+                my $res = $hk->_consume_recipe_locked( $c, $recipe_id, $b, $state );
+                if ( $res && $res->{ok} ) {
+                    @deducted = @{ $res->{deducted} || [] };
+                    @skipped  = @{ $res->{skipped}  || [] };
+                }
+                elsif ( $res && $res->{error} ) {
+                    # Recipe unreadable or not found: keep the meal, deduct nothing.
+                    push @skipped, { name => $food_name || 'recipe', reason => $res->{error} };
+                }
+            }
+            elsif ( $want_consume ) {
+                push @skipped, {
+                    name   => $food_name || $slot->{label},
+                    reason => 'no recipe for this slot, so nothing was deducted',
+                };
+            }
+            $out->{deducted} = \@deducted;
+            $out->{skipped}  = \@skipped;
+            $out->{consumed} = ( $want_consume && $recipe_id ) ? 1 : 0;
+        } );
+        1;
+    };
+    unless ($ok) {
+        my $failed = $state && $state->{failed};
+        my $why    = $failed ? "$failed->{name}: $failed->{reason}" : 'database error';
+        require Comserv::Util::Logging;
+        Comserv::Util::Logging->instance->log_with_details( $c, 'error', __FILE__, __LINE__,
+            'log_meal', "slot $key meal rolled back ($why): $@" );
+        return { ok => 0, rolled_back => 1, deducted => [],
+                 error => "Nothing was recorded: $why" };
+    }
+    return {
+        ok       => 1,
+        already  => 0,
+        date     => $date,
+        ( $out->{id} ? ( id => $out->{id} ) : () ),
+        consumed => $out->{consumed} ? 1 : 0,
+        deducted => $out->{deducted},
+        skipped  => $out->{skipped},
+    };
+}
+
 # Recipe for the log row: an explicit recipe_id must be one of this slot's
 # own (owner+site scoped) cards; otherwise the first card.
 sub _slot_recipe {

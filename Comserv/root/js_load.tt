@@ -279,9 +279,11 @@
 <script src="/static/js/page-ai-assist.js?v=[% cv %]" defer></script>
 [% END %]
 
-<!-- Health Kitchen dashboard: activity check-off -->
+<!-- Health Kitchen dashboard: activity check-off + the shared meal card controls
+     (root/healthkitchen/_meal_card.tt, also used by My day) -->
 [% IF c.request.uri.match('/healthkitchen') %]
 <script src="/static/js/healthkitchen/dashboard.js?v=[% cv %]" defer></script>
+<script src="/static/js/healthkitchen/meal-card.js?v=[% cv %]" defer></script>
 [% END %]
 
 <!-- Planning / Daily page JS (covers both /planning/daily and /Documentation/DailyPlan) -->

@@ -74,6 +74,31 @@ sub todo_link {
     return undef unless defined $id && $id =~ /\A\d+\z/;
     return $class->public_base_url . "/todo/details?record_id=$id";
 }
+# Pure: a routine meal opens the kitchen, not the todo. URL is the one-slot
+# mark page when comments carry hk_day_slot:<key>, else the Health Kitchen page.
+# DESCRIPTION lists both, and the old "Open in Comserv: /todo/details" line is
+# removed so the reminder mail does not detour through the todo.
+sub add_meal_links {
+    my ($class, $e) = @_;
+    return $e unless ref $e eq 'HASH';
+    my $base = $class->public_base_url;
+    my $page = "$base/healthkitchen";
+    my ($slot) = ( $e->{comments} // '' ) =~ /hk_day_slot:([a-z][a-z0-9_]{0,31})/;
+    my $mark = $slot ? "$base/healthkitchen/mark/$slot" : undef;
+    $e->{url} = $mark || $page;
+    my $block = "Health Kitchen: $page";
+    $block .= "\nMark done: $mark" if $mark;
+    my $desc = $e->{description} // '';
+    # feed_events appends "Todo #N: <todo url>", and an older sync prefixed
+    # "Open in Comserv: <todo url>". Neither belongs on a meal reminder.
+    $desc =~ s/^Open in Comserv: \Q$base\E\/todo\/details\?record_id=\d+\n*//m;
+    $desc =~ s/\n*Todo #\d+: \Q$base\E\/todo\/details\?record_id=\d+\s*\z//;
+    return $e if index($desc, $block) >= 0;
+    $desc =~ s/\A\s+//;
+    $e->{description} = length $desc ? "$block\n\n$desc" : $block;
+    return $e;
+}
+
 # Pure: set URL and prefix DESCRIPTION with "Open in Comserv: <url>". Idempotent.
 sub add_todo_link {
     my ($class, $e, $id) = @_;
@@ -372,7 +397,13 @@ sub sync {
     # Comserv-owned todos: link back to the todo (URL property + first DESCRIPTION
     # line), on both the Personal and the HealthKitchen calendar. Pulled items were
     # taken out above, so imported Nextcloud events are not rewritten for the link.
-    for my $uid (keys %$want) { $class->add_todo_link($want->{$uid}, $1) if $uid =~ /\Atodo-(\d+)\@comserv\z/ }
+    for my $uid (keys %$want) {
+        next unless $uid =~ /\Atodo-(\d+)\@comserv\z/;
+        # A meal or drink tick goes to the kitchen (mark page, or the page itself).
+        # Everything else still opens its todo.
+        if ( $class->is_routine_meal( $want->{$uid} ) ) { $class->add_meal_links( $want->{$uid} ) }
+        else { $class->add_todo_link( $want->{$uid}, $1 ) }
+    }
 
     my (%personal, %meals);
     for my $uid (keys %$want) {
