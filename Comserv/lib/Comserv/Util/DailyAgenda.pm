@@ -222,38 +222,79 @@ sub build {
 
 # ---- links / rendering -----------------------------------------------------
 
+# Public base for links in the agenda email (CD-32, todo #2992 follow-up).
+# Same rule as NextcloudCalDAV::public_base_url (todo #2892): the existing
+# COMSERV_PUBLIC_BASE_URL when it is a valid http(s) URL, else the public app.
+# A workstation, LAN or port-bearing base is refused so email links open from
+# any device anywhere.
+our $DEFAULT_PUBLIC_BASE_URL = 'https://computersystemconsulting.ca';
+our $NEXTCLOUD_CALENDAR_URL  = 'https://cloud.computersystemconsulting.ca/apps/calendar/';
+
+sub public_base_url {
+    my $b = $ENV{COMSERV_PUBLIC_BASE_URL};
+    $b = $DEFAULT_PUBLIC_BASE_URL
+        unless defined $b && $b =~ m{\Ahttps?://[^\s"'<>/]+(?:/[^\s"'<>]*)?\z};
+    $b = $DEFAULT_PUBLIC_BASE_URL
+        if $b =~ m{\Ahttps?://(?:workstation\.local|localhost|127\.|10\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.)}i
+        || $b =~ m{\Ahttps?://[^/]+:\d+};
+    $b =~ s{/+\z}{};
+    return $b;
+}
+
 sub planning_links {
+    my $b = public_base_url();
     return [
-        { label => 'CSC Daily Planning (workstation.local)', href => 'http://workstation.local:3001/planning/daily' },
-        { label => 'CSC Daily Planning (172.30.131.126)',    href => 'http://172.30.131.126:3001/planning/daily' },
-        { label => 'My day (workstation.local)',             href => 'http://workstation.local:4006/planning/my_day' },
-        { label => 'My day (172.30.131.126)',                href => 'http://172.30.131.126:4006/planning/my_day' },
+        { label => 'Daily Planning',     href => "$b/planning/daily" },
+        { label => 'My day',             href => "$b/planning/my_day" },
+        { label => 'HealthKitchen',      href => "$b/healthkitchen" },
+        { label => 'Nextcloud calendar', href => $NEXTCLOUD_CALENDAR_URL },
     ];
+}
+
+# "#N short title": the Secretary agenda's link label.
+sub _item_label {
+    my ($it) = @_;
+    my $subj = $it->{subject} || '(no subject)';
+    $subj =~ s/\s+/ /g;
+    my $id = $it->{record_id};
+    return (defined $id && "$id" =~ /\A\d+\z/ && $id > 0) ? "#$id $subj" : $subj;
+}
+
+sub sort_footer {
+    return 'Sorted by Comserv rules (personal first, then time, sort order, todo id); no AI model used for sorting.';
 }
 
 sub _item_href {
     my ($it) = @_;
-    my $url = $it->{url} || '';
-    return $url if $url =~ /^https?:/i;
-    return "http://workstation.local:3001$url" if $url =~ m{^/};
     my $id = $it->{record_id};
-    return $id ? "http://workstation.local:3001/todo/details?record_id=$id" : '';
+    # Todos always link to their public page, whatever host built the item.
+    return public_base_url() . "/todo/details?record_id=$id"
+        if defined $id && "$id" =~ /\A\d+\z/ && $id > 0;
+    my $url = $it->{url} || '';
+    return $url if $url =~ m{\Ahttps?://}i && $url !~ m{workstation\.local|:\d+};
+    return public_base_url() . $url if $url =~ m{\A/};
+    return '';
 }
 
 sub _item_line {
     my ($it) = @_;
     my $time = $it->{time_lbl} || '';
-    my $subj = $it->{subject}  || '(no subject)';
     my $site = $it->{sitename} || '';
     my $bits = [];
     push @$bits, $time if $time;
-    push @$bits, $subj;
+    push @$bits, _item_label($it);
     push @$bits, "($site)" if $site;
     if ($it->{hk_slot}) {
         my $st = $it->{hk_done} ? 'done' : ($it->{hk_started} ? 'started' : 'not started');
         push @$bits, "[HealthKitchen $it->{hk_slot} $st]";
     }
     return join(' ', @$bits);
+}
+
+sub _text_item {
+    my ($it) = @_;
+    my $href = _item_href($it);
+    return _item_line($it) . ($href ? " <$href>" : '');
 }
 
 sub render_text {
@@ -264,23 +305,23 @@ sub render_text {
     push @out, $date_lbl ? "Your Comserv agenda — $date_lbl" : 'Your Comserv agenda';
     push @out, '';
 
-    push @out, 'Personal and HealthKitchen';
+    push @out, '1. Personal and HealthKitchen';
     push @out, '--------------------------';
     my $pers = $agenda->{personal} || [];
     if (@$pers) {
-        push @out, '- ' . _item_line($_) for @$pers;
+        push @out, '- ' . _text_item($_) for @$pers;
     } else {
         push @out, '(none)';
     }
     push @out, '';
 
     my $groups = $agenda->{work_groups} || [];
-    push @out, 'Priority and blocking work';
+    push @out, '2. Parallel coding projects by worktree';
     push @out, '--------------------------';
     if (@$groups) {
         for my $g (@$groups) {
             push @out, ($g->{label} || $g->{key} || 'Work') . ':';
-            push @out, '  - ' . _item_line($_) for @{ $g->{items} || [] };
+            push @out, '  - ' . _text_item($_) for @{ $g->{items} || [] };
         }
         my $ov = $agenda->{work_overflow_groups} || 0;
         push @out, "($ov more work group" . ($ov == 1 ? '' : 's') . " not shown; cap is 4)"
@@ -290,22 +331,22 @@ sub render_text {
     }
     push @out, '';
 
-    push @out, 'Data entry';
+    push @out, '3. Data entry';
     push @out, '----------';
     my $de = $agenda->{data_entry} || [];
     if (@$de) {
-        push @out, '- ' . _item_line($_) for @$de;
+        push @out, '- ' . _text_item($_) for @$de;
     } else {
         push @out, '(none)';
     }
     push @out, '';
 
     if ($agenda->{full}) {
-        push @out, 'Other (P8 and lower)';
+        push @out, '4. Fixed-time, due today and other (P8 and lower)';
         push @out, '--------------------';
         my $ot = $agenda->{other} || [];
         if (@$ot) {
-            push @out, '- ' . _item_line($_) for @$ot;
+            push @out, '- ' . _text_item($_) for @$ot;
         } else {
             push @out, '(none)';
         }
@@ -318,6 +359,7 @@ sub render_text {
         push @out, '- ' . $l->{label} . ': ' . $l->{href};
     }
     push @out, '';
+    push @out, sort_footer();
     return join("\n", @out) . "\n";
 }
 
@@ -350,10 +392,10 @@ sub render_html {
     $html .= " — $date_lbl" if $date_lbl;
     $html .= "</h1>\n";
 
-    $html .= "<h2 style=\"font-size:1.1em\">Personal and HealthKitchen</h2>\n";
+    $html .= "<h2 style=\"font-size:1.1em\">1. Personal and HealthKitchen</h2>\n";
     $html .= $list->($agenda->{personal});
 
-    $html .= "<h2 style=\"font-size:1.1em\">Priority and blocking work</h2>\n";
+    $html .= "<h2 style=\"font-size:1.1em\">2. Parallel coding projects by worktree</h2>\n";
     my $groups = $agenda->{work_groups} || [];
     if (@$groups) {
         for my $g (@$groups) {
@@ -370,11 +412,11 @@ sub render_html {
         $html .= '<p style="margin:0 0 1em;color:#666">(none)</p>';
     }
 
-    $html .= "<h2 style=\"font-size:1.1em\">Data entry</h2>\n";
+    $html .= "<h2 style=\"font-size:1.1em\">3. Data entry</h2>\n";
     $html .= $list->($agenda->{data_entry});
 
     if ($agenda->{full}) {
-        $html .= "<h2 style=\"font-size:1.1em\">Other (P8 and lower)</h2>\n";
+        $html .= "<h2 style=\"font-size:1.1em\">4. Fixed-time, due today and other (P8 and lower)</h2>\n";
         $html .= $list->($agenda->{other});
     }
 
@@ -384,7 +426,8 @@ sub render_html {
         my $href = encode_entities($l->{href});
         $html .= qq{  <li><a href="$href">$lab</a></li>\n};
     }
-    $html .= "</ul>\n</div>\n";
+    $html .= "</ul>\n";
+    $html .= '<p style="font-size:0.85em;color:#666">' . encode_entities(sort_footer()) . "</p>\n</div>\n";
     return $html;
 }
 

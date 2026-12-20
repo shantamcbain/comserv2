@@ -48,6 +48,123 @@ This method also reads the current membership plan and writes:
 
 =cut
 
+# ---- Provenance: which site, domain, port and server produced this row ------
+# Dec 17 2026: rows were landing with site_id NULL and no host identity, so
+# per-site and per-host AI usage reports could not count them. The app already
+# knows all four values; resolve them in one place and let every writer reuse it.
+my %SITE_ID_BY_NAME;
+
+# Hostname or IPv4 only. HTTP_HOST is client-controlled; anything else would
+# be written into the usage ledger and pollute it.
+sub _ledger_host {
+    my ($host) = @_;
+    return undef unless defined $host;
+    $host =~ s/^\s+|\s+$//g;
+    $host =~ s/:\d+\z//;
+    return undef if $host eq '' || length($host) > 253;
+    if ($host =~ /\A(?:\d{1,3}\.){3}\d{1,3}\z/) {
+        return undef if grep { $_ > 255 } split /\./, $host;
+        return $host;
+    }
+    return undef if $host =~ /[^A-Za-z0-9.\-]/ || $host =~ /\A[-.]|[-.]\z|\.\./;
+    my @labels = split /\./, $host;
+    return undef if grep { length($_) < 1 || length($_) > 63 } @labels;
+    return lc $host;
+}
+
+sub _site_id_from_name {
+    my ($schema, $name) = @_;
+    return undef unless $schema && defined $name && length $name;
+    my $key = $name;
+    $key =~ s/^\s+|\s+$//g;
+    return undef unless length $key;
+    # Hits only. A miss or a DB error must not stick for the life of a
+    # Starman worker: a site created later would stay unresolved.
+    return $SITE_ID_BY_NAME{$key} if exists $SITE_ID_BY_NAME{$key};
+    # NOTE: search({...}, {rows => 1})->get_column('id')->first throws
+    # "Generic Subquery Limit does not work on resultsets without an order".
+    # Fetch the row, read the id. Match on sites.name (column collation).
+    # A DBIC arrayref is an OR of conditions, not a bind, so the old
+    # [ 'LOWER(TRIM(name)) = ?', $key ] form never ran. Raw SQL does not
+    # belong here.
+    my $site = eval {
+        $schema->resultset('Site')->search(
+            { name => $key },
+            { order_by => { -asc => 'me.id' } },
+        )->first;
+    };
+    if ($@) {
+        # Caller has no request. Logging accepts an undefined context.
+        Comserv::Util::Logging->instance->log_with_details(
+            undef, 'warn', __FILE__, __LINE__, '_site_id_from_name',
+            "Site name lookup failed: $@");
+        return undef;
+    }
+    my $id = $site ? $site->id : undef;
+    return undef unless defined $id;
+    $SITE_ID_BY_NAME{$key} = $id;
+    return $id;
+}
+
+sub _pick {
+    for my $v (@_) {
+        return $v if defined $v && !ref $v && length $v;
+    }
+    return undef;
+}
+
+# Returns { site_id, sitename, domain, port, server }. Never dies: a CLI or
+# background caller has no request, so those fields simply come back undef.
+sub provenance {
+    my ($c, $schema, $sitename_arg) = @_;
+
+    my %p;
+    # $sitename_arg is the caller's sitename (log() used to read $args{sitename}
+    # before this helper existed). It wins over the session.
+    $p{sitename} = _pick(
+        $sitename_arg,
+        (eval { $c->session->{SiteName} }),
+        (eval { $c->stash->{SiteName} }),
+        (eval { $c->stash->{site_name} }),
+        (eval { $c->config->{sitename} }),
+    );
+
+    # SiteID lives in the session for browser requests and in the stash for
+    # requests built by SiteSetup; name is the last resort (and the only one
+    # available to background jobs that inherit a site's config).
+    my $sid = _pick(
+        (eval { $c->session->{SiteID} }),
+        (eval { $c->stash->{SiteID} }),
+        (eval { $c->stash->{site_id} }),
+    );
+    $sid = _site_id_from_name($schema, $p{sitename}) if !$sid && defined $p{sitename};
+    $p{site_id} = $sid;
+
+    my $env = eval { $c->req->env } || {};
+    my $raw_domain = _pick(
+        $env->{'comserv.orig_http_host'},
+        $env->{HTTP_HOST},
+        (eval { $c->req->uri->host }),
+        $ENV{COMSERV_DOMAIN},
+    );
+    $p{domain} = _ledger_host($raw_domain);
+
+    $p{port} = _pick(
+        $env->{SERVER_PORT},
+        (eval { $c->req->uri->port }),
+        $ENV{COMSERV_PORT},
+    );
+
+    $p{server} = _pick(
+        (eval { require Comserv::Util::Logging; Comserv::Util::Logging->get_system_identifier() }),
+        $ENV{SYSTEM_IDENTIFIER},
+        (eval { require Sys::Hostname; Sys::Hostname::hostname() }),
+        $ENV{HOSTNAME},
+    );
+
+    return \%p;
+}
+
 sub log {
     my ($self, $c, %args) = @_;
 
@@ -55,15 +172,13 @@ sub log {
         my $schema = $c->model('DBEncy')->schema;
         return unless $schema;
 
-        my $user_id     = $args{user_id}     // $c->session->{user_id};
-        my $site_id     = $args{site_id}     // $c->session->{SiteID};
-        # Nov 8 2026: SiteID is often absent from the session (log showed site=-).
-        # Resolve it from SiteName so usage rows carry the site.
-        if (!$site_id) {
-            my $sn = $args{sitename} // eval { $c->session->{SiteName} } // eval { $c->stash->{SiteName} };
-            $site_id = eval { $schema->resultset('Site')->search({ name => $sn }, { rows => 1 })->get_column('id')->first } if $sn;
-        }
+        # Callers that pass sitename (not a session) still resolve a site.
+        # Strip it so it cannot leak into a later column hash.
+        my $sitename_arg = $args{sitename};
         delete $args{sitename};
+        my $prov        = provenance($c, $schema, $sitename_arg);
+        my $user_id     = $args{user_id}     // $c->session->{user_id};
+        my $site_id     = $args{site_id}     // $prov->{site_id};
         my $guest_id    = $args{guest_session_id} // $c->session->{guest_session_id};
         my $provider    = $args{provider}    // 'ollama';
         my $model       = $args{model}       // 'unknown';
@@ -93,9 +208,12 @@ sub log {
         # One-ledger tags (AISYSTEM item 4): every row says which worktree /
         # branch served it, for which site and user, unless the caller set them.
         $meta->{branch}   //= _app_branch($c);
-        $meta->{sitename} //= (eval { $c->session->{SiteName} } || eval { $c->stash->{SiteName} });
+        $meta->{sitename} //= $prov->{sitename};
         $meta->{username} //= eval { $c->session->{username} };
-        delete $meta->{$_} for grep { !defined $meta->{$_} } qw(branch sitename username);
+        $meta->{domain}   //= $prov->{domain};
+        $meta->{port}     //= $prov->{port};
+        $meta->{server}   //= $prov->{server};
+        delete $meta->{$_} for grep { !defined $meta->{$_} } qw(branch sitename username domain port server);
         # Oct 30 2026: who pays. A user's own key (key_owner=user) bills to that user and is kept OUT of the owner's
         # shared caps (~/.comserv/ai_caps.json; Router::openrouter_spend skips billing_status=user_key). Still logged + tagged.
         my $kt = ref $args{key_tags} eq 'HASH' ? $args{key_tags} : (eval { ref $c->stash->{ai_key_tags} eq 'HASH' ? $c->stash->{ai_key_tags} : undef } || {});

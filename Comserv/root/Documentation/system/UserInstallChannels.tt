@@ -1,0 +1,285 @@
+[% META
+    title         = "User install channels"
+    description   = "How a new site gets Comserv2 onto a machine. First install only. Channels are candidates until the contract accepts them."
+    roles         = "admin,developer"
+    TemplateType  = "Documentation"
+    category      = "System"
+    page_version  = "0.1"
+    last_updated  = "2026-12-19"
+    site_specific = "false"
+    project_id    = "322"
+    project_code  = "INSTALL"
+%]
+[% PageVersion = 'Documentation/system/UserInstallChannels.tt,v 0.1 2026/12/19 shanta Exp shanta' %]
+
+<div class="container">
+    [% INCLUDE 'admin/documentation/_doc_header.tt'
+        page_title       = 'User install channels'
+        site_name        = site_name
+        user_role        = user_role
+        last_updated     = last_updated
+        page_name        = page_name
+        doc_project_id   = project_id
+        doc_project_code = project_code %]
+
+    <div id="toc" class="row doc-toc">
+        <div class="col-100">
+            <h2 class="doc-h2">Quick Navigation</h2>
+            <div class="doc-navrow">
+                <a href="#overview" class="doc-navlink">Overview</a>
+                <a href="#not-this" class="doc-navlink">Not this project</a>
+                <a href="#channels" class="doc-navlink">Named channels</a>
+                <a href="#candidates" class="doc-navlink">Candidates only</a>
+                <a href="#decisions" class="doc-navlink">Decisions</a>
+                <a href="#tracking" class="doc-navlink">Project tracking</a>
+                <a href="#see-also" class="doc-navlink">See also</a>
+            </div>
+            <p class="doc-backtop"><a href="#toc">&#8593; Back to Top</a></p>
+        </div>
+    </div>
+
+    <div class="row">
+        <div class="col-100">
+            <h2 id="overview" class="doc-h2">1. Overview</h2>
+            <p class="doc-body">This plan is the list of ways a new site can get Comserv2 onto a machine. Nothing here is a supported installer yet. Each named way is a sub-project that starts with a role check and a dependency check. A channel is not built until the contract sub-project accepts it.</p>
+            <p class="doc-body">An install, for this plan, means a site that can sign in, with its own database settings, and without another site's secrets. The 30 June 2027 date on the project is a planning horizon, not a ship date.</p>
+            <div class="doc-callout doc-warn">
+                <p class="doc-body"><span class="doc-label">Open.</span> <code>README.tt</code> says unauthorized copying, distribution, or use is prohibited. A public image or a public install script is not allowed until that line is changed on purpose. See decision D2.</p>
+            </div>
+            <p class="doc-backtop"><a href="#toc">&#8593; Back to Top</a></p>
+        </div>
+    </div>
+
+    <div class="row">
+        <div class="col-100">
+            <h2 id="not-this" class="doc-h2">2. Not this project</h2>
+            <p class="doc-body">These already exist. This plan links to them. It does not take their work.</p>
+            <table class="doc-table">
+                <thead>
+                    <tr>
+                        <th class="doc-th">Project</th>
+                        <th class="doc-th">What it already owns</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    <tr>
+                        <td class="doc-td"><a class="doc-link" href="/project/details?project_id=311">#311 RELENG</a></td>
+                        <td class="doc-td">The branch we build from, the test gate, the version cut, and the image that becomes the production version.</td>
+                    </tr>
+                    <tr>
+                        <td class="doc-td"><a class="doc-link" href="/project/details?project_id=134">#134 SUS</a></td>
+                        <td class="doc-td">Updates for machines that already run Comserv. Its distribution piece was never given sub-projects.</td>
+                    </tr>
+                    <tr>
+                        <td class="doc-td"><a class="doc-link" href="/project/details?project_id=24">#24 AppUpdate</a></td>
+                        <td class="doc-td">Application upgrading. Same job as keeping a running server current. #23 is the twin row.</td>
+                    </tr>
+                    <tr>
+                        <td class="doc-td"><a class="doc-link" href="/project/details?project_id=271">#271 DOCKER-SYS</a></td>
+                        <td class="doc-td">The container host and deploy pipeline we already run. Not a customer installer.</td>
+                    </tr>
+                    <tr>
+                        <td class="doc-td"><a class="doc-link" href="/project/details?project_id=321">#321 APERTUM</a></td>
+                        <td class="doc-td">Moving the application onto the Apertum chain, with APTM and the point system.</td>
+                    </tr>
+                    <tr>
+                        <td class="doc-td"><a class="doc-link" href="/project/details?project_id=98">#98 OffLineMode</a></td>
+                        <td class="doc-td">Running with no network, and updating after that. An offline bundle belongs there if we ever need one.</td>
+                    </tr>
+                </tbody>
+            </table>
+            <p class="doc-body"><a class="doc-link" href="/Documentation/Installation">Installation</a> is a broken sketch of perlbrew plus a git clone. It has no META and no project. It is not this plan. <code>install_comserv.pl</code> only installs perlbrew, Perl 5.40, and the cpanfile dependencies.</p>
+            <p class="doc-backtop"><a href="#toc">&#8593; Back to Top</a></p>
+        </div>
+    </div>
+
+    <div class="row">
+        <div class="col-100">
+            <h2 id="channels" class="doc-h2">3. Named channels</h2>
+            <p class="doc-body">Shanta named these on 19 Dec 2026. Each one is a sub-project under <a class="doc-link" href="/project/details?project_id=322">#322 INSTALL</a>. Status Requested means not accepted yet.</p>
+            <table class="doc-table">
+                <thead>
+                    <tr>
+                        <th class="doc-th">Sub-project</th>
+                        <th class="doc-th">Channel</th>
+                        <th class="doc-th">What is true today</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    <tr>
+                        <td class="doc-td"><a class="doc-link" href="/project/details?project_id=323">#323 INSTALL-CONTRACT</a></td>
+                        <td class="doc-td">The shared contract. Not a channel.</td>
+                        <td class="doc-td">In process. Decides what an install is and which channels are supported.</td>
+                    </tr>
+                    <tr>
+                        <td class="doc-td"><a class="doc-link" href="/project/details?project_id=324">#324 INSTALL-DOCKER</a></td>
+                        <td class="doc-td">A container image a new site can run.</td>
+                        <td class="doc-td">We already ship an image for our own production host. That image is cut by #311. This channel is the same bits for a new site, not a second Docker system.</td>
+                    </tr>
+                    <tr>
+                        <td class="doc-td"><a class="doc-link" href="/project/details?project_id=325">#325 INSTALL-GIT</a></td>
+                        <td class="doc-td">A GitHub checkout plus one install script.</td>
+                        <td class="doc-td">The script and the Installation page exist and are not enough. See section 2.</td>
+                    </tr>
+                    <tr>
+                        <td class="doc-td"><a class="doc-link" href="/project/details?project_id=326">#326 INSTALL-RPI</a></td>
+                        <td class="doc-td">A Raspberry Pi appliance image.</td>
+                        <td class="doc-td">No Pi image, live-build, or Cubic path exists. An ISO elsewhere in the tree is a Proxmox guest boot disk.</td>
+                    </tr>
+                    <tr>
+                        <td class="doc-td"><a class="doc-link" href="/project/details?project_id=327">#327 INSTALL-CHAIN</a></td>
+                        <td class="doc-td">Blockchain as a way to deliver the installer.</td>
+                        <td class="doc-td">Not designed. #321 owns the move onto Apertum. This sub-project only decides whether delivery is a separate question.</td>
+                    </tr>
+                </tbody>
+            </table>
+            <p class="doc-backtop"><a href="#toc">&#8593; Back to Top</a></p>
+        </div>
+    </div>
+
+    <div class="row">
+        <div class="col-100">
+            <h2 id="candidates" class="doc-h2">4. Candidates with no sub-project</h2>
+            <p class="doc-body">These were the other ways worth naming. They do not get a project until the contract accepts one.</p>
+            <ul class="doc-body">
+                <li>A Debian package, or an apt repository, for a normal server.</li>
+                <li>A Proxmox virtual-machine template or an LXC template. We already run Proxmox. A template is not an ISO of the application.</li>
+                <li>An offline bundle for a site with no network. The requirement stays on <a class="doc-link" href="/project/details?project_id=98">#98</a>.</li>
+                <li>A Helm chart. That is the internal high-availability work on <a class="doc-link" href="/project/details?project_id=202">#202 INFRA-HA</a>, not a way a new site installs.</li>
+            </ul>
+            <p class="doc-backtop"><a href="#toc">&#8593; Back to Top</a></p>
+        </div>
+    </div>
+
+    <div class="row">
+        <div class="col-100">
+            <h2 id="decisions" class="doc-h2">5. Decisions</h2>
+            <p class="doc-body">Work on a channel waits until these are answered. The answer is written on the todo, not invented here.</p>
+            <table class="doc-table">
+                <thead>
+                    <tr>
+                        <th class="doc-th">Id</th>
+                        <th class="doc-th">Question</th>
+                        <th class="doc-th">Todo</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    <tr>
+                        <td class="doc-td">D1</td>
+                        <td class="doc-td">Who installs, and which host classes count?</td>
+                        <td class="doc-td"><a class="doc-link" href="/todo/details?record_id=3059">#3059</a></td>
+                    </tr>
+                    <tr>
+                        <td class="doc-td">D2</td>
+                        <td class="doc-td">Which channels are supported, and is a public download allowed while the README forbids distribution?</td>
+                        <td class="doc-td"><a class="doc-link" href="/todo/details?record_id=3061">#3061</a></td>
+                    </tr>
+                    <tr>
+                        <td class="doc-td">D3</td>
+                        <td class="doc-td">Is blockchain a way to deliver the bits, or only the Apertum move on #321?</td>
+                        <td class="doc-td"><a class="doc-link" href="/todo/details?record_id=3068">#3068</a></td>
+                    </tr>
+                </tbody>
+            </table>
+            <p class="doc-backtop"><a href="#toc">&#8593; Back to Top</a></p>
+        </div>
+    </div>
+
+    <div class="row">
+        <div class="col-100">
+            <h2 id="tracking" class="doc-h2">6. Project tracking</h2>
+            <p class="doc-body">Parent <a class="doc-link" href="/project/details?project_id=322">#322 INSTALL</a>, sitename CSC, priority 4, status In-Process. Each channel sub-project opens with a role check and a dependency check. Step todos come after a channel is accepted, not before.</p>
+            <table class="doc-table">
+                <thead>
+                    <tr>
+                        <th class="doc-th">Todo</th>
+                        <th class="doc-th">Project</th>
+                        <th class="doc-th">Job</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    <tr>
+                        <td class="doc-td"><a class="doc-link" href="/todo/details?record_id=3057">#3057</a></td>
+                        <td class="doc-td">322</td>
+                        <td class="doc-td">Author this page and put the route on the project.</td>
+                    </tr>
+                    <tr>
+                        <td class="doc-td"><a class="doc-link" href="/todo/details?record_id=3058">#3058</a></td>
+                        <td class="doc-td">322</td>
+                        <td class="doc-td">Monthly re-audit of which channels are still supported. Rule on the row: FREQ=MONTHLY, America/Edmonton. Priority 10.</td>
+                    </tr>
+                    <tr>
+                        <td class="doc-td"><a class="doc-link" href="/todo/details?record_id=3059">#3059</a></td>
+                        <td class="doc-td">323</td>
+                        <td class="doc-td">Role check. Who installs, and which hosts count.</td>
+                    </tr>
+                    <tr>
+                        <td class="doc-td"><a class="doc-link" href="/todo/details?record_id=3060">#3060</a></td>
+                        <td class="doc-td">323</td>
+                        <td class="doc-td">Dependency check. Do not absorb the sibling projects in section 2.</td>
+                    </tr>
+                    <tr>
+                        <td class="doc-td"><a class="doc-link" href="/todo/details?record_id=3061">#3061</a></td>
+                        <td class="doc-td">323</td>
+                        <td class="doc-td">Accept or reject each named channel, and the public-download question.</td>
+                    </tr>
+                    <tr>
+                        <td class="doc-td"><a class="doc-link" href="/todo/details?record_id=3062">#3062</a></td>
+                        <td class="doc-td">324</td>
+                        <td class="doc-td">Role check for the new-site container.</td>
+                    </tr>
+                    <tr>
+                        <td class="doc-td"><a class="doc-link" href="/todo/details?record_id=3063">#3063</a></td>
+                        <td class="doc-td">324</td>
+                        <td class="doc-td">Dependency check against #311 and #271.</td>
+                    </tr>
+                    <tr>
+                        <td class="doc-td"><a class="doc-link" href="/todo/details?record_id=3064">#3064</a></td>
+                        <td class="doc-td">325</td>
+                        <td class="doc-td">Role check for the GitHub script.</td>
+                    </tr>
+                    <tr>
+                        <td class="doc-td"><a class="doc-link" href="/todo/details?record_id=3065">#3065</a></td>
+                        <td class="doc-td">325</td>
+                        <td class="doc-td">Read <code>install_comserv.pl</code> and the Installation page before any change.</td>
+                    </tr>
+                    <tr>
+                        <td class="doc-td"><a class="doc-link" href="/todo/details?record_id=3066">#3066</a></td>
+                        <td class="doc-td">326</td>
+                        <td class="doc-td">Role check for the Pi image.</td>
+                    </tr>
+                    <tr>
+                        <td class="doc-td"><a class="doc-link" href="/todo/details?record_id=3067">#3067</a></td>
+                        <td class="doc-td">326</td>
+                        <td class="doc-td">Confirm no appliance build exists. Offline stays on #98.</td>
+                    </tr>
+                    <tr>
+                        <td class="doc-td"><a class="doc-link" href="/todo/details?record_id=3068">#3068</a></td>
+                        <td class="doc-td">327</td>
+                        <td class="doc-td">Role check. Delivery, or only the Apertum move.</td>
+                    </tr>
+                    <tr>
+                        <td class="doc-td"><a class="doc-link" href="/todo/details?record_id=3069">#3069</a></td>
+                        <td class="doc-td">327</td>
+                        <td class="doc-td">Dependency check. #321 keeps wallets, APTM, and points.</td>
+                    </tr>
+                </tbody>
+            </table>
+            <p class="doc-body">A link from the coordinator plan is not done here. That edit belongs on the coordinator's own project.</p>
+            <p class="doc-backtop"><a href="#toc">&#8593; Back to Top</a></p>
+        </div>
+    </div>
+
+    <div class="row">
+        <div class="col-100">
+            <h2 id="see-also" class="doc-h2">7. See also</h2>
+            <ul class="doc-body">
+                <li><a class="doc-link" href="/Documentation/ProductionDeployment">ProductionDeployment</a> — our own host pulling an image. Not a new-site install.</li>
+                <li><a class="doc-link" href="/Documentation/Installation">Installation</a> — the broken checkout sketch.</li>
+                <li><a class="doc-link" href="/Documentation/K3S_APP_HA_PLAN">K3S_APP_HA_PLAN</a> — internal high availability, project #202.</li>
+                <li><a class="doc-link" href="/project/details?project_id=322">Project #322</a> and <a class="doc-link" href="/todo?project_id=322">its todos</a>.</li>
+            </ul>
+            <p class="doc-backtop"><a href="#toc">&#8593; Back to Top</a></p>
+        </div>
+    </div>
+</div>
