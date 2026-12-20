@@ -113,6 +113,18 @@ const OPEN = 'root/ai2/editor/editing_widget_popup.tt';
     const r = CB.parse('~~~perl lib/T.pm\r\nx\r\n~~~\r\n', OPEN);
     eq(r.targets.map(t => t.path), ['lib/T.pm'], '~~~ fences and CRLF work');
 }
+// --- the marker shape the model actually returned (no fence, <<<<<<< REPLACE)
+{
+    const sample = '[FILE: lib/Comserv/Util/AI/ModelChains.pm]\n\n'
+        + '<<<<<<< SEARCH\nold line\n<<<<<<< REPLACE\nnew line\n\n'
+        + '<<<<<<< SEARCH\nother\n<<<<<<< REPLACE\nnewer\n';
+    const got = CB.parse(sample, OPEN);
+    eq(got.edits.map(e => e.path), ['lib/Comserv/Util/AI/ModelChains.pm'],
+        'bare <<<<<<< REPLACE hunks bind to the [FILE:] label');
+    eq(got.edits[0].search, 'old line\n', 'first SEARCH text kept');
+    eq(got.edits[0].replace, 'new line\n\n', 'first REPLACE text kept, next SEARCH closes it');
+    ok(got.edits.length === 1, 'the unclosed tail hunk is not applied');
+}
 console.log('1..' + n);
 if (failures) { console.log(failures + ' FAILED'); process.exit(1); }
 console.log('all passed');

@@ -1,0 +1,6 @@
+<div id="2026-12-19-overrun-guard-peer-quote" class="cl-entry">
+<h3>2026-12-19 — Overrun guard peer writes load without String::ShellQuote</h3>
+<p class="doc-body"><strong>What.</strong> Peer ssh arguments are quoted in the guard itself, so a missing String::ShellQuote module no longer stops the guard from loading when no peers are set. A dead ssh pipe is ignored instead of killing the process, and a test set_cb still mirrors the key to peers. A grok.com Build drop to 0 with no reset time is kept on the second read. The Firefox host bytecode file is no longer committed.</p>
+<p class="doc-body"><strong>Why.</strong> The commit reviewer blocked the peer-mirror change: the new module use was a hard dependency, a closed ssh pipe raised SIGPIPE, and the meter could stay at a small post-reset percent when the page did not send a reset time.</p>
+<p class="doc-body"><strong>Files.</strong> <code>Comserv/lib/Comserv/Util/AI/HermesOverrunGuard.pm</code>, <code>Comserv/script/firefox-grokcom-usage/native_host.py</code>, <code>Comserv/script/firefox-grokcom-usage/popup.js</code>, <code>Comserv/lib/Comserv/Controller/AI/Usage.pm</code>, <code>Comserv/t/grokcom_stabilize_check.py</code>, <code>.gitignore</code></p>
+</div>

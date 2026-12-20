@@ -231,7 +231,12 @@ sub _chat_http {
 
     my $harm = eval {
         require Comserv::Util::AI::HarmRefusal;
-        Comserv::Util::AI::HarmRefusal::scan_messages($messages);
+        # %args is the parameter list of _chat_http, a few lines above.
+        if (($args{purpose} // '') eq 'code_review') {
+            Comserv::Util::AI::HarmRefusal::scan_review_messages($messages);
+        } else {
+            Comserv::Util::AI::HarmRefusal::scan_messages($messages);
+        }
     };
     if ($@) {
         $self->logging->log_with_details($c, 'error', __FILE__, __LINE__, 'openrouter_chat',
