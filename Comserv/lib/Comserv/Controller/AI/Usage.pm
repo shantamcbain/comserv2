@@ -386,6 +386,16 @@ sub auto_reading :Path('/ai/usage_auto') :Args(0) {
     }
     my $msg = eval { JSON::MaybeXS::decode_json($raw) };
     unless (ref $msg eq 'HASH') {
+        my $why = '';
+        if ($@) {
+            $why = "$@";
+            $why =~ s/\s+/ /g;
+            $why =~ s/[^\x20-\x7e]//g;
+            $why = substr($why, 0, 120);
+            $why = " $why" if length $why;
+        }
+        $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__, 'auto_reading',
+            "grokcom add-on post rejected: bad json$why");
         $res->status(400); $res->body('{"ok":false,"error":"bad json"}'); return;
     }
     my %clean;
@@ -393,9 +403,20 @@ sub auto_reading :Path('/ai/usage_auto') :Args(0) {
         my $v = $msg->{$k};
         $clean{$k} = (defined $v && $v =~ /^\d{1,3}(?:\.\d+)?$/ && $v <= 100) ? 0 + $v : undef;
     }
-    for my $k (qw(bot_reset at reason)) {
+    for my $k (qw(bot_reset supergrok_reset at reason)) {
         my $v = $msg->{$k};
-        $clean{$k} = (defined $v && !ref $v) ? substr("$v", 0, 80) : undef;
+        if (!defined $v || ref $v) { $clean{$k} = undef; next; }
+        my $s = "$v";
+        $s =~ s/[^\x20-\x7e]//g;
+        $clean{$k} = substr($s, 0, 80);
+    }
+    # 1.4.9: the add-on posts this instead of numbers when grok.com is a login
+    # wall or the Usage panel never appeared. Epoch seconds, not an ISO string.
+    if (defined $msg->{status} && !ref $msg->{status} && $msg->{status} eq 'needs_login') {
+        $clean{status} = 'needs_login';
+        if (defined $msg->{at} && !ref $msg->{at} && $msg->{at} =~ /^\d{9,12}$/) {
+            $clean{at} = 0 + $msg->{at};
+        }
     }
     my $root = $c->path_to('') . ''; $root =~ s{/$}{};
     my $host = "$root/script/firefox-grokcom-usage/native_host.py";
@@ -410,8 +431,23 @@ sub auto_reading :Path('/ai/usage_auto') :Args(0) {
         $out = length($buf) > 4 ? substr($buf, 4) : '{"ok":false,"error":"no reply"}';
         1;
     };
-    $out = '{"ok":false,"error":"host failed"}' unless $ok;
-    $self->logging->log_with_details($c, 'info', __FILE__, __LINE__, 'auto_reading', "grokcom add-on post $json -> $out");
+    my $host_err = $@;
+    unless ($ok) {
+        $out = '{"ok":false,"error":"host failed"}';
+        $host_err = '' unless defined $host_err;
+        $host_err =~ s/\s+/ /g;
+        $host_err =~ s/[^\x20-\x7e]//g;
+        $host_err = substr($host_err, 0, 120);
+        $self->logging->log_with_details($c, 'error', __FILE__, __LINE__, 'auto_reading',
+            "grokcom native host failed: $host_err");
+    }
+    my $needs_login = ($clean{status} // '') eq 'needs_login';
+    my $at_log = (defined $clean{at} && $clean{at} =~ /^\d{9,12}$/) ? $clean{at} : '?';
+    $self->logging->log_with_details($c, $needs_login ? 'warn' : 'info', __FILE__, __LINE__, 'auto_reading',
+        $needs_login
+            ? "grokcom add-on needs_login at $at_log"
+                . " - log in to grok.com; last Build/Chat/Bot numbers kept. host reply: $out"
+            : "grokcom add-on post $json -> $out");
     $res->body($out);
 }
 
