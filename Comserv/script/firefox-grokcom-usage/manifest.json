@@ -1,8 +1,8 @@
 {
   "manifest_version": 2,
   "name": "Comserv grok.com usage",
-  "version": "1.4.8",
-  "description": "Read grok.com Settings \u2192 Usage (SuperGrok Build/Chat % and Grok Bot %) and post to the local Comserv app (:4006, then fallbacks). Numbers only \u2014 no cookies.",
+  "version": "1.4.9",
+  "description": "Read grok.com Settings \u2192 Usage (SuperGrok Build/Chat % and Grok Bot %) and post to the local Comserv app (:4006, then fallbacks). Numbers only \u2014 no cookies. Reopens the usage tab after Firefox starts. Badge LOGIN when grok.com needs a sign-in.",
   "browser_specific_settings": {
     "gecko": {
       "id": "grokcom-usage@comserv.local",
@@ -17,6 +17,7 @@
   "permissions": [
     "nativeMessaging",
     "storage",
+    "tabs",
     "https://grok.com/*",
     "https://*.grok.com/*",
     "http://127.0.0.1/*",

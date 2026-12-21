@@ -83,7 +83,7 @@ function buildHarness(opts) {
         'ai-chat-send', 'ai-chat-input', 'chat-messages', 'ai-chat-sidebar', 'ai-chat-title',
         'ai-chat-resize', 'ai-chat-close', 'ai-chat-reopen', 'ai-chat-detach', 'ai-chat-clear',
         'ai-chat-todo', 'ai-editor-agent', 'ai-editor-phase', 'ai-editor-verify',
-        'ai-approve-btn', 'ai-reject-btn', 'model-select', 'file-status'
+        'ai-approve-btn', 'ai-reject-btn', 'model-select', 'file-status', 'ai-editor-chat'
     ];
     const els = {};
     ids.forEach(function (id) { els[id] = makeElement(id); });
@@ -244,11 +244,118 @@ function testThinAskHeldVisible() {
         'the status line says nothing was sent yet when Clarify holds the turn');
 }
 
+function testVerifySendsImplement() {
+    const h = buildHarness({
+        comservChat: {
+            modelSelect: {
+                init: function () { return Promise.resolve(); },
+                getSelectedValue: function () { return ''; }
+            }
+        }
+    });
+    h.fireDomReady();
+    h.els['ai-editor-verify'].fire('click');
+    return new Promise(function (resolve) {
+        setTimeout(function () {
+            const posted = h.fetchCalls.filter(function (c) {
+                return c.url.indexOf('/ai2/chat') === 0 && (c.init.method || '').toUpperCase() === 'POST';
+            });
+            ok(posted.length === 1, 'clicking Verify issues exactly one POST /ai2/chat (got ' + posted.length + ')');
+            const body = posted.length ? JSON.parse(posted[0].init.body) : {};
+            ok(body.phase === 'implement', 'Verify sends phase=implement (got ' + body.phase + ')');
+            ok(/Implement now/.test(body.prompt || ''), 'Verify prompt tells the model to implement now');
+            ok(!/Send again/.test(h.panelText()), 'Verify does not tell the user to send again');
+            resolve();
+        }, 250);
+    });
+}
+
+function testChatSelectLoadsChosenConversation() {
+    const h = buildHarness();
+    h.fireDomReady();
+    const sel = h.els['ai-editor-chat'];
+    ok(sel && sel.hasListener('change'), 'chat select is wired');
+    sel.value = '591';
+    sel.fire('change');
+    return new Promise(function (resolve) {
+        setTimeout(function () {
+            const hit = h.fetchCalls.some(function (c) {
+                return String(c.url).indexOf('/api/chat/messages/591') !== -1;
+            });
+            ok(hit, 'choosing a chat loads that conversation, not the latest session chat');
+            resolve();
+        }, 30);
+    });
+}
+
+function testImplementNarrationIsUnusable() {
+    const h = buildHarness();
+    const p = h.context.AI2Chat && h.context.AI2Chat._prompt;
+    ok(!!(p && p.implementReplyIsUnusable), 'implement reply check is exported');
+    if (!p || !p.implementReplyIsUnusable) return;
+    ok(p.implementReplyIsUnusable('[FILE: lib/Comserv/Util/AI/ModelChains.pm] - Insert the block\n```\n[FILE: lib/Comserv/Util/AI/ModelChains.pm:440-445]\n```'),
+        'a [FILE:] citation with no SEARCH hunk is not an edit');
+    ok(!p.implementReplyIsUnusable('```perl lib/Comserv/Util/AI/ModelChains.pm\n<<<<<<< SEARCH\nold\n=======\nnew\n>>>>>>> REPLACE\n```'),
+        'a fenced SEARCH hunk is an edit');
+    ok(!p.implementReplyIsUnusable('ok'), 'a two-letter reply is left to the other junk checks');
+}
+
+function testLaunchPageDoesNotReplaceNamedWork() {
+    const h = buildHarness();
+    const p = h.context.AI2Chat && h.context.AI2Chat._prompt;
+    ok(!!(p && p.workPathsForPrompt), 'work path check is exported');
+    if (!p || !p.workPathsForPrompt) return;
+    const prior = 'Implement lib/Comserv/Util/AI/ModelChains.pm and lib/Comserv/Util/AI/ModelTrial.pm';
+    const got = p.workPathsForPrompt(
+        'reject all 4 you are editing the wrong files.\\n\\nThis turn edits only root/admin/git/index.tt. Do not edit any other file in this reply: lib/Comserv/Controller/Git.pm',
+        'root/admin/git/index.tt',
+        prior
+    );
+    ok(got[0] === 'lib/Comserv/Util/AI/ModelChains.pm', 'a continue/reject on the launch page follows the earlier named file');
+    ok(got.indexOf('root/admin/git/index.tt') === -1, 'the launch page is not the work');
+    ok(got.indexOf('lib/Comserv/Controller/Git.pm') === -1, 'a do-not-edit path is not the work');
+}
+
+function testPlanStaysInHistory() {
+    const h = buildHarness();
+    const p = h.context.AI2Chat && h.context.AI2Chat._prompt;
+    ok(!!(p && p.historyWithPlan), 'plan history helper is exported');
+    if (!p || !p.historyWithPlan) return;
+    const plan = '## Plan\\nOne model per day, in lib/Comserv/Util/AI/ModelChains.pm.';
+    const recent = [
+        { role: 'user', content: 'please continue' },
+        { role: 'assistant', content: 'x'.repeat(5000) }
+    ];
+    const got = p.historyWithPlan(plan, recent);
+    ok(got[0].role === 'assistant' && got[0].content.indexOf('## Plan') === 0, 'the plan is the first history message');
+    ok(got[got.length - 1].content.length < 1300, 'a later long reply is shortened');
+    ok(got[got.length - 1].content.indexOf('## Plan') === -1, 'the shortened reply is not the plan');
+}
+
+function testFailedIndexTurnsAreDropped() {
+    const h = buildHarness();
+    const p = h.context.AI2Chat && h.context.AI2Chat._prompt;
+    ok(!!(p && p.turnsWithoutFailedEdits), 'failed-turn filter is exported');
+    if (!p || !p.turnsWithoutFailedEdits) return;
+    const got = p.turnsWithoutFailedEdits([
+        { role: 'user', content: 'Please continue This turn edits only root/admin/git/index.tt.' },
+        { role: 'assistant', content: 'root/admin/git/index.tt\n<<<<<<< SEARCH\nold\n=======' },
+        { role: 'user', content: 'Implement the plan.' }
+    ], 'root/admin/git/index.tt');
+    ok(got.length === 1 && got[0].content === 'Implement the plan.', 'failed index.tt turns are not sent again');
+}
+
 async function main() {
     testSendWiredWithWorkingModelSelect();
     testSendWiredWhenModelSelectThrows();
     await testSendIssuesChatPost();
+    await testVerifySendsImplement();
+    await testChatSelectLoadsChosenConversation();
     testThinAskHeldVisible();
+    testImplementNarrationIsUnusable();
+    testLaunchPageDoesNotReplaceNamedWork();
+    testPlanStaysInHistory();
+    testFailedIndexTurnsAreDropped();
     console.log(failures === 0 ? '\nAll AI2 editor chat wiring checks passed' : '\n' + failures + ' check(s) FAILED');
     process.exit(failures === 0 ? 0 : 1);
 }

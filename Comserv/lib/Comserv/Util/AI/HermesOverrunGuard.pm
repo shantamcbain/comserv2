@@ -137,6 +137,13 @@ sub new {
         or_cache     => "$hh/cache/overrun_guard_openrouter_models.json",
         supergrok_state_file => "$hh/supergrok_guard_state.json",
         hermes_bin   => $a{hermes_bin} // "$home/.local/bin/hermes",
+        # Dec 17 2026: every model/alias/fallback/auxiliary write is mirrored to
+        # peer Hermes installs (Mint). A peer must set absolute config and
+        # hermes_bin. The runner fills those from HERMES_GUARD_PEER_CONFIG and
+        # HERMES_GUARD_PEER_BIN, or from this account's home when those are unset.
+        # A missing path skips the peer write. A failed backup also skips it.
+        # never fatal - the local switch has already happened.
+        peers        => $a{peers} // [],
         app_root     => $a{app_root} // '.',
         base_urls    => $a{base_urls} // [ $ENV{COMSERV_GUARD_URL} // (), 'http://127.0.0.1:4006', 'http://127.0.0.1:3001' ],
         min_interval => $a{min_interval} // 240,
@@ -1442,9 +1449,139 @@ sub set_aliases {
 # Generic `hermes config set` (or the test callback).
 sub config_set {
     my ($s, $k, $v) = @_;
-    if ($s->{set_cb}) { $s->{set_cb}->($k, $v); return 1 }
-    system($s->{hermes_bin}, 'config', 'set', $k, $v) == 0 or die "hermes config set $k failed\n";
+    # set_cb replaces only the local hermes write (the tests). Peers still
+    # get the key. _peer_config_set does nothing when the peer list is empty.
+    if ($s->{set_cb}) { $s->{set_cb}->($k, $v); }
+    else {
+        system($s->{hermes_bin}, 'config', 'set', $k, $v) == 0 or die "hermes config set $k failed\n";
+    }
+    $s->_peer_config_set($k, $v);
     return 1;
+}
+
+# POSIX single quotes for the remote shell. ssh joins its remote argv into
+# one string. String::ShellQuote is not a repo dependency; a compile-time
+# use would stop this guard loading even when no peers are configured.
+# Undef becomes an empty quoted word so a missing value does not warn.
+sub _shq {
+    my ($v) = @_;
+    $v = '' unless defined $v;
+    my $q = chr(39);
+    my $bs = chr(92);
+    $v =~ s/$q/$q$bs$q$q/g;
+    return $q . $v . $q;
+}
+
+# Mirror one scalar key to every peer Hermes. Best-effort: the local write has
+# already succeeded, so a dead peer must not unwind the trip. The peer keeps a
+# timestamped copy of its config before the first key of a run, so a bad push is
+# reversible with `cp`.
+#
+# ssh joins the remote command into one string and the remote shell parses it.
+# Quote every remote argument. Capture $? before log_line, which can clear it.
+sub _peer_backup_config {
+    my ($s, $p) = @_;
+    return 1 if $p->{_backed_up};
+    return 0 if $p->{_backup_failed};
+    my $ssh = $p->{ssh} or return 0;
+    my $cfg = $p->{config} // '';
+    unless ($cfg =~ m{^/\S+$}) {
+        $p->{_backup_failed} = 1;
+        $s->log_line("peer $ssh: skipped, config path is not absolute");
+        return 0;
+    }
+    my $bak = $cfg . '.bak-overrun-' . POSIX::strftime('%Y%m%d-%H%M%S', localtime $s->_now);
+    system(
+        'ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8', $ssh,
+        'cp', '-p', _shq($cfg), _shq($bak),
+    );
+    my $rc = $?;
+    if ($rc == 0) {
+        $p->{_backed_up} = 1;
+        $s->log_line("peer $ssh: config backed up to $bak");
+        return 1;
+    }
+    $s->log_line("peer $ssh: backup FAILED ($rc)");
+    $p->{_backup_failed} = 1;
+    return 0;
+}
+
+sub _peer_config_set {
+    my ($s, $k, $v) = @_;
+    return if $s->{dry_run};
+    for my $p (@{ $s->{peers} || [] }) {
+        my $ssh = $p->{ssh} or next;
+        my $bin = $p->{hermes_bin} // '';
+        next unless $bin =~ m{^/\S+$};
+        next unless $s->_peer_backup_config($p);
+        system(
+            'ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8', $ssh,
+            _shq($bin), 'config', 'set', _shq($k), _shq($v),
+        );
+        my $rc = $?;
+        $s->log_line("peer $ssh: config set $k FAILED ($rc)") if $rc != 0;
+    }
+}
+
+# Fallback is a YAML block rewrite, not a key set, so it does not go through
+# config_set. Replay the same block onto each peer's config.
+sub _peer_write_fallback {
+    my ($s, $block) = @_;
+    return if $s->{dry_run};
+    for my $p (@{ $s->{peers} || [] }) {
+        my $ssh = $p->{ssh} or next;
+        my $cfg = $p->{config} // '';
+        next unless $cfg =~ m{^/\S+$};
+        next unless $s->_peer_backup_config($p);
+        # The script goes on stdin; the config path and the base64 YAML block go
+        # as argv after `--`. ssh still joins those words for the remote shell,
+        # so each one is shell-quoted.
+        my $py = <<'PY';
+import sys, base64, os, stat
+cfg = sys.argv[2]
+block = base64.b64decode(sys.argv[3]).decode()
+text = open(cfg).read()
+lines = text.splitlines(True)
+out, seen, skipping = [], False, False
+for l in lines:
+    if not seen and l.startswith('fallback_providers:'):
+        out.append(block); seen = True; skipping = True; continue
+    if skipping:
+        if l[:1] not in (' ', '-', '\n', '\t'):
+            skipping = False
+        else:
+            continue
+    out.append(l)
+if not seen:
+    if out and not out[-1].endswith('\n'):
+        out[-1] += '\n'
+    out.append(block)
+tmp = cfg + '.overrun-tmp'
+mode = stat.S_IMODE(os.stat(cfg).st_mode)
+with open(tmp, 'w') as fh:
+    fh.write(''.join(out))
+os.chmod(tmp, mode)
+os.replace(tmp, cfg)
+PY
+        require MIME::Base64;
+        my $enc_block = MIME::Base64::encode_base64($block, '');
+        # `python3 -c CODE args...` puts CODE in argv[0] and shifts the rest, so
+        # the script goes on stdin and the args follow `--`.
+        open my $fh, '|-', 'ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8', $ssh,
+            _shq('python3'), _shq('-'), _shq('--'),
+            _shq($cfg), _shq($enc_block)
+            or do { $s->log_line("peer $ssh: fallback pipe failed: $!"); next };
+        # ssh can exit before the script is written. SIGPIPE would kill the
+        # guard; a dead peer must not be fatal.
+        my ($printed, $closed);
+        {
+            local $SIG{PIPE} = 'IGNORE';
+            $printed = print $fh $py;
+            $closed = close $fh;
+        }
+        my $rc = $?;
+        $s->log_line("peer $ssh: fallback rewrite FAILED ($rc)") if !$printed || !$closed || $rc != 0;
+    }
 }
 
 sub _atomic_write {
@@ -1622,6 +1759,7 @@ sub write_fallback_providers {
     }
     push @out, $block unless $done;
     _atomic_write($s->{config}, join '', @out);
+    $s->_peer_write_fallback($block);
     return [ map { "$_->{provider}/$_->{model}" } @$list ];
 }
 

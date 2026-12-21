@@ -310,3 +310,7 @@ Comserv/var/*.log
 .hermes/docs-sync-state.json
 # stray duplicate of Comserv/root/static/app/version.json at the repo top (the app never reads it)
 /root/static/app/version.json
+
+# Python bytecode. Regenerated on import. Never commit.
+__pycache__/
+*.pyc

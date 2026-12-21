@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Write current grok.com Build/Chat % and append a history line on change."""
 import json
+import os
 import struct
 import sys
 from pathlib import Path
@@ -19,31 +20,127 @@ READINGS = Path(
 BOT_HEARTBEAT_S = 3600  # same value re-recorded at most hourly
 # Oct 15 2026: Super Grok % flipped 93 <-> 100 every few seconds. A jump of more
 # than JUMP points is held until it is read twice with no revert in REVERT_S.
-# While flapping (2+ reverts in REVERT_S) the lower value wins.
+# 1.4.9: inside one weekly cycle the HIGHER Build % wins. The old "flapping:
+# lower wins" rule let a stale second tab pin the meter (88%).
 PENDING = OUT.parent / "grokcom_usage_pending.json"
 JUMP = 5
 REVERT_S = 60
 
 
-def stabilize(new, cur, now, st):
-    """Return (value_to_keep, new_state). Pure; st is a dict."""
+def stabilize(new, cur, now, st, cycle=None):
+    """Return (value_to_keep, new_state). Pure; st is a dict.
+
+    Build % only rises during one weekly cycle. Two tabs that post different
+    values in the SAME cycle keep the HIGHER one - a stale tab must not pin
+    the meter (1.4.9; the old flap rule kept the lower and stuck on 88%).
+    A lower value is accepted when `cycle` (the reset epoch of the reading)
+    moves forward by more than an hour, or, when no cycle marker was posted,
+    when the same lower value is read twice with no higher value in between.
+    A reading whose cycle is more than an hour older than the kept cycle is
+    ignored: it must not lower the value or move st["cycle"] backwards.
+    A small drop is ignored in the same cycle, unless the kept cycle's reset
+    time has already passed (kept_cycle <= now). Then the weekly reset
+    happened, and the lower value is accepted on the second matching read.
+    With no cycle marker a small drop stays ignored, so a stale tab cannot
+    pin the meter, except a drop to 0. That is the meter floor. It is
+    accepted on the second matching read, so a missing supergrok_reset
+    cannot freeze a post-reset reading such as 4.
+    A rise bigger than JUMP still needs that second agreeing read so a
+    one-frame animation spike is ignored.
+
+    st["cycle"] is the cycle of the value being kept, never of a reading we
+    rejected. Stamping a rejected reading's cycle would make the next post
+    look like the same cycle and freeze last week's number.
+    """
     st = dict(st or {})
-    reverts = [t for t in st.get("reverts", []) if now - t < REVERT_S]
-    if not isinstance(new, (int, float)):
+    reverts = [t for t in st.get("reverts", []) if isinstance(t, (int, float)) and not isinstance(t, bool) and now - t < REVERT_S]
+
+    def finish(value, extra, use_cycle):
+        out = dict(extra)
+        if isinstance(use_cycle, (int, float)) and not isinstance(use_cycle, bool):
+            out["cycle"] = use_cycle
+        return value, out
+
+    kept_cycle = st.get("cycle")
+    if isinstance(kept_cycle, bool) or not isinstance(kept_cycle, (int, float)):
+        kept_cycle = None
+    incoming = cycle if isinstance(cycle, (int, float)) and not isinstance(cycle, bool) else None
+
+    if not isinstance(new, (int, float)) or isinstance(new, bool):
         return cur, st
-    if not isinstance(cur, (int, float)):
-        return new, {}
-    if abs(new - cur) <= JUMP:
+    if not isinstance(cur, (int, float)) or isinstance(cur, bool):
+        return finish(new, {}, incoming)
+
+    # Older-cycle tab: ignore the reading. Do not lower cur or move the cycle back.
+    if incoming is not None and kept_cycle is not None and kept_cycle > incoming + 3600:
+        extra = {"reverts": reverts}
+        if "value" in st:
+            extra["value"] = st["value"]
+        if "since" in st:
+            extra["since"] = st["since"]
+        return finish(cur, extra, kept_cycle)
+
+    if incoming is not None and kept_cycle is not None and incoming > kept_cycle + 3600:
+        return finish(new, {}, incoming)
+
+    same_cycle = incoming is not None and kept_cycle is not None and abs(incoming - kept_cycle) <= 3600
+    reset_passed = kept_cycle is not None and kept_cycle <= now
+
+    # Same-cycle drops stay ignored, except a small drop after the kept reset.
+    if new < cur and same_cycle and not (reset_passed and abs(new - cur) <= JUMP):
+        return finish(cur, {"reverts": reverts}, kept_cycle)
+
+    if new >= cur and abs(new - cur) <= JUMP:
+        extra_reverts = list(reverts)
         if st.get("value") is not None:
-            reverts.append(now)          # a pending jump reverted
-        return new, {"reverts": reverts}
-    if len(reverts) >= 2 and new < cur:
-        return new, {}                   # flapping: keep the lower reading
-    if st.get("value") == new:
-        if not reverts:                  # 2nd matching read, no revert in 60s
-            return new, {}
-        return cur, {"value": new, "since": st.get("since", now), "reverts": reverts}
-    return cur, {"value": new, "since": now, "reverts": reverts}
+            extra_reverts.append(now)   # a pending jump reverted
+        return finish(new, {"reverts": extra_reverts}, incoming if incoming is not None else kept_cycle)
+
+    if new < cur and abs(new - cur) <= JUMP:
+        # Small drop. Ignore it in the same cycle before the reset, and
+        # ignore a marker-less drop that is not the meter floor (a stale tab
+        # must not pin 88). A drop to 0 with no cycle marker is the weekly
+        # floor when supergrok_reset was missing: accept it on the second
+        # agreeing read, same as a small drop after the kept reset.
+        floor = (new == 0) and kept_cycle is None and incoming is None
+        allow = reset_passed or floor
+        if allow and st.get("value") == new and not reverts:
+            return finish(new, {}, incoming if incoming is not None else kept_cycle)
+        if allow:
+            return finish(cur, {"value": new, "since": now, "reverts": reverts}, kept_cycle)
+        return finish(cur, {"reverts": reverts}, kept_cycle)
+
+    if new < cur:
+        if not same_cycle and st.get("value") == new and not reverts:
+            return finish(new, {}, incoming if incoming is not None else kept_cycle)
+        return finish(cur, {"value": new, "since": now, "reverts": reverts}, kept_cycle)
+
+    if st.get("value") == new and not reverts:
+        return finish(new, {}, incoming if incoming is not None else kept_cycle)
+    return finish(cur, {"value": new, "since": now, "reverts": reverts}, kept_cycle)
+
+
+def apply_needs_login(old, msg):
+    """Copy of the last good reading plus status. Does not touch the numbers.
+
+    `at` stays the last good reading time. The login time is `status_at`
+    (epoch seconds when the add-on sent one). Pure.
+    """
+    base = dict(old) if isinstance(old, dict) else {}
+    had_reading = bool(base)
+    base["status"] = "needs_login"
+    # No previous reading: do not invent ok=true. A real reading that lacked
+    # the flag still gets it.
+    if had_reading and "ok" not in base:
+        base["ok"] = True
+    at = msg.get("at") if isinstance(msg, dict) else None
+    if isinstance(at, bool):
+        at = None
+    if isinstance(at, (int, float)):
+        base["status_at"] = int(at)
+    elif isinstance(at, str) and at.strip():
+        base["status_at"] = at.strip()[:80]
+    return base
 
 
 # Oct 18 2026 (Shanta): Saturday had ~4,450 grok_bot writes bouncing 57/58/60
@@ -174,6 +271,14 @@ def record_bot(msg):
         return None
 
 
+def _write_out_atomic(text):
+    """Replace OUT via a temp file in the same directory."""
+    OUT.parent.mkdir(parents=True, exist_ok=True)
+    tmp = OUT.with_name(OUT.name + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, OUT)
+
+
 def read_msg():
     raw = sys.stdin.buffer.read(4)
     if not raw or len(raw) < 4:
@@ -195,6 +300,29 @@ def main():
     if not isinstance(msg, dict):
         write_msg({"ok": False, "error": "no_message"})
         return
+    # 1.4.9: grok.com is logged out (or the Usage panel never appeared).
+    # Record that, and leave the last good Build/Chat/Bot numbers in place.
+    if msg.get("status") == "needs_login":
+        old = {}
+        if OUT.exists():
+            try:
+                old = json.loads(OUT.read_text(encoding="utf-8"))
+            except Exception as exc:
+                # Do not replace a good file with a status-only one. The caller
+                # (Usage.pm auto_reading) logs this reply.
+                write_msg({"ok": False, "error": "read_failed", "detail": str(exc)[:200]})
+                return
+        if not isinstance(old, dict):
+            write_msg({"ok": False, "error": "read_failed", "detail": "usage file is not an object"})
+            return
+        updated = apply_needs_login(old, msg)
+        try:
+            _write_out_atomic(json.dumps(updated, indent=2) + "\n")
+        except Exception as exc:
+            write_msg({"ok": False, "error": "write_failed", "detail": str(exc)[:200]})
+            return
+        write_msg({"ok": True, "status": "needs_login", "wrote": str(OUT)})
+        return
     build = msg.get("build")
     chat = msg.get("chat")
     bot_rd = record_bot(msg)
@@ -215,7 +343,7 @@ def main():
             _st = json.loads(PENDING.read_text(encoding="utf-8")) if PENDING.exists() else {}
         except Exception:
             _st = {}
-        build, _st = stabilize(build, _old.get("build"), _t.time(), _st)
+        build, _st = stabilize(build, _old.get("build"), _t.time(), _st, _parse_reset(msg.get("supergrok_reset"), _t.time()))
         try:
             PENDING.write_text(json.dumps(_st) + "\n", encoding="utf-8")
         except Exception:
@@ -232,6 +360,7 @@ def main():
         "at": msg.get("at"),
         "reason": msg.get("reason") or "page",
         "href": "https://grok.com/",
+        "status": "ok",
     }
     OUT.parent.mkdir(parents=True, exist_ok=True)
     prev = {}
