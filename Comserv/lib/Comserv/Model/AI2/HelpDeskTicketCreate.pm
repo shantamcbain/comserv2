@@ -264,6 +264,13 @@ sub create_from_params {
     my $sg = Comserv::Util::SpamGuard->verdict(subject => $subject, body => $description,
         email => $email, guest => ($username eq 'guest' ? 1 : 0));
     $sg->{quarantine} = 1 if Comserv::Util::SpamGuard->looks_like_spam($subject, $description);
+    # Staff spam / not-spam marks tune the wording (never blocks on failure).
+    eval {
+        my $SG = 'Comserv::Util::SpamGuard';
+        $SG->apply_learned($sg, $subject, $description,
+            $SG->learned_words_from_schema(eval { $c->model('DBEncy')->schema }));
+        1;
+    };
     if ($sg->{quarantine}) {
         $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__,
             'create_from_params',
