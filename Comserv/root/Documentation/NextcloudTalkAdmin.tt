@@ -1,0 +1,163 @@
+[% META
+   title = "Nextcloud Talk for admins"
+   description = "How an admin or conversation moderator invites Talk guests, and where Talk admin views live. Talk is not installed on the CSC cloud, and the Comserv Nextcloud page has no Talk section."
+   roles = "admin,developer,devops"
+   TemplateType = "Documentation"
+   category = "infrastructure,nextcloud"
+   page_version = "0.01"
+   last_updated = "2026-12-16"
+   site_specific = "false"
+   project_id = "315"
+   project_code = "NEXTCLOUD"
+%]
+[% PageVersion = 'Documentation/NextcloudTalkAdmin.tt,v 0.01 2026/12/16 shanta Exp shanta - Admin Talk guide; app not installed' %]
+[% IF c.session.debug_mode == 1 %]
+    [% PageVersion %]
+[% END %]
+
+<div class="container">
+    [% INCLUDE 'admin/documentation/_doc_header.tt'
+        page_title   = 'Nextcloud Talk for admins'
+        site_name    = site_name
+        user_role    = user_role
+        last_updated = last_updated
+        page_name    = page_name
+        doc_project_id   = project_id
+        doc_project_code = project_code %]
+
+    <div id="toc" class="row doc-toc">
+        <div class="col-100">
+            <h2 class="doc-h2">Quick Navigation</h2>
+            <p class="doc-muted">Jump to section:</p>
+            <div class="doc-navrow">
+                <a href="#not-installed" class="doc-navlink">Not installed yet</a>
+                <a href="#where" class="doc-navlink">Where the views are</a>
+                <a href="#public-link" class="doc-navlink">Public guest link</a>
+                <a href="#email" class="doc-navlink">Email invite</a>
+                <a href="#moderate" class="doc-navlink">Moderator controls</a>
+                <a href="#not-here" class="doc-navlink">Not documented yet</a>
+                <a href="#see-also" class="doc-navlink">See also</a>
+            </div>
+            <p class="doc-backtop"><a href="#toc">&#8593; Back to Top</a></p>
+        </div>
+    </div>
+
+    <div class="row">
+        <div class="col-100">
+            <h2 id="not-installed" class="doc-h2">1. Not installed on this cloud</h2>
+            <div class="doc-warning">
+                <p class="doc-body"><strong>There is no Talk admin view to open.</strong>
+                Checked 16 Dec 2026 against Nextcloud 35.0.4.3 at
+                <a href="https://cloud.computersystemconsulting.ca" class="doc-link">https://cloud.computersystemconsulting.ca</a>.
+                Files, Calendar and Contacts answer 401. <code>/apps/spreed/</code> and <code>/index.php/apps/spreed/</code> answer 404.
+                Talk is the <code>spreed</code> app. It is not enabled.</p>
+            </div>
+            <p class="doc-body">The invite steps further down are from the
+            <a href="https://docs.nextcloud.com/server/stable/user_manual/en/talk/conversations.html" class="doc-link">Nextcloud 35 conversations manual</a>
+            and the
+            <a href="https://docs.nextcloud.com/server/stable/user_manual/en/talk/guest.html" class="doc-link">guest manual</a>.
+            They are what a moderator does inside Talk after the app exists. They were not clicked on this server, because the app is absent.
+            Turning Talk on is
+            <a href="[% c.uri_for('/todo/details', { record_id => 2833 }) %]" class="doc-link">todo #2833</a>
+            (optional, and it calls for a separate server because this VM has 4 GB of RAM).</p>
+            <p class="doc-backtop"><a href="#toc">&#8593; Back to Top</a></p>
+        </div>
+    </div>
+
+    <div class="row">
+        <div class="col-100">
+            <h2 id="where" class="doc-h2">2. Where the admin views are, and are not</h2>
+            <table class="doc-table">
+                <tr><th class="doc-th">Place</th><th class="doc-th">What it can do for Talk</th></tr>
+                <tr>
+                    <td class="doc-td">Comserv Nextcloud dashboard</td>
+                    <td class="doc-td">
+                        <a href="[% c.uri_for('/admin/infrastructure/nextcloud') %]" class="doc-link">/admin/infrastructure/nextcloud</a>
+                        shows server health, users, groups, quotas, calendar bindings, and the names of enabled apps.
+                        It does not install or remove apps. It has no Talk section, no guest-link form, and no call settings.
+                        That is why an editor looking at <code>nextcloud.tt</code> finds nothing to document.
+                    </td>
+                </tr>
+                <tr class="doc-tr-alt">
+                    <td class="doc-td">Nextcloud itself, once Talk is installed</td>
+                    <td class="doc-td">Conversation moderators invite guests from the conversation (sections 3 and 4). A Nextcloud admin, user <code>cscadmin</code> today, would also get Talk under Administration settings. Those server screens (calls across the internet, recording, phone dial-in) are not listed here. They were not observed, and the app is not installed.</td>
+                </tr>
+                <tr>
+                    <td class="doc-td">Comserv account page</td>
+                    <td class="doc-td">The Nextcloud card on the account settings page says "Files, Calendar and Talk", and new links default to a Talk service tile whose path is <code>/apps/spreed/</code>. That path 404s. The sentence and the default tile are ahead of the server.</td>
+                </tr>
+            </table>
+            <p class="doc-body">Copy elsewhere also says Talk is installed: the hosting signup text and the site-module catalog. That is the product list, not this cloud. This cloud does not have the app.</p>
+            <p class="doc-backtop"><a href="#toc">&#8593; Back to Top</a></p>
+        </div>
+    </div>
+
+    <div class="row">
+        <div class="col-100">
+            <h2 id="public-link" class="doc-h2">3. Invite guests with a public link</h2>
+            <p class="doc-body">Only after Talk is installed. A one-to-one chat cannot take outsiders. Start a group conversation.</p>
+            <ol class="doc-body">
+                <li>In Talk, create a conversation. While creating it you choose whether it is open to external users, and whether other people on the server can see it and join.</li>
+                <li>You are the moderator of a conversation you create.</li>
+                <li>Open <code>Conversation settings</code> from the <code>...</code> menu at the top of the conversation.</li>
+                <li>Set guest access there. A group conversation can be shared with a public link so guests can join the chat and the call. The manual does not give a separate Comserv form for this.</li>
+                <li>Send that link. Tell the guest to open it in a browser, type a display name, and join. The guest steps are on
+                    <a href="[% c.uri_for('/Documentation/NextcloudTalkGuest') %]" class="doc-link">Nextcloud Talk for guests</a>.</li>
+            </ol>
+            <p class="doc-body">A public link is not a user account. Anyone who has the link can try to join, until a moderator closes guest access or removes the person.</p>
+            <p class="doc-backtop"><a href="#toc">&#8593; Back to Top</a></p>
+        </div>
+    </div>
+
+    <div class="row">
+        <div class="col-100">
+            <h2 id="email" class="doc-h2">4. Invite a guest by email</h2>
+            <p class="doc-body">This is tighter than a public link. The guest still has no Nextcloud account. The email contains a link that opens the conversation with an individual access token.</p>
+            <ol class="doc-body">
+                <li>Open the conversation's <code>Participants</code> tab.</li>
+                <li>Type the email address in the participant search field and send the invitation.</li>
+                <li>For many addresses, upload a CSV. That option is in conversation settings, under the <code>Meeting</code> section.</li>
+            </ol>
+            <p class="doc-body">Changing the permissions of someone who joined through a public conversation also adds them to the conversation permanently.</p>
+            <p class="doc-backtop"><a href="#toc">&#8593; Back to Top</a></p>
+        </div>
+    </div>
+
+    <div class="row">
+        <div class="col-100">
+            <h2 id="moderate" class="doc-h2">5. Moderator controls inside a conversation</h2>
+            <p class="doc-body">These are conversation controls, not the Comserv dashboard. From the <code>...</code> menu beside a name in the participant list, a moderator can promote another participant to moderator, set custom permissions, or remove them.</p>
+            <p class="doc-body">To ban someone, choose <code>Remove participant</code>, then turn on <code>Also ban from this conversation</code> and give a reason. A banned guest is also banned by IP address. The ban list is under <code>Moderation</code> in conversation settings, and a ban can be reversed there.</p>
+            <p class="doc-body">Message expiration is in the same <code>Moderation</code> section. The durations in the Nextcloud 35 manual are 1 hour, 8 hours, 1 day, 1 week, 4 weeks, or never. Never is the default.</p>
+            <p class="doc-backtop"><a href="#toc">&#8593; Back to Top</a></p>
+        </div>
+    </div>
+
+    <div class="row">
+        <div class="col-100">
+            <h2 id="not-here" class="doc-h2">6. What this page will not pretend to show</h2>
+            <ul class="doc-body">
+                <li>No click-path for Administration settings, recording, or phone dial-in. Those screens appear only when Talk is installed, and they were not opened here.</li>
+                <li>No install commands. <code>occ app:install spreed</code> on the 4 GB VM is the decision in todo #2833, not a step hidden in a user guide.</li>
+                <li>No edit to the Comserv dashboard until there is a Talk app to show. Adding a Talk form now would point at a 404.</li>
+            </ul>
+            <p class="doc-backtop"><a href="#toc">&#8593; Back to Top</a></p>
+        </div>
+    </div>
+
+    <div class="row">
+        <div class="col-100">
+            <h2 id="see-also" class="doc-h2">7. See also</h2>
+            <ul class="doc-body">
+                <li><a href="[% c.uri_for('/Documentation/NextcloudTalkGuest') %]" class="doc-link">Nextcloud Talk for guests</a></li>
+                <li><a href="[% c.uri_for('/Documentation/NextcloudSetup') %]" class="doc-link">Self-hosted Nextcloud Setup</a></li>
+                <li><a href="[% c.uri_for('/admin/infrastructure/nextcloud') %]" class="doc-link">Nextcloud admin dashboard</a></li>
+                <li><a href="[% c.uri_for('/project/details', { project_id => 315 }) %]" class="doc-link">Project #315</a></li>
+                <li><a href="[% c.uri_for('/todo/details', { record_id => 3055 }) %]" class="doc-link">Todo #3055</a> — these two guides</li>
+                <li><a href="[% c.uri_for('/todo/details', { record_id => 2833 }) %]" class="doc-link">Todo #2833</a> — Office and Talk, still not started</li>
+                <li><a href="https://docs.nextcloud.com/server/stable/user_manual/en/talk/index.html" class="doc-link">Nextcloud 35 Talk user manual</a></li>
+            </ul>
+            <p class="doc-backtop"><a href="#toc">&#8593; Back to Top</a></p>
+        </div>
+    </div>
+</div>
