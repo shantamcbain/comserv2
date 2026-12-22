@@ -687,7 +687,7 @@ sub _claim_file {
             my $line = <$fh>; close $fh;
             ($state, $ts) = ($1, $2) if defined $line && $line =~ /^(sent|claimed)\s+(\d+)/;
         }
-        next if $class->_state_fresh($state, $ts);
+        return 0 if $class->_state_fresh($state, $ts);
         unlink $path;
         if (sysopen my $fh, $path, O_CREAT | O_EXCL | O_WRONLY, 0600) {
             print {$fh} "claimed $now ", $class->now_pt->strftime('%Y-%m-%d %H:%M:%S %Z'), "\n";
@@ -695,16 +695,21 @@ sub _claim_file {
             return 1;
         }
     }
-    return 0;
+    return -1;
 }
 
+# Returns:
+#   >0    this caller won the claim (1 or 2 stores updated)
+#   0     another host or worker already holds a fresh claim / sent today
+#   undef neither marker store is writable (do not send; log error)
 sub claim_send {
     my ($class, $uid, $ymd, %o) = @_;
     my $db = $o{schema} ? $class->_claim_db($uid, $ymd, $o{schema}) : -1;
     return 0 if $db == 0;
     my $file = $class->_claim_file($uid, $ymd);
-    return 0 if $db < 0 && !$file;
-    return ($db > 0 ? 1 : 0) + ($file ? 1 : 0);
+    return 0     if $db < 0 && $file == 0;
+    return undef if $db < 0 && $file < 0;
+    return ($db > 0 ? 1 : 0) + ($file > 0 ? 1 : 0);
 }
 sub mark_sent { my ($class, $uid, $ymd, %o) = @_; return $class->_write_marker($uid, $ymd, 'sent', %o) }
 
@@ -932,8 +937,12 @@ sub _maybe_run {
         my $claimed = $opts{test} ? 1
                     : $class->claim_send($user->{user_id}, $date, schema => $schema);
         unless ($claimed) {
-            push @skipped, { username => $user->{username}, reason => 'no marker store writable; not sending' };
-            $class->_log($c, 'error', "Daily agenda NOT sent for $user->{username}: no marker store (user_preferences and state dir both unwritable)");
+            if (defined $claimed) {
+                push @skipped, { username => $user->{username}, reason => 'already claimed by another worker/host' };
+            } else {
+                push @skipped, { username => $user->{username}, reason => 'no marker store writable; not sending' };
+                $class->_log($c, 'error', "Daily agenda NOT sent for $user->{username}: no marker store (user_preferences and state dir both unwritable)");
+            }
             next;
         }
         my $res = $class->send_agenda($c, user => $user, date => $date, schema => $schema,

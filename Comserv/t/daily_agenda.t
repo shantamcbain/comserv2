@@ -283,4 +283,45 @@ local $ENV{COMSERV_STATE_DIR} = $tmp;   # file store goes to a temp dir, never ~
     }
 }
 
+# Todo #3056: concurrent claim loss returns 0 (no error logged), while truly
+# unwritable marker stores return undef and still log the error.
+{
+    my $schema = MockSchema->new;
+    my $c = MockC->new($schema);
+    my $user = { user_id => 31, username => 'shanta', email => 'shanta@example.invalid' };
+    my $in   = DateTime->new(year => 2026, month => 12, day => 21, hour => 5, minute => 15, time_zone => 'America/Vancouver');
+
+    # 1. Losing a concurrent claim race returns defined 0, not undef.
+    ok($A->claim_send(31, '2026-12-21', schema => $schema) >= 2, '#3056: first worker wins claim');
+    my $second = $A->claim_send(31, '2026-12-21', schema => $schema);
+    ok(defined $second && $second == 0, '#3056: second worker losing DB claim gets defined 0');
+
+    # File-only race (no schema) also returns defined 0, not undef.
+    my $file_second = $A->claim_send(31, '2026-12-21');
+    ok(defined $file_second && $file_second == 0, '#3056: second worker losing file claim gets defined 0');
+
+    # 2. maybe_run when already_sent races past a concurrent worker: no error logged.
+    my @logs;
+    no warnings qw(redefine once);
+    local *Comserv::Util::DailyAgenda::_log = sub {
+        my ($class, $cc, $level, $msg) = @_;
+        push @logs, { level => $level, msg => $msg };
+    };
+    local *Comserv::Util::DailyAgenda::already_sent = sub { 0 };
+    my $r = $A->maybe_run($c, force_primary => 1, users => [$user], now => $in);
+    is(scalar @{ $r->{sent} }, 0, '#3056: losing worker does not send');
+    like($r->{not_sent}[0]{reason}, qr/already claimed/, '#3056: losing worker reports already claimed');
+    is(scalar(grep { $_->{level} eq 'error' } @logs), 0, '#3056: losing worker logs no false error');
+
+    # 3. Truly unwritable DB + state dirs: claim_send returns undef and logs error.
+    @logs = ();
+    local *Comserv::Util::DailyAgenda::_claim_db   = sub { -1 };
+    local *Comserv::Util::DailyAgenda::_claim_file = sub { -1 };
+    my $unwritable = $A->claim_send(32, '2026-12-21', schema => $schema);
+    ok(!defined $unwritable, '#3056: both stores unwritable returns undef');
+    $r = $A->maybe_run($c, force_primary => 1, users => [{ %$user, user_id => 32 }], now => $in);
+    like($r->{not_sent}[0]{reason}, qr/no marker store writable/, '#3056: unwritable stores still skip');
+    is(scalar(grep { $_->{level} eq 'error' && $_->{msg} =~ /no marker store/ } @logs), 1, '#3056: unwritable stores still log error');
+}
+
 done_testing;
