@@ -343,7 +343,7 @@ sub slot_log :Local :Args(0) {
         skipped     => $b->{skipped},
         rolled_back => $b->{rolled_back},
         }, ucfirst( lc( $p->{action} // 'logged' ) ) . ' logged.'
-            . ( $b->{deducted} && @{ $b->{deducted} }
+            . ( ref $b->{deducted} eq 'ARRAY' && @{ $b->{deducted} }
                 ? ': ' . join(', ', map { "$_->{qty}$_->{unit} $_->{name}" } @{ $b->{deducted} })
                 : ( $b->{already} ? ' (already logged today)' : '' ) ) );
 }

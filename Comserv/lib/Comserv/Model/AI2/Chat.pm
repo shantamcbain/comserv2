@@ -609,20 +609,20 @@ sub process {
         }
         if ( $meal && $meal->{ok} ) {
             push @thinking, 'Handled by Health Kitchen meal log (no LLM)';
-            return {
+            return $self->_persist_early_return($c, \%args, {
                 success            => 1,
                 response           => $meal->{reply} // '',
                 model              => '(healthkitchen)',
                 provider           => 'ai2-healthkitchen',
                 healthkitchen_slot => $meal->{slot},
                 thinking           => \@thinking,
-            };
+            });
         }
         # The intent matched but nothing was written. Say so HERE: letting the prompt
         # fall through to the model lets it answer as if the meal had been logged, and
         # the user never learns why the write failed (not logged in, rollback, ...).
         push @thinking, 'Health Kitchen meal intent matched but the write failed';
-        return {
+        return $self->_persist_early_return($c, \%args, {
             success  => 1,
             response => ( $meal && $meal->{reply} )
                 ? $meal->{reply}
@@ -630,7 +630,7 @@ sub process {
             model    => '(healthkitchen)',
             provider => 'ai2-healthkitchen',
             thinking => \@thinking,
-        };
+        });
     }
 
     # HelpDesk-ticket AGENT first — must beat TodoCreate when the prompt

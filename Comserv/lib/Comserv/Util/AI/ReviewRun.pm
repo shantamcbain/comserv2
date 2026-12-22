@@ -11,9 +11,12 @@ package Comserv::Util::AI::ReviewRun;
 #       reply cut off ... finish_reason=length. Commit is allowed." A single
 #       truncated reply must not mean "not reviewed".
 #
-# FAIL CLOSED: every commit is either reviewed or blocked. Only an empty diff
-#       passes without review (nothing to review). A disabled reviewer also
-#       blocks - silence is not approval.
+# FAIL CLOSED: a review that does not happen is a block. Only an empty diff
+#       passes without review (nothing to review). A disabled reviewer, a
+#       missing provider, or a chunk no model could parse also blocks. Silence
+#       is not approval. Files past max_review_chunks are the size exception:
+#       they are named and the verdict is warn. Size alone does not block
+#       (t/ai_review_chunks.t). They are not dropped.
 #
 # MODEL ORDER: primary at max_tokens 8000, primary again at 12000 (room to
 #       finish), the alternate, then free coding models from
@@ -24,6 +27,7 @@ package Comserv::Util::AI::ReviewRun;
 #       only. The result records which model actually produced the review.
 #
 # 2026-11-18  todo #2761
+# 2026-12-16  Code Guard: large diffs are reviewed in per-file chunks (no silent 60k cut).
 # ============================================================================
 
 use strict;
@@ -67,7 +71,17 @@ sub review {
              reason => 'no independent reviewer: author vendor matches every reviewer model' }
         unless @steps;
 
-    my ($msgs, $cut) = $s->build_messages(diff => $a{diff}, task => $a{task}, repo_note => $a{repo_note});
+    # Dec 16 2026 (Code Guard): review every changed file. A diff over
+    # max_diff_chars is split into per-file chunks (CodeReviewer::diff_chunks)
+    # and each chunk is reviewed; results are merged (lowest score wins,
+    # findings concatenated). Files past max_review_chunks are listed as not
+    # reviewed instead of being dropped silently. Any chunk that no model can
+    # review fails the whole review (fail closed).
+    my $plan = $s->can('diff_chunks') ? $s->diff_chunks($a{diff}) : undef;
+    my @chunks = ($plan && @{ $plan->{chunks} || [] }) ? @{ $plan->{chunks} } : ({ text => $a{diff}, files => [] });
+    my $parts  = scalar @chunks;
+    my @not_reviewed = $plan ? @{ $plan->{not_reviewed} || [] } : ();
+    my @partial      = $plan ? @{ $plan->{partial} || [] } : ();
 
     my $prov = $a{provider} || eval { $c->model('AI2::Provider::OpenRouter') };
     return { %$base, ok => 0, skipped => 1, reason => 'OpenRouter provider unavailable' }
@@ -77,8 +91,111 @@ sub review {
     my $total_usd = 0;
     my $calls = 0;
     my $last_raw;
+    my $any_cut = (@not_reviewed || @partial) ? 1 : 0;
+    my (@revs, %models, @picks);
 
-    for my $step (@steps) {
+    for my $i (0 .. $#chunks) {
+        my ($msgs, $cut) = $s->build_messages(
+            diff => $chunks[$i]{text}, task => $a{task}, repo_note => $a{repo_note},
+            ($parts > 1 ? (part => $i + 1, parts => $parts, all_files => ($plan->{files} || [])) : ()));
+        $any_cut ||= $cut ? 1 : 0;
+        my $label = $parts > 1 ? 'part ' . ($i + 1) . " of $parts" : '';
+        # Usage metadata records whether THIS chunk was cut, not the running OR
+        # of earlier chunks. The result's diff_cut below still uses $any_cut.
+        my $one = $class->_run_steps($s, $c, $prov, \@steps, $msgs, $cfg, \%a,
+                                     cut => ($cut ? 1 : 0), part => $i + 1, parts => $parts);
+        $calls     += $one->{calls};
+        $total_usd += $one->{usd};
+        $last_raw   = $one->{raw} if defined $one->{raw};
+        push @attempts, map { $label ? { %$_, part => $label } : $_ } @{ $one->{attempts} };
+        unless ($one->{rev}) {
+            my ($now) = $s->spent_today;
+            my $reason = ($label ? "$label: " : '') . 'all reviewer models failed: '
+                       . join('; ', map { "$_->{model} ($_->{why}): $_->{result}" } @{ $one->{attempts} });
+            my $last_model = @attempts ? $attempts[-1]{model} : undef;
+            return { %$base, ok => 0, skipped => ($calls ? 0 : 1), failed => 1,
+                     model => $last_model, usd => sprintf('%.5f', $total_usd) + 0, spent_today => $now,
+                     attempts => \@attempts, raw => $last_raw, reason => $reason, parts => $parts };
+        }
+        push @revs, $one->{rev};
+        $models{ $one->{model} } = 1;
+        push @picks, $one->{why};
+    }
+
+    my $rev = @revs == 1 ? $revs[0] : _merge_reviews(@revs);
+    if (@not_reviewed || @partial) {
+        my @n = @not_reviewed > 15 ? (@not_reviewed[0 .. 14], '... and ' . (@not_reviewed - 15) . ' more') : @not_reviewed;
+        my $why = "commit is larger than the review limit ($parts part(s) of up to "
+                . ($plan->{max} // '?') . ' chars)';
+        push @{ $rev->{findings} }, { file => join(', ', @n), line => 0, severity => 'medium',
+            reason => "NOT REVIEWED: $why. Review these files by hand or commit them separately." } if @not_reviewed;
+        push @{ $rev->{findings} }, { file => join(', ', @partial), line => 0, severity => 'medium',
+            reason => 'PARTLY REVIEWED: a single change in these files was too long and was cut.' } if @partial;
+        # Size cap: the files are named and the verdict is warn. That does not
+        # block. A chunk no model could parse already returned above, and that
+        # one does block. t/ai_review_chunks.t case 3 requires this.
+        $rev->{verdict} = 'warn';
+    }
+
+    my $model = join(' + ', sort keys %models);
+    my $high = grep { ($_->{severity} // '') =~ /high/i } @{ $rev->{findings} || [] };
+    $s->append_score({
+        at             => time,
+        author_models  => [ grep { defined && length } @{ $a{author_models} || [] } ],
+        reviewer_model => $model,
+        source         => ($a{source} // 'manual'),
+        files          => $a{files} || [],
+        correctness    => $rev->{correctness},
+        security       => $rev->{security},
+        quality        => $rev->{quality},
+        verdict        => $rev->{verdict},
+        high_findings  => $high,
+        diff_sha       => $a{diff_sha},
+        override       => 0,
+    });
+
+    my ($now) = $s->spent_today;
+    return { %$base, ok => 1, model => $model, pick => join(', ', @picks),
+             usd => sprintf('%.5f', $total_usd) + 0, spent_today => $now,
+             diff_cut => $any_cut, review => $rev, raw => undef,
+             attempts => \@attempts, parts => $parts,
+             files_not_reviewed => \@not_reviewed, files_partly_reviewed => \@partial };
+}
+
+# Merge per-part reviews: lowest score wins, warn if any part warns,
+# findings and summaries concatenated.
+sub _merge_reviews {
+    my @r = @_;
+    my %m = (findings => [], verdict => 'pass');
+    for my $k (qw(correctness security quality)) {
+        my ($min) = sort { $a <=> $b } map { 0 + ($_->{$k} // 0) } @r;
+        $m{$k} = $min;
+    }
+    my $i = 0;
+    my @sum;
+    for my $r (@r) {
+        $i++;
+        $m{verdict} = 'warn' if ($r->{verdict} // '') ne 'pass';
+        push @{ $m{findings} }, grep { ref $_ eq 'HASH' } @{ $r->{findings} || [] };
+        push @sum, "Part $i: " . ($r->{summary} // '') if defined $r->{summary} && length $r->{summary};
+    }
+    $m{summary} = join("\n", @sum);
+    return \%m;
+}
+
+# One reviewer pass over one message set: walk @steps until a model returns
+# a parseable review. Records spend and usage for every attempt.
+# -> { rev, model, why, usd, calls, attempts => [...], raw }
+sub _run_steps {
+    my ($class, $s, $c, $prov, $steps, $msgs, $cfg, $a, %o) = @_;
+    # $a is the review() argument hash, passed in. This chunk's cut flag is
+    # $o{cut}. @attempts is lexical here; review() has its own. $cut and $base
+    # are not closed over from review().
+    my (@attempts, $last_raw);
+    my $total_usd = 0;
+    my $calls = 0;
+
+    for my $step (@$steps) {
         my $model = $step->{model};
         my $max   = $step->{max_tokens};
         my $why   = $step->{why};
@@ -109,7 +226,7 @@ sub review {
                 :            ($rev ? undef : 'unparseable review reply');
 
         eval {
-            my $usage = $a{usage_model} || $c->model('AI::Usage');
+            my $usage = $a->{usage_model} || $c->model('AI::Usage');
             $usage->log($c,
                 provider            => 'openrouter',
                 model               => $model,
@@ -122,11 +239,13 @@ sub review {
                 error_message       => $err,
                 metadata            => {
                     feature          => 'code_reviewer',
-                    source           => ($a{source} // 'manual'),
-                    author_models    => $a{author_models} || [],
+                    source           => ($a->{source} // 'manual'),
+                    author_models    => $a->{author_models} || [],
                     reviewer_pick    => $why,
-                    diff_chars       => length($a{diff}),
-                    diff_cut         => ($cut ? 1 : 0),
+                    diff_chars       => length($a->{diff}),
+                    diff_cut         => ($o{cut} ? 1 : 0),
+                    review_part      => $o{part},
+                    review_parts     => $o{parts},
                     reviewer_step    => $why,
                     max_tokens       => $max,
                     attempt          => $calls,
@@ -150,38 +269,11 @@ sub review {
             $last_raw = substr($r->{response} // '', 0, 3000);
             next;
         }
-
-        my $high = grep { ($_->{severity} // '') =~ /high/i } @{ $rev->{findings} || [] };
-        $s->append_score({
-            at             => time,
-            author_models  => [ grep { defined && length } @{ $a{author_models} || [] } ],
-            reviewer_model => $model,
-            source         => ($a{source} // 'manual'),
-            files          => $a{files} || [],
-            correctness    => $rev->{correctness},
-            security       => $rev->{security},
-            quality        => $rev->{quality},
-            verdict        => $rev->{verdict},
-            high_findings  => $high,
-            diff_sha       => $a{diff_sha},
-            override       => 0,
-        });
-
         push @attempts, { model => $model, why => $why, max_tokens => $max, result => 'ok' };
-        my ($now) = $s->spent_today;
-        return { %$base, ok => 1, model => $model, pick => $why,
-                 usd => sprintf('%.5f', $total_usd) + 0, spent_today => $now,
-                 diff_cut => ($cut ? 1 : 0), review => $rev, raw => undef,
-                 attempts => \@attempts };
+        return { rev => $rev, model => $model, why => $why, usd => $total_usd, calls => $calls,
+                 attempts => \@attempts, raw => undef };
     }
-
-    my ($now) = $s->spent_today;
-    my $reason = 'all reviewer models failed: ' . join('; ', map { "$_->{model} ($_->{why}): $_->{result}" } @attempts);
-    my $last_model = @attempts ? $attempts[-1]{model} : undef;
-
-    return { %$base, ok => 0, skipped => ($calls ? 0 : 1), failed => 1,
-             model => $last_model, usd => sprintf('%.5f', $total_usd) + 0, spent_today => $now,
-             attempts => \@attempts, raw => $last_raw, reason => $reason };
+    return { rev => undef, usd => $total_usd, calls => $calls, attempts => \@attempts, raw => $last_raw };
 }
 
 # Fail closed in ANY mode: only an empty diff (or an actual parsed review that
@@ -226,10 +318,16 @@ sub gate_view {
                  : $empty        ? 0
                  : (($res->{blocking} // $s->should_block($res)) ? 1 : 0);
 
+    my @skipped = @{ $res->{files_not_reviewed} || [] };
+    my @partly  = @{ $res->{files_partly_reviewed} || [] };
     my $warning = $not_reviewed
         ? 'Not reviewed, commit blocked: ' . ($res->{reason} // 'no review') . '. Click Retry review.'
         : $empty
         ? 'Not reviewed: empty diff (nothing to review).'
+        : (@skipped || @partly)
+        ? 'Large commit reviewed in ' . ($res->{parts} // 1) . ' part(s).'
+          . (@skipped ? ' NOT reviewed (over the size limit): ' . join(', ', @skipped) . '.' : '')
+          . (@partly  ? ' Partly reviewed (a change was cut): ' . join(', ', @partly) . '.' : '')
         : '';
 
     return {
@@ -249,6 +347,9 @@ sub gate_view {
         empty_diff  => $empty,
         pick        => $res->{pick} // '',
         attempts    => $res->{attempts} || [],
+        parts       => $res->{parts} // 1,
+        files_not_reviewed    => \@skipped,
+        files_partly_reviewed => \@partly,
     };
 }
 

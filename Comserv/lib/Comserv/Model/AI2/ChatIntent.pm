@@ -106,13 +106,14 @@ sub looks_like_meal_log {
     return 0 if $p =~ /\b(?:meal|drink|coffee|breakfast|brunch|lunch|dinner|supper|snack)s?\s+(?:plan|plans|planning|recipe|recipes|schedule|slot|slots|idea|ideas|list|menu|menus|time|times|question|questions)\b/i;
     my $noun = join '|', @MEAL_NOUNS;
     return 0 unless $p =~ /\b(?:$noun)s?\b/i;
-    # "I had/ate/drank ...", "we just had ...", "I'm having ..."
-    return 1 if $p =~ /\b(?:i|we)\s+(?:just\s+|already\s+)?(?:had|ate|drank|finished|have\s+had|am\s+having|'m\s+having|'ve\s+had)\b/i;
-    return 1 if $p =~ /\b(?:i'?m|we'?re|i\s+am|we\s+are)\s+(?:having|eating|drinking)\b/i;
-    return 1 if $p =~ /\b(?:just|already)\s+(?:had|ate|drank|finished)\b/i;
-    return 1 if $p =~ /\b(?:had|ate|drank)\s+(?:a|an|my|some|the|two|three)\b/i;
-    # "log a coffee", "record my breakfast", "note a snack"
-    return 1 if $p =~ /\b(?:log|record|note|track|add)\s+(?:a|an|my|the|that|this)\b.{0,40}\b(?:$noun)/i;
+    # The food noun has to be the object of the verb. "had the meeting about
+    # lunch" and "had a question about water" name a food but are not a meal.
+    my $bite = qr/(?:a|an|my|some|the|two|three|cup|glass|mug|bowl|plate|of|big|small|hot|iced|black|green)/i;
+    return 1 if $p =~ /\b(?:i|we)\s+(?:just\s+|already\s+)?(?:had|ate|drank|finished|have\s+had|am\s+having|'m\s+having|'ve\s+had)\s+(?:$bite\s+){0,3}(?:$noun)s?\b/i;
+    return 1 if $p =~ /\b(?:i'?m|we'?re|i\s+am|we\s+are)\s+(?:having|eating|drinking)\s+(?:$bite\s+){0,3}(?:$noun)s?\b/i;
+    return 1 if $p =~ /\b(?:just|already)\s+(?:had|ate|drank|finished)\s+(?:$bite\s+){0,3}(?:$noun)s?\b/i;
+    return 1 if $p =~ /\b(?:had|ate|drank)\s+(?:$bite\s+){0,3}(?:$noun)s?\b/i;
+    return 1 if $p =~ /\b(?:log|record|note|track|add)\s+(?:a|an|my|the|that|this)\s+(?:$bite\s+){0,2}(?:$noun)/i;
     return 0;
 }
 

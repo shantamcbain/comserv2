@@ -840,6 +840,13 @@ sub claim_send {
     my $file = $class->_claim_file($uid, $ymd);
     return 0     if $db < 0 && $file == 0;
     return undef if $db < 0 && $file < 0;
+    # DB claim won, but the file store already has a fresh claim. Another
+    # worker owns the send. Drop the DB claim so it does not stay 'claimed'
+    # for the rest of the stale window, and do not send.
+    if ($db > 0 && $file == 0) {
+        $class->release_claim($uid, $ymd, %o);
+        return 0;
+    }
     return ($db > 0 ? 1 : 0) + ($file > 0 ? 1 : 0);
 }
 sub mark_sent { my ($class, $uid, $ymd, %o) = @_; return $class->_write_marker($uid, $ymd, 'sent', %o) }

@@ -172,7 +172,9 @@
                     var fileTag = /\[FILE:\s*([^\]]+)\]/.exec(ln);
                     var tagged = fileTag ? normPath(String(fileTag[1]).replace(/:\d.*$/, '').trim()) : '';
                     var lp = tagged || pathFromLineBefore(ln) || pathFromFirstLine(ln).path;
-                    if (lp) lastLabel = lp;
+                    // A prose line between hunks is not a path. Clear the
+                    // carried label so the next file is not inherited.
+                    lastLabel = lp || '';
                 }
                 continue;
             }
@@ -196,12 +198,13 @@
                 continue;
             }
             if (HUNK_OPEN.test(ln)) {
-                // The next SEARCH closes a hunk that used <<<<<<< REPLACE as its divider.
-                if (sLines.length && sLines.join('\n').trim()) {
+                // A later SEARCH with no replacement lines is a truncated hunk.
+                // Do not push it: an empty replace would delete the matched text.
+                if (sLines.length && sLines.join('\n').trim() && rLines.length) {
                     out.hunks.push({
                         path: label,
                         search: sLines.join('\n') + '\n',
-                        replace: rLines.length ? rLines.join('\n') + '\n' : ''
+                        replace: rLines.join('\n') + '\n'
                     });
                 } else {
                     out.problems.push('a hunk is missing its >>>>>>> REPLACE end');

@@ -311,6 +311,7 @@ Comserv/var/*.log
 # stray duplicate of Comserv/root/static/app/version.json at the repo top (the app never reads it)
 /root/static/app/version.json
 
-# Python bytecode. Regenerated on import. Never commit.
+# Python bytecode. Regenerated on import. Never commit. (Code Guard, Dec 16 2026)
 __pycache__/
 *.pyc
+*.pyo
