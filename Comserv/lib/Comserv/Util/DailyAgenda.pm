@@ -24,6 +24,7 @@ use Fcntl qw(O_CREAT O_EXCL O_WRONLY);
 use DateTime;
 use JSON qw(encode_json);
 
+use Comserv::Util::Logging;
 use constant DEFAULT_SEND_HM     => '05:15';
 use constant DEFAULT_TZ          => 'America/Vancouver';
 use constant SEND_WINDOW_MIN     => 90;
@@ -206,7 +207,11 @@ sub build {
         @work_groups  = @work_groups[ 0 .. MAX_WORK_GROUPS - 1 ];
     }
 
+    my $site_domains = ref $opts{site_domains} eq 'HASH' ? $opts{site_domains}
+                     : $class->site_domain_map($opts{schema});
+
     return {
+        site_domains          => $site_domains,
         personal              => \@personal,
         work_groups           => \@work_groups,
         work_overflow_groups  => $overflow,
@@ -241,12 +246,137 @@ sub public_base_url {
     return $b;
 }
 
+# Food and HealthKitchen links: COMSERV_FOOD_HK_BASE_URL, else the Shanta
+# row in the site-domain map (built from sitedomains). No personal host
+# is hardcoded. With neither set, use the same public base as other links.
+sub food_hk_base_url {
+    my ($class, $map) = @_;
+    my $env = $ENV{COMSERV_FOOD_HK_BASE_URL};
+    if (defined $env && $env =~ m{\Ahttps://([^\s/]+)}i) {
+        my $host = $1;
+        if (public_domain_ok($host)) {
+            $env =~ s{/+\z}{};
+            return $env;
+        }
+    }
+    return $map->{shanta} if ref $map eq 'HASH' && $map->{shanta};
+    return public_base_url();
+}
+
+# A sitedomain value that can serve public HTTPS links. Rejects local, LAN,
+# ZeroTier and dev names, bare IPs, ports, and malformed entries.
+sub public_domain_ok {
+    my $d = $_[-1];    # callable as function or class method
+    return 0 unless defined $d;
+    $d = lc $d;
+    $d =~ s/\A\s+|\s+\z//g;
+    $d =~ s{\Ahttps?://}{};
+    $d =~ s{/.*\z}{};
+    return 0 unless $d =~ /\A[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+\z/;
+    return 0 if $d =~ /\A[\d.]+\z/;                       # bare IP
+    return 0 unless $d =~ /\.[a-z]{2,}\z/;                 # real public TLD
+    return 0 if $d =~ /\.(?:local|lan|zero|loca|workstation|localhost|internal|test|invalid|example)\z/;
+    return 0 if $d =~ /(?:\A|\.)(?:workstation|localhost)\./;
+    return 0 if $d =~ /\A(?:dev|staging|test)\./;
+    return 1;
+}
+
+# Pick one public domain for a site: prefer the one whose first label is the
+# SiteName (Shanta -> shanta.weaverbeck.com), else the shortest (CSC ->
+# computersystemconsulting.ca, BMaster -> beemaster.ca). Undef if none.
+sub pick_site_domain {
+    my ($class, $sitename, $domains) = @_;
+    my @ok;
+    for my $d (@{ $domains || [] }) {
+        next unless public_domain_ok($d);
+        my $n = lc $d; $n =~ s/\A\s+|\s+\z//g; $n =~ s{\Ahttps?://}{}; $n =~ s{/.*\z}{};
+        push @ok, $n unless grep { $_ eq $n } @ok;
+    }
+    return undef unless @ok;
+    my $sn = lc($sitename // ''); $sn =~ s/\A\s+|\s+\z//g;
+    my @pref = grep { (split /\./, $_)[0] eq $sn } @ok;
+    my @pool = @pref ? @pref : @ok;
+    @pool = sort { length($a) <=> length($b) || $a cmp $b } @pool;
+    return $pool[0];
+}
+
+# SiteName (lower-case) -> https://public-domain, built once per agenda from
+# sites + sitedomain (two queries, no N+1). Sites with no public domain are
+# left out so links fall back to the CSC public base.
+sub site_domain_map {
+    my ($class, $schema) = @_;
+    my %map;
+    return \%map unless $schema;
+    my $ok = eval {
+        my (%name, %doms);
+        for my $st ($schema->resultset('Site')->all) {
+            my $id = $st->get_column('id');
+            my $nm = $st->get_column('name');
+            $name{$id} = $nm if defined $id && defined $nm;
+        }
+        for my $d ($schema->resultset('SiteDomain')->all) {
+            my $sid = $d->get_column('site_id');
+            my $dom = $d->get_column('domain');
+            push @{ $doms{$sid} }, $dom if defined $sid && defined $dom;
+        }
+        for my $id (keys %name) {
+            my $site = $name{$id};
+            my $key  = lc $site; $key =~ s/\A\s+|\s+\z//g;
+            my $pick = $class->pick_site_domain($site, $doms{$id} || []);
+            $map{$key} = "https://$pick" if $pick;
+        }
+        1;
+    };
+    unless ($ok) {
+        my $err = $@ || 'unknown';
+        # _log eval-wraps Logging. A logger that dies on a missing context
+        # must not replace this failure; the caller still gets an empty map.
+        $class->_log(undef, 'error', "site_domain_map failed: $err");
+        return {};
+    }
+    return \%map;
+}
+
+# Personal meal or HealthKitchen todo. A meal slot always counts. A personal
+# item counts when the subject is a HealthKitchen task or names a meal.
+# Broad drink words (tea, coffee, plate) are not meals: "tea with Pat" and
+# "Plate appointment" stay on the item's own site.
+sub is_food_or_hk {
+    my ($class, $it) = @_;
+    return 0 unless $it && ref $it eq 'HASH';
+    return 1 if $it->{hk_slot};
+    # Dec 21 2026 (Shanta): ENCY owns the HealthKitchen plugin. ENCY todos without a
+    # meal slot are plugin/coding work (e.g. 3002 "HealthKitchen: clarification queue
+    # on the daily page ...", 2473 "KnowledgeRecall for healthkitchen agent") and keep
+    # their own site host. Only personal meal/food items go to the user's HK site.
+    my $site = lc($it->{sitename} // ''); $site =~ s/\A\s+|\s+\z//g;
+    return 0 if $site eq 'ency';
+    return 0 unless $it->{is_personal};    # coding/work/data-entry buckets keep their site
+    my $s = $it->{subject} // '';
+    return 1 if $s =~ /\A\s*health\s*kitchen\s*:/i;
+    # A meeting that only mentions a meal ("Dinner meeting with client")
+    # stays on the item's own site. "Lunch" and "Buy groceries" still match.
+    return 0 if $s =~ /\b(?:meeting|appointment|client|standup|interview)\b/i;
+    return 1 if $s =~ /\b(breakfast|lunch|dinner|supper|snack|pantry|recipe|groceries|grocery)\b/i;
+    return 0;
+}
+
+sub item_base_url {
+    my ($it, $map) = @_;
+    return __PACKAGE__->food_hk_base_url($map) if __PACKAGE__->is_food_or_hk($it);
+    my $site = lc($it->{sitename} // ''); $site =~ s/\A\s+|\s+\z//g;
+    return $map->{$site} if $site ne '' && $map && $map->{$site};
+    return public_base_url();
+}
+
 sub planning_links {
+    my ($class, $map) = @_;
     my $b = public_base_url();
+    my $hk = $class->food_hk_base_url($map);
     return [
         { label => 'Daily Planning',     href => "$b/planning/daily" },
         { label => 'My day',             href => "$b/planning/my_day" },
-        { label => 'HealthKitchen',      href => "$b/healthkitchen" },
+        { label => 'HealthKitchen',      href => "$hk/healthkitchen" },
         { label => 'Nextcloud calendar', href => $NEXTCLOUD_CALENDAR_URL },
     ];
 }
@@ -265,14 +395,15 @@ sub sort_footer {
 }
 
 sub _item_href {
-    my ($it) = @_;
+    my ($it, $map) = @_;
     my $id = $it->{record_id};
-    # Todos always link to their public page, whatever host built the item.
-    return public_base_url() . "/todo/details?record_id=$id"
+    # Todos link to their public page: Shanta's site for food / HealthKitchen,
+    # else the todo's own SiteName public domain, else the CSC public base.
+    return item_base_url($it, $map) . "/todo/details?record_id=$id"
         if defined $id && "$id" =~ /\A\d+\z/ && $id > 0;
     my $url = $it->{url} || '';
     return $url if $url =~ m{\Ahttps?://}i && $url !~ m{workstation\.local|:\d+};
-    return public_base_url() . $url if $url =~ m{\A/};
+    return item_base_url($it, $map) . $url if $url =~ m{\A/};
     return '';
 }
 
@@ -292,8 +423,8 @@ sub _item_line {
 }
 
 sub _text_item {
-    my ($it) = @_;
-    my $href = _item_href($it);
+    my ($it, $map) = @_;
+    my $href = _item_href($it, $map);
     return _item_line($it) . ($href ? " <$href>" : '');
 }
 
@@ -309,7 +440,7 @@ sub render_text {
     push @out, '--------------------------';
     my $pers = $agenda->{personal} || [];
     if (@$pers) {
-        push @out, '- ' . _text_item($_) for @$pers;
+        push @out, '- ' . _text_item($_, $agenda->{site_domains}) for @$pers;
     } else {
         push @out, '(none)';
     }
@@ -321,7 +452,7 @@ sub render_text {
     if (@$groups) {
         for my $g (@$groups) {
             push @out, ($g->{label} || $g->{key} || 'Work') . ':';
-            push @out, '  - ' . _text_item($_) for @{ $g->{items} || [] };
+            push @out, '  - ' . _text_item($_, $agenda->{site_domains}) for @{ $g->{items} || [] };
         }
         my $ov = $agenda->{work_overflow_groups} || 0;
         push @out, "($ov more work group" . ($ov == 1 ? '' : 's') . " not shown; cap is 4)"
@@ -335,7 +466,7 @@ sub render_text {
     push @out, '----------';
     my $de = $agenda->{data_entry} || [];
     if (@$de) {
-        push @out, '- ' . _text_item($_) for @$de;
+        push @out, '- ' . _text_item($_, $agenda->{site_domains}) for @$de;
     } else {
         push @out, '(none)';
     }
@@ -346,7 +477,7 @@ sub render_text {
         push @out, '--------------------';
         my $ot = $agenda->{other} || [];
         if (@$ot) {
-            push @out, '- ' . _text_item($_) for @$ot;
+            push @out, '- ' . _text_item($_, $agenda->{site_domains}) for @$ot;
         } else {
             push @out, '(none)';
         }
@@ -355,7 +486,7 @@ sub render_text {
 
     push @out, 'Links';
     push @out, '-----';
-    for my $l (@{ $class->planning_links }) {
+    for my $l (@{ $class->planning_links($agenda->{site_domains}) }) {
         push @out, '- ' . $l->{label} . ': ' . $l->{href};
     }
     push @out, '';
@@ -369,7 +500,7 @@ sub render_html {
     my $date_lbl = encode_entities($opts{date_label} || $opts{date} || '');
     my $esc_line = sub {
         my ($it) = @_;
-        my $href = _item_href($it);
+        my $href = _item_href($it, $agenda->{site_domains});
         my $text = encode_entities(_item_line($it));
         return $href
             ? qq{<a href="} . encode_entities($href) . qq{">$text</a>}
@@ -421,7 +552,7 @@ sub render_html {
     }
 
     $html .= "<h2 style=\"font-size:1.1em\">Links</h2>\n<ul>\n";
-    for my $l (@{ $class->planning_links }) {
+    for my $l (@{ $class->planning_links($agenda->{site_domains}) }) {
         my $lab  = encode_entities($l->{label});
         my $href = encode_entities($l->{href});
         $html .= qq{  <li><a href="$href">$lab</a></li>\n};
@@ -754,7 +885,10 @@ sub build_for_user {
     # Short form unless the caller asks. My day passes full => 1, and
     # send_agenda does too. Other callers keep the capped agenda.
     my $full   = $opts{full} ? 1 : 0;
-    my $agenda = $class->build($items, schema => $schema, full => $full);
+    my $site_domains = $class->site_domain_map($schema);
+    my $agenda = $class->build(
+        $items, schema => $schema, site_domains => $site_domains, full => $full,
+    );
     return {
         date     => $out->{date} || $date,
         sites    => $out->{sites} || [],

@@ -1400,6 +1400,8 @@ sub my_day :Path('/planning/my_day') :Args {
             "my_day_items failed: $@");
     };
 
+    my $items = $out->{items} || [];
+
     $c->stash(
         selected_date    => $selected_date,
         current_date_str => $current_date_str,
@@ -1407,7 +1409,7 @@ sub my_day :Path('/planning/my_day') :Args {
         next_date        => $next_date,
         display_date     => $display_date,
         my_day_sites     => $out->{sites} || [],
-        my_day_items     => $out->{items} || [],
+        my_day_items     => $items,
         my_day_mode      => 1,
         template         => 'admin/planning/MyDay.tt',
         additional_css   => [ '/static/css/planning/daily-plan.css?v=' . time() ],

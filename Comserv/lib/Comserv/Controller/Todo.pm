@@ -21,6 +21,33 @@ use Comserv::Util::TodoRanking;
 use Comserv::Util::TodoTypes qw(recurring_matches_date is_valid_todo_type);
 BEGIN { extends 'Catalyst::Controller'; }
 
+# App-relative path plus query. $c->req->path has no mount prefix.
+# $c->req->uri->path_query includes the mount, and do_login then
+# prefixes uri_for('/') again, so the login return would be doubled.
+sub login_return_path_from {
+    my ($path, $query) = @_;
+    $path = '' unless defined $path;
+    $path =~ s{\A/+}{};
+    $path = '/' . $path;
+    $query = '' unless defined $query;
+    $query =~ s{\A\?}{};
+    $path .= '?' . $query if $query ne '';
+    return $path;
+}
+
+sub _login_return_path {
+    my ($c) = @_;
+    return login_return_path_from($c->req->path, $c->req->uri->query);
+}
+
+sub _send_to_login {
+    my ($self, $c, $why) = @_;
+    my $return_to = _login_return_path($c);
+    $self->logging->log_with_details($c, 'debug', __FILE__, __LINE__, 'begin', $why);
+    $c->res->redirect($c->uri_for('/user/login', { return_to => $return_to }));
+    $c->detach;
+}
+
 # Helper method to get status name from code
 sub get_status_name {
     my ($self, $status_code) = @_;
@@ -341,9 +368,8 @@ sub begin :Private {
         $c->stash->{error_msg} = "Session expired or invalid. Please log in again.";
 
         # Redirect to login
-        $self->logging->log_with_details($c, 'debug', __FILE__, __LINE__, 'begin', "Redirecting to login page due to missing or invalid roles.");
-        $c->res->redirect($c->uri_for('/user/login'));
-        $c->detach;
+        # Keep the requested todo path + query so login returns the user to it.
+        $self->_send_to_login($c, 'Redirecting to login page due to missing or invalid roles.');
     }
 
     # Shared data-driven check (Comserv::Util::AccessCheck): admin/developer pass;
@@ -353,6 +379,13 @@ sub begin :Private {
         legacy_roles => [qw(admin developer)]);
     $c->stash(todo_access => $acc);
     unless ($acc->{ok}) {
+        # Not logged in: no session user_id, the same check the planning API
+        # uses. Remember the todo link (path + query, e.g.
+        # /todo/details?record_id=N). User.pm sanitises return_to.
+        unless ($c->session->{user_id}) {
+            $self->_send_to_login($c, 'Redirecting logged-out visitor to the login page.');
+        }
+
         $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__, 'begin', "Unauthorized access attempt by user: " . ($c->session->{username} || 'Guest'));
 
         # Stash the current path for potential use
