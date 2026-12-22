@@ -12,6 +12,7 @@
 # Checks: 1. key/secret file-name patterns  2. new small (<4KB) binary or high-entropy
 #         single-token files (raw keys)      3. gitleaks (if installed)
 #         4. junk guard (staged only): backup copies / runtime data per .commit-junk-patterns
+#         5. Python security (py_security_scan.py): blocks only new critical shell/code injection
 # Allow-list: <repo>/.secret-guard-allow — one glob per line, # comments. Allow-listed
 # hits are reported as ALLOWED but do not block.
 # Copies: ~/.git-hooks/secret-guard.sh (global hooks) — keep in sync with this file.
@@ -232,6 +233,23 @@ if command -v gitleaks >/dev/null 2>&1; then
     fi
 fi
 
+# --- Python security check (Code Guard, Dec 16 2026) ---
+# script/git/py_security_scan.py reads the staged / BASE..TIP blobs of .py files
+# (stdlib ast, ~0.1s). It BLOCKS only critical shell/code injection on lines this
+# commit or merge adds (shell=<runtime value>, shell=True or os.system with a
+# variable, eval/exec of a variable). SQL formatting, unsafe paths, pickle, etc.
+# are printed as warnings. If the scanner itself fails it warns and does not block.
+CODE_FAIL=0
+PYSCAN="$ROOT/Comserv/script/git/py_security_scan.py"
+if [ -f "$PYSCAN" ] && command -v python3 >/dev/null 2>&1; then
+    if [ "$MODE" = staged ]; then PYARGS=(--staged "$ROOT"); else PYARGS=(--range "$BASE" "$TIP" "$ROOT"); fi
+    PYOUT=$(PYTHONDONTWRITEBYTECODE=1 timeout 20 python3 -B "$PYSCAN" "${PYARGS[@]}" 2>&1); PY_RC=$?
+    if [ -n "$PYOUT" ]; then echo "py-security: Python security check"; echo "$PYOUT"; fi
+    if [ "$PY_RC" -eq 1 ]; then CODE_FAIL=1
+    elif [ "$PY_RC" -ne 0 ]; then echo "py-security: check could not run (exit $PY_RC); not blocking."; fi
+fi
+# --- End Python security check ---
+
 if [ "$FAIL" -ne 0 ]; then
     echo "secret-guard: refused."
     echo "  Location is each BLOCKED path above (file:line when the scanner knows a line)."
@@ -239,6 +257,12 @@ if [ "$FAIL" -ne 0 ]; then
     echo "  Every other key belongs in the database, not in git."
     echo "  Do not print the secret. Do not use --no-verify."
     echo "  The git dashboard refusal includes an AI-editor link and a copyable fix prompt."
+    exit 1
+fi
+if [ "$CODE_FAIL" -ne 0 ]; then
+    echo "secret-guard: py-security refused - new critical security issue in Python code (not a secret)."
+    echo "  Location is each CODE-BLOCKED line above. Fix: run commands as an argv list with shell=False,"
+    echo "  never eval/exec a variable. Do not use --no-verify."
     exit 1
 fi
 [ "$JUNK_FAIL" -ne 0 ] && exit 1

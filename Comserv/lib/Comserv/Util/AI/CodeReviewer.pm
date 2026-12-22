@@ -51,7 +51,7 @@ sub config {
     my $c = _read_json($s->config_file) || {};
     return { enabled => 0, mode => 'warn', primary => 'anthropic/claude-sonnet-5.5',
              alternate => 'openai/gpt-6-sol', fixer => _free_fixer(),
-             prices => {}, max_diff_chars => 60000, max_tokens => 8000, free_models => [], %$c };
+             prices => {}, max_diff_chars => 60000, max_review_chunks => 5, max_tokens => 8000, free_models => [], %$c };
 }
 
 sub today_pt { local $ENV{TZ} = Comserv::Util::AppTime->app_tz; POSIX::tzset(); my $d = strftime('%Y-%m-%d', localtime($_[1] // time)); POSIX::tzset(); $d }
@@ -117,23 +117,106 @@ sub estimate_usd {
 sub build_messages {
     my ($s, %a) = @_;
     my $sys = join("\n",
-        'You are a strict senior code reviewer for a Perl Catalyst app (Comserv: DBIx::Class, Template Toolkit, JS).',
+        'You are a strict senior code reviewer for a Perl Catalyst app (Comserv: DBIx::Class, Template Toolkit, JS) and its Python and shell scripts.',
         'Review ONLY the diff given. Score 0-5 each: correctness, security, quality (5 = no problems).',
         'List concrete findings with file, line (from the hunk), severity (high|medium|low) and a one-line reason.',
         'Flag: raw SQL in app code, secrets/credentials in code, missing input checks, XSS in templates (missing | html),',
-        'broken Try::Tiny returns, logic errors, and code that cannot run.',
+        'broken Try::Tiny returns, logic errors, code that cannot run, shell injection (shell=True, os.system, backticks or system with a single string),',
+        'eval/exec of variables, SQL built by string formatting, and file paths built from user input.',
         'Reply with JSON only: {"correctness":n,"security":n,"quality":n,"verdict":"pass|warn","summary":"...",',
         '"findings":[{"file":"","line":0,"severity":"","reason":""}]}',
         'A file or module that is absent from the diff may already exist in the repository. Do not report it as missing or uncommitted unless the repository facts say it does not exist.');
     my $diff = $a{diff} // '';
     my $max = $s->config->{max_diff_chars} || 60000;
+    # Safety net only: review() now hands over chunks from diff_chunks(), each
+    # under $max, so this cut fires only for a caller that skips chunking.
     my $cut = length($diff) > $max;
     $diff = substr($diff, 0, $max) . "\n... [diff cut at $max chars]" if $cut;
     my $facts = $a{repo_note} // '';
+    my $part = '';
+    if (($a{parts} // 1) > 1) {
+        my @all = @{ $a{all_files} || [] };
+        $part = "This commit is large, so it is reviewed in $a{parts} parts. This is part $a{part} of $a{parts}.\n"
+              . "Review only the files in this part. The other parts are reviewed separately; do not report files as missing because they are not in this part.\n"
+              . (@all ? "All files changed in this commit:\n" . join("\n", map { "  $_" } @all) . "\n" : '')
+              . "\n";
+    }
     my $user = ($a{task} ? "Task the change was for:\n$a{task}\n\n" : '')
              . ($facts =~ /\S/ ? "Repository facts:\n$facts\n\n" : '')
+             . $part
              . "Diff:\n$diff";
     return ([ { role => 'system', content => $sys }, { role => 'user', content => $user } ], $cut);
+}
+
+# diff_chunks($diff) -> { chunks => [{ text, files }], files => [...],
+#                         not_reviewed => [...], partial => [...] }
+# Dec 16 2026 (Code Guard): the reviewer used to read only the first
+# max_diff_chars of a commit and silently drop the rest (a 176k-char commit had
+# a critical Python line at ~155k that no reviewer saw). Now the diff is split
+# per file into chunks of at most max_diff_chars, each reviewed separately.
+# A file bigger than one chunk is split at hunk boundaries with its header
+# repeated. Code files go first, docs/data last. At most max_review_chunks
+# chunks are sent (cost cap); files that do not fit are returned in
+# not_reviewed and reported - never dropped silently.
+my %LOW_PRI = map { $_ => 1 } qw(md txt json inc html htm css csv svg xml yml yaml lock log);
+sub diff_chunks {
+    my ($s, $diff) = @_;
+    my $cfg = $s->config;
+    my $max = $cfg->{max_diff_chars} || 60000;
+    my $cap = $cfg->{max_review_chunks} || 5;
+    $diff //= '';
+    my (@files, @pieces, %partial);
+    for my $sec (split /(?=^diff --git )/m, $diff) {
+        next unless $sec =~ /\S/;
+        my $file = $sec =~ m{^diff --git a/.*? b/(.+?)\s*$}m ? $1
+                 : $sec =~ m{^\+\+\+ b/(.+?)\s*$}m    ? $1
+                 : '(diff text)';
+        push @files, $file;
+        my ($ext) = $file =~ /\.(\w+)$/;
+        my $pri = ($ext && $LOW_PRI{ lc $ext }) ? 1 : 0;
+        if (length($sec) <= $max) { push @pieces, { file => $file, text => $sec, pri => $pri }; next }
+        my ($head, @hunks) = split /(?=^@@ )/m, $sec;
+        $head = substr($head, 0, 2000) if length($head) > 2000;
+        unless (@hunks) {   # one huge blob of text with no hunks
+            push @pieces, { file => $file, pri => $pri,
+                            text => substr($sec, 0, $max - 60) . "\n... [file cut at $max chars]\n" };
+            $partial{$file} = 1;
+            next;
+        }
+        my $cur = $head;
+        for my $h (@hunks) {
+            if (length($cur) + length($h) > $max && $cur ne $head) {
+                push @pieces, { file => $file, text => $cur, pri => $pri };
+                $cur = $head;
+            }
+            if (length($head) + length($h) > $max) {
+                $h = substr($h, 0, $max - length($head) - 80) . "\n... [hunk cut: longer than $max chars]\n";
+                $partial{$file} = 1;
+            }
+            $cur .= $h;
+        }
+        push @pieces, { file => $file, text => $cur, pri => $pri } if $cur ne $head;
+    }
+    my $n = 0;
+    @pieces = map { $_->[1] } sort { $a->[1]{pri} <=> $b->[1]{pri} || $a->[0] <=> $b->[0] }
+              map { [ $n++, $_ ] } @pieces;
+    my (@chunks, $cur);
+    for my $p (@pieces) {
+        if (!$cur || length($cur->{text}) + length($p->{text}) > $max) {
+            push @chunks, ($cur = { text => '', files => [] });
+        }
+        $cur->{text} .= $p->{text};
+        push @{ $cur->{files} }, $p->{file} unless grep { $_ eq $p->{file} } @{ $cur->{files} };
+    }
+    my @dropped = @chunks > $cap ? splice(@chunks, $cap) : ();
+    my %kept = map { $_ => 1 } map { @{ $_->{files} } } @chunks;
+    my (%seen, @not);
+    for my $f (map { @{ $_->{files} } } @dropped) {
+        next if $seen{$f}++;
+        if ($kept{$f}) { $partial{$f} = 1 } else { push @not, $f }
+    }
+    return { chunks => \@chunks, files => \@files, not_reviewed => \@not,
+             partial => [ grep { $partial{$_} } @files ], max => $max, cap => $cap };
 }
 
 sub parse_reply {

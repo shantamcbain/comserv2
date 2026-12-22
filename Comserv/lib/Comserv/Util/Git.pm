@@ -1302,7 +1302,10 @@ sub commit {
     my $guard = $self->secret_guard($c);
     return { success => 0, exit_code => 1, output => $guard->{output} // q{},
              hits => $guard->{hits} || [],
-             error => "Commit refused by secret guard (possible key/secret staged). "
+             error => (($guard->{output} // '') =~ /py-security refused/
+                       ? "Commit refused by the code security check: new critical shell/code injection in a staged Python file (not a secret). "
+                         . "Fix the CODE-BLOCKED line(s) below and retry. "
+                       : "Commit refused by secret guard (possible key/secret staged). ")
                     . "Unstage the flagged file(s) and retry. "
                     . "Only the primary DB key belongs in the env; other keys belong in the database.\n"
                     . ($guard->{remediation} || $guard->{output} // q{}) }
