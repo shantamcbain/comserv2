@@ -584,14 +584,14 @@ sub process {
     }
     if ($et_hit && $et_hit->{handled}) {
         push @thinking, 'Handled by editor tools (no LLM)';
-        return {
+        return $self->_persist_early_return($c, \%args, {
             success             => 1,
             response            => $et_hit->{response} // '',
             model               => $et_hit->{model} // '(editor-tools)',
             provider            => $et_hit->{provider} // 'ai2-editor-tools',
             editor_tool_action  => $et_hit->{editor_tool_action},
             thinking            => \@thinking,
-        };
+        });
     }
 
     # HelpDesk-ticket AGENT first — must beat TodoCreate when the prompt
@@ -616,14 +616,14 @@ sub process {
         $self->logging->log_with_details($c, 'info', __FILE__, __LINE__, 'process',
             'HelpDesk-ticket agent handled chat (no LLM)');
         push @thinking, 'Handled by HelpDesk-ticket agent (no LLM)';
-        return {
+        return $self->_persist_early_return($c, \%args, {
             success       => 1,
             response      => $hd_hit->{response} // '',
             model         => $hd_hit->{model} // '(helpdesk-ticket-create)',
             provider      => $hd_hit->{provider} // 'ai2-helpdesk',
             ticket_action => $hd_hit->{ticket_action},
             thinking      => \@thinking,
-        };
+        });
     }
 
     # Todo-create AGENT (in-chat job). Deterministic — does NOT use the
@@ -646,14 +646,14 @@ sub process {
             $self->logging->log_with_details($c, 'info', __FILE__, __LINE__, 'process',
                 'Todo-create agent handled chat (no LLM)');
             push @thinking, 'Handled by Todo-create agent (no LLM)';
-            return {
+            return $self->_persist_early_return($c, \%args, {
                 success     => 1,
                 response    => $todo_hit->{response} // '',
                 model       => $todo_hit->{model} // '(todo-create)',
                 provider    => $todo_hit->{provider} // 'ai2-todo',
                 todo_action => $todo_hit->{todo_action},
                 thinking    => \@thinking,
-            };
+            });
         }
     }
 
@@ -672,14 +672,14 @@ sub process {
         $self->logging->log_with_details($c, 'info', __FILE__, __LINE__, 'process',
             'Invoice-create agent handled chat (no LLM)');
         push @thinking, 'Handled by Invoice-create agent (no LLM)';
-        return {
+        return $self->_persist_early_return($c, \%args, {
             success        => 1,
             response       => $inv_hit->{response} // '',
             model          => $inv_hit->{model} // '(invoice-create)',
             provider       => $inv_hit->{provider} // 'ai2-invoice',
             invoice_action => $inv_hit->{invoice_action},
             thinking       => \@thinking,
-        };
+        });
     }
 
     # Consignment AGENT. Shanta's consignment model is fixed (partner sells,
@@ -700,14 +700,14 @@ sub process {
         $self->logging->log_with_details($c, 'info', __FILE__, __LINE__, 'process',
             'Consignment agent handled chat (no LLM)');
         push @thinking, 'Handled by Consignment agent (no LLM)';
-        return {
+        return $self->_persist_early_return($c, \%args, {
             success            => 1,
             response           => $cons_hit->{response} // '',
             model              => $cons_hit->{model} // '(consignment)',
             provider           => $cons_hit->{provider} // 'ai2-consignment',
             consignment_action => $cons_hit->{consignment_action},
             thinking           => \@thinking,
-        };
+        });
     }
 
     # Code-read AGENT. Hy3 invents "I have no filesystem access" — do not
@@ -730,14 +730,14 @@ sub process {
         push @thinking, 'Handled by Code-read agent (no LLM)';
         push @thinking, 'files_read=' . join(', ', @{ $read_hit->{files_read} || [] })
             if $read_hit->{files_read} && @{ $read_hit->{files_read} };
-        return {
+        return $self->_persist_early_return($c, \%args, {
             success    => 1,
             response   => $read_hit->{response} // '',
             model      => $read_hit->{model} // '(code-read)',
             provider   => $read_hit->{provider} // 'ai2-coderead',
             files_read => $read_hit->{files_read} || [],
             thinking   => \@thinking,
-        };
+        });
     }
 
     my $username  = $c->session->{username}  || 'Guest';
@@ -947,8 +947,8 @@ sub process {
         ? eval { $grounding->prepare_turn($c, prompt => $prompt, args => \%args, thinking => \@thinking) }
         : undef;
     if ($gturn && $gturn->{enforce}) {
-        return $grounding->miss_reply($c, $gturn, args => \%args,
-            duration_ms => _aimps_elapsed_ms($t0), thinking => \@thinking) if $gturn->{miss};
+        return $self->_persist_early_return($c, \%args, $grounding->miss_reply($c, $gturn, args => \%args,
+            duration_ms => _aimps_elapsed_ms($t0), thinking => \@thinking)) if $gturn->{miss};
         $messages = $gturn->{messages} if $gturn->{messages};
         @herb_citations = ();       # grounded turn replaces the payload: no unlabelled herb context/citations
         $args{_auto_enrich_done} = 1;
@@ -1086,7 +1086,7 @@ sub process {
 
     if ($resp && $resp->{refused}) {
         push @thinking, 'Local harm refusal; not sent to a provider';
-        return {
+        return $self->_persist_early_return($c, \%args, {
             success  => $resp->{success} ? 1 : 0,
             refused  => 1,
             response => $resp->{response} // '',
@@ -1094,7 +1094,7 @@ sub process {
             provider => 'local-refusal',
             model    => 'harm-refusal',
             thinking => \@thinking,
-        };
+        });
     }
 
     unless ($resp && $resp->{success}) {
@@ -1123,7 +1123,13 @@ sub process {
         my $public = eval { $c->model('AI2::Router')->_user_facing_error($resp->{error}) }
                   || 'The AI provider did not complete this turn. Try again or pick another model.';
         push @thinking, 'Provider failed: ' . ($resp->{error} // $public);
-        return { success => 0, error => $public, thinking => \@thinking };
+        return $self->_persist_early_return($c, \%args, {
+            success  => 0,
+            error    => $public,
+            model    => $use_model // '',
+            provider => $provider_name // '',
+            thinking => \@thinking,
+        });
     }
 
     push @thinking, 'Provider responded'
@@ -1920,6 +1926,38 @@ sub user_prompt_record {
         files => \@files,
         full  => $full,
     };
+}
+
+# Todo #2744: persist early returns inside Chat::process() so no handled turn
+# (EditorTools, HelpDesk, Todo, Invoice, Consignment, CodeRead, Grounding miss,
+# provider refusal/error) vanishes before the normal end-of-process persist.
+sub _persist_early_return {
+    my ($self, $c, $args, $res) = @_;
+    return $res unless ref($res) eq 'HASH';
+    my $reply = (defined $res->{response} && length $res->{response})
+        ? "$res->{response}"
+        : (defined $res->{error} && length $res->{error} ? "[Error] $res->{error}" : '');
+    my $saved = $self->persist_exchange($c,
+        prompt             => $args->{prompt} // '',
+        response           => $reply,
+        conversation_id    => $res->{conversation_id} // $args->{conversation_id},
+        agent_id           => $args->{agent_id},
+        model              => $res->{model} // $args->{model} // '',
+        provider           => $res->{provider} // '',
+        phase              => $args->{phase},
+        page_path          => $args->{page_path},
+        project_id         => $args->{project_id},
+        task_id            => $args->{task_id},
+        audio_file_id      => $args->{audio_file_id},
+        transcript_file_id => $args->{transcript_file_id},
+        thinking           => $res->{thinking} || [],
+    );
+    if ($saved && ref($saved) eq 'HASH') {
+        $res->{conversation_id} = $saved->{conversation_id} if $saved->{conversation_id};
+        $res->{title}           = $saved->{title}           if defined $saved->{title} && !defined $res->{title};
+        $res->{created_at}      = $saved->{created_at}      if $saved->{created_at} && !$res->{created_at};
+    }
+    return $res;
 }
 
 # Write one exchange: the user prompt and the reply that was returned.
