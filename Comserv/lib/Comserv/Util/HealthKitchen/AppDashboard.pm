@@ -71,6 +71,14 @@ sub _slot {
         started   => _s( $s->{started} ),
         duration  => defined $s->{duration} && $s->{duration} ne '' ? $s->{duration} + 0 : undef,
         recipes   => \@recipes,
+        # What the card can do right now, so every client renders the same controls
+        # instead of hard-coding the rules.
+        actions   => {
+            start       => ( $s->{done} || $s->{started} ) ? 0 : 1,
+            stop        => ( $s->{started} && !$s->{done} ) ? 1 : 0,
+            done        => $s->{done} ? 0 : 1,
+            can_consume => ( @recipes ? 1 : 0 ),
+        },
     };
 }
 
@@ -160,6 +168,19 @@ sub apply {
     my $act = $p->{hk_action} // '';
     if ( $act eq 'slot' ) {
         require Comserv::Util::HealthKitchen::MealLog;
+        # Done uses the one writer so the consumption row and the stock deduction land
+        # together; start/stop only touch the timer.
+        if ( lc( $p->{verb} // '' ) eq 'done' ) {
+            return Comserv::Util::HealthKitchen::MealLog->log_meal( $c, {
+                slot      => $p->{slot},
+                consume   => ( defined $p->{consume} ? $p->{consume} : 1 ),
+                recipe_id => $p->{recipe_id},
+                batches   => $p->{batches},
+                food_name => $p->{food_name},
+                location  => $p->{location},
+                sitename  => $p->{sitename},
+            } );
+        }
         return Comserv::Util::HealthKitchen::MealLog->slot_action(
             $c, $p->{verb}, $p->{slot}, { recipe_id => $p->{recipe_id}, sitename => $p->{sitename} } );
     }
