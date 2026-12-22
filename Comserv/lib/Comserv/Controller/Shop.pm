@@ -3,6 +3,7 @@ use Moose;
 use namespace::autoclean;
 use Comserv::Util::Logging;
 use Comserv::Util::AppTime;
+use Comserv::Util::AuthGuard;
 use JSON qw(decode_json encode_json);
 
 has 'logging' => (
@@ -21,15 +22,8 @@ sub _sitename {
 
 sub _is_admin {
     my ($self, $c) = @_;
-    my $roles = $c->session->{roles} // [];
-    my $is_admin = 0;
-    if (ref($roles) eq 'ARRAY') {
-        $is_admin = grep { lc($_) eq 'admin' } @$roles;
-    } elsif (!ref($roles) && $roles) {
-        $is_admin = ($roles =~ /\badmin\b/i) ? 1 : 0;
-    }
-    $is_admin ||= 1 if ($c->session->{username} // '') eq 'Shanta';
-    return $is_admin;
+    # Behaviour preserved exactly: 'admin' role or hardcoded Shanta owner login.
+    return Comserv::Util::AuthGuard::is_admin($c, owner => 1);
 }
 
 sub _ecommerce_enabled {

@@ -82,19 +82,19 @@
 
 [% IF error_msg %]
 <div class="printing-3d-notice">
-    <strong>Notice:</strong> [% error_msg %]
+    <strong>Notice:</strong> [% error_msg | html %]
 </div>
 [% END %]
 
 [% IF c.flash.success_msg %]
 <div style="background:var(--success-color,#d4edda);border:1px solid var(--border-color);border-radius:6px;padding:1em 1.2em;margin-bottom:1em;color:var(--text-color);">
-    [% c.flash.success_msg %]
+    [% c.flash.success_msg | html %]
 </div>
 [% END %]
 
 <div class="printing-3d-hero">
     <h1><i class="icon-3d"></i> 3D Printing</h1>
-    <p>An add-on service for <strong>[% sitename || SiteName %]</strong> — browse models, order prints, and manage your printer farm.</p>
+    <p>An add-on service for <strong>[% sitename || SiteName | html %]</strong> — browse models, order prints, and manage your printer farm.</p>
 </div>
 
 [% IF module_enabled %]
@@ -151,7 +151,7 @@
 [% ELSE %]
 
 <div class="printing-3d-notice">
-    <strong>3D Printing</strong> is not yet enabled for <strong>[% sitename || SiteName %]</strong>.
+    <strong>3D Printing</strong> is not yet enabled for <strong>[% sitename || SiteName | html %]</strong>.
     [% IF c.session.roles.grep('admin').size %]
     <br>As a site admin, you can enable it under <a href="/admin">Admin</a> &rsaquo; Site Modules.
     [% ELSE %]

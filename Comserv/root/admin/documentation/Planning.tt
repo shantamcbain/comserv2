@@ -378,8 +378,8 @@ last_updated = '2026/02/08'
                                         [% FOREACH todo IN k8s_todos.all %]
                                             <li style="margin: 5px 0; padding: 5px; border-left: 2px solid #FF9800; background: var(--bg-secondary, #f9f9f9);">
                                                 [% IF todo.status == 'In-Process' %]⏳[% ELSIF todo.status == 'Completed' %]✅[% ELSE %]📌[% END %]
-                                                [% todo.subject %]
-                                                <br><small style="color: var(--text-muted-color, #666);">Status: [% todo.status %] | Due: [% todo.due_date %]</small>
+                                                [% todo.subject | html %]
+                                                <br><small style="color: var(--text-muted-color, #666);">Status: [% todo.status | html %] | Due: [% todo.due_date | html %]</small>
                                             </li>
                                         [% END %]
                                     </ul>

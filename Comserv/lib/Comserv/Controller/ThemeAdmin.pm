@@ -427,9 +427,14 @@ sub edit_theme_css :Path('edit_theme_css') :Args(1) {
     $self->log_with_details($c, 'info', __FILE__, __LINE__, 'edit_theme_css',
         "***** ENTERED THEMEADMIN EDIT_THEME_CSS METHOD FOR $theme_name *****");
 
-    unless ($c->user_exists && grep { $_ eq 'admin' } @{$c->session->{roles}}) {
+    # Root::auto does not gate /themeadmin. A failed check must return before any read or write.
+    my $roles = $c->session->{roles};
+    if (!$c->user_exists || !defined $roles || ref $roles ne 'ARRAY' || !grep { $_ eq 'admin' } @$roles) {
         $self->log_with_details($c, 'warn', __FILE__, __LINE__, 'edit_theme_css',
-            "Unauthorized access attempt by user: " . ($c->session->{username} || 'Guest') . ", proceeding anyway for debugging");
+            "Unauthorized access attempt by user: " . ($c->session->{username} || 'Guest'));
+        $c->flash->{error} = 'You do not have permission to edit theme CSS. Required role: admin.';
+        $c->response->redirect($c->uri_for('/'));
+        return;
     }
 
     my $theme_dir = $c->model('ThemeConfig')->get_theme_css_directory($c);
@@ -443,6 +448,8 @@ sub edit_theme_css :Path('edit_theme_css') :Args(1) {
                 "CSS file updated successfully for theme: $theme_name");
             $c->flash->{success} = 'CSS file updated successfully';
         } catch {
+            $self->log_with_details($c, 'error', __FILE__, __LINE__, 'edit_theme_css',
+                "Error saving CSS: $_");
             $c->flash->{error} = "Error saving CSS: $_";
         };
     }
@@ -478,13 +485,13 @@ sub wysiwyg_editor :Path('wysiwyg_editor') :Args(1) {
         "***** ENTERED THEMEADMIN WYSIWYG_EDITOR METHOD FOR $theme_name *****");
 
     # Check if the user is logged in and has admin role
-    unless ($c->user_exists && grep { $_ eq 'admin' } @{$c->session->{roles}}) {
-        $self->log_with_details($c, 'warn', __FILE__, __LINE__, 'wysiwyg_editor', 
-            "Unauthorized access attempt by user: " . ($c->session->{username} || 'Guest') . ", proceeding anyway for debugging");
-        # Don't redirect, allow access for debugging
-        # $c->flash->{error} = "You must be an admin to use the WYSIWYG editor";
-        # $c->response->redirect($c->uri_for('/'));
-        # return;
+    my $roles = $c->session->{roles};
+    if (!$c->user_exists || !defined $roles || ref $roles ne 'ARRAY' || !grep { $_ eq 'admin' } @$roles) {
+        $self->log_with_details($c, 'warn', __FILE__, __LINE__, 'wysiwyg_editor',
+            "Unauthorized access attempt by user: " . ($c->session->{username} || 'Guest'));
+        $c->flash->{error} = 'You do not have permission to use the WYSIWYG editor. Required role: admin.';
+        $c->response->redirect($c->uri_for('/'));
+        return;
     }
 
     my $theme = $c->model('ThemeConfig')->get_theme($c, $theme_name);

@@ -3,7 +3,7 @@ package Comserv::Util::NextcloudAdmin;
 use strict;
 use warnings;
 
-use JSON::MaybeXS qw(decode_json);
+use JSON::MaybeXS qw(decode_json encode_json);
 use LWP::UserAgent;
 use HTTP::Request::Common qw(GET POST PUT);
 use URI::Escape qw(uri_escape);
@@ -232,12 +232,241 @@ sub _safe_msg {
     return substr($msg, 0, 200);
 }
 
+# ── Deployment facts for VM 100 (cloud, 192.168.1.16) ──
+# Verified 2026-12-11 against /home/ubuntu/nextcloud/docker-compose.yml and /etc/fstab.
+# This page still runs no occ, no SSH and no docker: these are static facts about the
+# deployment, used to explain a failure and to say which command fixes it.
+my %DEPLOY = (
+    host        => '192.168.1.16',
+    compose_dir => '/home/ubuntu/nextcloud',
+    datadir     => '/mnt/ncdata',
+    nfs_source  => '192.168.1.175:/mnt/data/nextcloud',
+    image_tag   => 'nextcloud:stable-apache',
+    app_ctr     => 'nextcloud-app-1',
+    cron_ctr    => 'nextcloud-cron-1',
+);
+
+sub deploy_facts {
+    my $tag = $DEPLOY{image_tag};
+    # A tag without a version digit (stable-apache, latest, apache) moves under us:
+    # that is how 34.0.6 arrived with nothing recording it.
+    my $floating = ($tag =~ m{:[^/]*\d}) ? 0 : 1;
+    return { %DEPLOY, image_floating => $floating };
+}
+
+# ── Is there a newer release? ──
+# The update question for a Docker deployment is "what would docker compose pull install?",
+# so the source of truth is Docker Hub's tag list, not Nextcloud's in-app updater (which is
+# disabled on the official image anyway: the entrypoint runs occ upgrade when the image
+# major is newer than the installed one). The newest M.m.p-apache tag is the newest stable
+# release; the floating stable-apache tag is what this deployment actually pulls.
+my $HUB_REPO      = 'https://hub.docker.com/v2/repositories/library/nextcloud/tags';
+my $RELEASE_CACHE = '/tmp/comserv_nc_release.json';
+my $RELEASE_TTL   = 900;   # 15 min, so a page reload does not hammer Docker Hub
+
+sub _v_cmp {
+    my ($a, $b) = @_;
+    for my $i (0 .. 2) {
+        my $d = ($a->[$i] // 0) - ($b->[$i] // 0);
+        return $d <=> 0 if $d;
+    }
+    return 0;
+}
+
+sub latest_release {
+    my $cached;
+    if (-f $RELEASE_CACHE && time() - (stat _)[9] < $RELEASE_TTL) {
+        if (open(my $fh, '<', $RELEASE_CACHE)) {
+            local $/; my $raw = <$fh>; close $fh;
+            my $d = eval { decode_json($raw) } if defined $raw && length $raw;
+            return $d if $d && $d->{ok};
+        }
+    }
+
+    my $res = eval { _ua()->request(GET("$HUB_REPO?page_size=25&ordering=last_updated", Accept => 'application/json')) };
+    unless ($res && $res->is_success) {
+        # Worth naming the transport failure: "HTTP 501 Protocol scheme 'https' is not
+        # supported" means this perl has no Net::SSLeay, not that Docker Hub is down.
+        my $why = !$res            ? ($@ || 'no response')
+                : $res->code == 403 ? 'HTTP 403 (registry or proxy refused this host)'
+                :                     'HTTP ' . $res->code . ' ' . $res->message;
+        return { ok => 0, error => "Docker Hub tag list request failed: $why" };
+    }
+
+    my $out = _parse_hub_tags($res->decoded_content);
+    if ($out->{ok}) {
+        if (open(my $fh, '>', $RELEASE_CACHE)) { print $fh encode_json($out); close $fh }
+    }
+    return $out;
+}
+
+# Split out so the parser can be exercised against a saved Docker Hub payload without
+# a network round trip (the dev perl here has no Net::SSLeay, so https is unavailable).
+sub _parse_hub_tags {
+    my ($raw) = @_;
+    my $data = eval { decode_json($raw // '') };
+    return { ok => 0, error => 'Docker Hub returned a body this could not parse' } unless $data;
+
+    my ($best, $stable);
+    for my $t (@{ $data->{results} || [] }) {
+        my $name = $t->{name} // '';
+        if ($name =~ m{^(\d+)\.(\d+)\.(\d+)-apache$}) {
+            my @v = ($1, $2, $3);
+            $best = { v => \@v, version => "$1.$2.$3", tag => $name,
+                      updated => substr($t->{last_updated} // '', 0, 10) }
+                if !$best || _v_cmp(\@v, $best->{v}) > 0;
+        }
+        elsif ($name eq 'stable-apache') {
+            $stable = { tag => $name, updated => substr($t->{last_updated} // '', 0, 10) };
+        }
+    }
+
+    return $best
+        ? { ok => 1, %$best, stable => $stable }
+        : { ok => 0, error => 'No numbered -apache tag among the newest 25 Docker Hub tags' };
+}
+
+# Compared against the version status.php reported. state is one of
+# major / minor / patch / current / unknown.
+sub update_check {
+    my ($installed) = @_;
+    my $rel = latest_release();
+    my %out = (installed => ($installed // ''), state => 'unknown', latest => '',
+               latest_tag => '', updated => '', tag => $DEPLOY{image_tag}, error => '');
+    unless ($rel->{ok}) { $out{error} = $rel->{error}; return \%out }
+    @out{qw(latest latest_tag updated)} = @{$rel}{qw(version tag updated)};
+    $out{stable_updated} = $rel->{stable}{updated} // '';
+    if (($installed // '') =~ m{^(\d+)\.(\d+)\.(\d+)}) {
+        my @cur = ($1, $2, $3);
+        my $cmp = _v_cmp($rel->{v}, \@cur);
+        $out{state} = $cmp <= 0 ? 'current'
+            : ($rel->{v}[0] > $cur[0] ? 'major'
+            : ($rel->{v}[1] > $cur[1] ? 'minor' : 'patch'));
+        $out{installed_major} = $cur[0];
+        $out{latest_major}    = $rel->{v}[0];
+    }
+    return \%out;
+}
+
+# Fault classes for a non-2xx status.php. Nextcloud puts the real reason in the HTML
+# body; the old code threw it away and reported only "HTTP 503", which is a dead end.
+my %FAULT = (
+    data_dir_invalid => {
+        title => 'Data directory invalid',
+        cause => 'The configured data directory has no .ncdata marker, so Nextcloud refuses to serve it. '
+               . 'On VM 100 that directory is an NFS mount: when the mount is missing, Docker bind-mounts an '
+               . 'empty local folder in its place and this is exactly what you see.',
+        fix => [
+            "ssh ubuntu\@$DEPLOY{host} 'findmnt /mnt/ncdata'   # empty output = NFS not mounted",
+            "ssh ubuntu\@$DEPLOY{host} 'sudo systemctl restart mnt-ncdata.mount'",
+            "ssh ubuntu\@$DEPLOY{host} 'docker restart $DEPLOY{app_ctr} $DEPLOY{cron_ctr}'",
+            'Then reload this page. Do NOT create .ncdata in an empty directory: that hides the fault and points Nextcloud at nothing.',
+        ],
+    },
+    data_dir_not_writable => {
+        title => 'Data directory not writable',
+        cause => 'The web user (www-data, uid 33) cannot write to the data directory. Either the mount is missing '
+               . '(so the path is a root-owned local directory) or its ownership changed.',
+        fix => [
+            "ssh ubuntu\@$DEPLOY{host} 'findmnt /mnt/ncdata'",
+            "ssh ubuntu\@$DEPLOY{host} 'sudo systemctl restart mnt-ncdata.mount'",
+            "ssh ubuntu\@$DEPLOY{host} 'docker restart $DEPLOY{app_ctr} $DEPLOY{cron_ctr}'",
+            'Expected ownership on the export: 33:33, mode 770.',
+        ],
+    },
+    maintenance => {
+        title => 'Maintenance mode',
+        cause => 'Nextcloud is in maintenance mode: an upgrade was started and not finished, or it was enabled by hand.',
+        fix => [
+            "ssh ubuntu\@$DEPLOY{host} 'docker exec -u www-data $DEPLOY{app_ctr} php occ maintenance:mode --off'",
+            'If an upgrade was interrupted, run occ upgrade instead of switching maintenance off.',
+        ],
+    },
+    db_unreachable => {
+        title => 'Database unreachable',
+        cause => 'Nextcloud cannot reach MariaDB (nextcloud-db-1) on the cloud VM.',
+        fix => [
+            "ssh ubuntu\@$DEPLOY{host} 'docker ps --filter name=nextcloud-db-1'",
+            "ssh ubuntu\@$DEPLOY{host} 'docker logs --tail 50 nextcloud-db-1'",
+        ],
+    },
+    trusted_domain => {
+        title => 'Untrusted domain',
+        cause => 'The requested hostname is not in trusted_domains in config.php.',
+        fix => [ "Add the hostname to trusted_domains in $DEPLOY{compose_dir} config and restart $DEPLOY{app_ctr}." ],
+    },
+    unknown => {
+        title => 'Instance not answering',
+        cause => 'status.php returned an error whose body did not match a known fault, or no body at all '
+               . '(container down, Cloudflare tunnel down, or a proxy error page).',
+        fix => [
+            "ssh ubuntu\@$DEPLOY{host} 'docker ps --filter name=nextcloud-'",
+            "ssh ubuntu\@$DEPLOY{host} 'docker logs --tail 50 $DEPLOY{app_ctr}'",
+        ],
+    },
+);
+
+sub fault_detail {
+    my ($code) = @_;
+    my $d = $FAULT{$code} || $FAULT{unknown};
+    return { fault => ($FAULT{$code} ? $code : 'unknown'), %$d };
+}
+
+sub classify_status_body {
+    my ($body, $code) = @_;
+    my $text = defined $body ? $body : '';
+    my $version = ($text =~ m{/server/(\d+)/go\.php}) ? $1 : '';
+    my @found;
+    push @found, 'data_dir_invalid'      if $text =~ /data directory is invalid/i;
+    push @found, 'data_dir_not_writable' if $text =~ /not writable|write access to the root directory/i;
+    push @found, 'maintenance'           if $text =~ /maintenance mode/i;
+    push @found, 'db_unreachable'        if $text =~ /connect to the database|Error while trying to connect/i;
+    push @found, 'trusted_domain'        if $text =~ /not a trusted domain/i;
+    my $fault = $found[0] || 'unknown';
+    return { fault => $fault, also => [ @found[1 .. $#found] ], version => $version, http => $code || 0 };
+}
+
+# Probe the origin on the LAN first, then the public hostname. Cloudflare answers the
+# app's own requests for the public URL with 403 (proved from the prod container), and a
+# perl built without Net::SSLeay cannot speak https at all: either way the health check
+# would report "not answering" while the instance was perfectly healthy.
+my @STATUS_URLS = ('http://192.168.1.16:8080/status.php', "$BASE/status.php");
+
 sub _public_status {
-    my $res = _ua()->request(GET("$BASE/status.php", Accept => 'application/json'));
-    unless ($res->is_success) {
+    my ($res, $url_used);
+    for my $url (@STATUS_URLS) {
+        my $r = eval { _ua()->request(GET($url, Accept => 'application/json')) };
+        next unless $r;
+        ($res, $url_used) = ($r, $url);
+        last if $r->is_success;
+    }
+    unless ($res) {
         $logging->log_with_details(undef, 'error', __FILE__, __LINE__, '_public_status',
-            'Nextcloud status.php HTTP ' . ($res->code || 0));
-        return { ok => 0, error => 'status.php returned HTTP ' . ($res->code || 0) . '.' };
+            'Nextcloud status.php unreachable on every probe URL');
+        return { ok => 0, error => 'status.php unreachable', fault => 'unknown',
+                 title => fault_detail('unknown')->{title}, cause => fault_detail('unknown')->{cause},
+                 fix => fault_detail('unknown')->{fix}, http => 0, also => [],
+                 docs => 'https://docs.nextcloud.com/server/latest/admin_manual/' };
+    }
+    unless ($res->is_success) {
+        my $code = $res->code || 0;
+        my $body = $res->decoded_content || '';
+        my $cls  = classify_status_body($body, $code);
+        my $d    = fault_detail($cls->{fault});
+        $logging->log_with_details(undef, 'error', __FILE__, __LINE__, '_public_status',
+            "Nextcloud status.php HTTP $code fault=$d->{fault} probe=$url_used running=" . ($cls->{version} || '?'));
+        return {
+            ok      => 0,
+            error   => 'HTTP ' . $code . ' - ' . $d->{title},
+            fault   => $d->{fault},
+            title   => $d->{title},
+            cause   => $d->{cause},
+            fix     => $d->{fix},
+            docs    => 'https://docs.nextcloud.com/server/' . ($cls->{version} || 'latest') . '/admin_manual/',
+            version => $cls->{version} || '',
+            also    => $cls->{also},
+            http    => $code,
+        };
     }
     my $data = eval { decode_json($res->decoded_content) };
     if ($@ || ref $data ne 'HASH') {
@@ -342,6 +571,7 @@ sub snapshot {
         base_url            => $BASE,
         admin_user          => eval { admin_user() } || $DEFAULT_USER,
         credentials         => $state,
+        deploy              => deploy_facts(),
         status              => $status,
         users               => [],
         user_count          => 0,
@@ -505,6 +735,44 @@ sub set_quota {
     $logging->log_with_details(undef, 'info', __FILE__, __LINE__, 'set_quota',
         "Set Nextcloud quota for $id");
     return { ok => 1, id => $id };
+}
+
+
+# Authenticated CalDAV request for the admin user's own calendars only. The
+# app password never leaves this package: callers pass a path and get back
+# { code, headers, body }. Paths outside /remote.php/dav/calendars/<admin>/
+# are refused so this cannot become a general Nextcloud proxy.
+sub dav_request {
+    my ($method, $path, %opt) = @_;
+    $method = uc($method // '');
+    return { ok => 0, code => 0, error => 'Unsupported DAV method.' }
+        unless $method =~ /\A(?:PROPFIND|REPORT|GET|PUT|DELETE)\z/;
+    my $user = admin_user();
+    my $home = '/remote.php/dav/calendars/' . $user . '/';
+    return { ok => 0, code => 0, error => 'DAV path is outside the admin calendar home.' }
+        unless defined $path && index($path, $home) == 0 && $path !~ /\.\.|[\r\n]/;
+    my $password = _load_password();
+    return { ok => 0, code => 0, error => 'No Nextcloud app password is stored.' }
+        unless length $password;
+    require HTTP::Request;
+    my $req = HTTP::Request->new($method => $BASE . $path);
+    $req->header('Depth' => $opt{depth}) if defined $opt{depth};
+    $req->header('Content-Type' => $opt{content_type}) if defined $opt{content_type};
+    $req->header('If-Match' => $opt{if_match}) if defined $opt{if_match};
+    $req->header('If-None-Match' => $opt{if_none_match}) if defined $opt{if_none_match};
+    $req->content($opt{body}) if defined $opt{body};
+    $req->authorization_basic($user, $password);
+    my $res = _ua()->request($req);
+    my $code = $res->code || 0;
+    $logging->log_with_details(undef, 'info', __FILE__, __LINE__, 'dav_request',
+        "Nextcloud DAV $method HTTP $code");
+    return {
+        ok      => ($code >= 200 && $code < 300) ? 1 : 0,
+        code    => $code,
+        etag    => scalar($res->header('ETag')),
+        body    => scalar($res->decoded_content // ''),
+        error   => ($code == 401 || $code == 403) ? 'Nextcloud rejected the app password.' : '',
+    };
 }
 
 1;

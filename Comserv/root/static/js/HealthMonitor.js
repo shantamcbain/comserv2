@@ -136,6 +136,11 @@
                 // (ok → warning/critical, or warning → critical) to avoid spam
                 if (lastStatus !== data.status) {
                     fireNotification(data);
+
+                    // Amber dot + flashing title while the user is in another tab.
+                    if (window.ComservTabAttention) {
+                        window.ComservTabAttention.flag('System health ' + data.status);
+                    }
                 }
             } else {
                 removeBanner();

@@ -1,0 +1,33 @@
+[% META
+   title = "Mark a meal"
+   description = "Mark one Health Kitchen slot done"
+   roles = "user,admin"
+   TemplateType = "Application"
+   category = "HealthKitchen"
+   page_version = "0.01"
+   last_updated = "2026-12-15"
+%]
+[% PageVersion = 'healthkitchen/mark.tt,v 0.01 2026/12/15 hermes-agent Exp shanta - one slot from a calendar email' %]
+[% IF c.session.debug_mode == 1 %][% PageVersion %][% END %]
+
+<div class="app-container">
+    [% INCLUDE 'healthkitchen/_disclaimer.tt' %]
+    <div class="page-header">
+        <h1>[% hk_mark_label | html %]</h1>
+        <p class="doc-muted">[% hk_mark_date | html %][% IF hk_mark_when %] at [% hk_mark_when | html %][% END %][% IF hk_recipe_name %] &middot; [% hk_recipe_name | html %][% END %]</p>
+    </div>
+    [% IF c.flash.error_msg %]<div class="alert alert-danger">[% c.flash.error_msg | html %]</div>[% END %]
+    <p>Done logs this [% IF hk_recipe_name %]recipe[% ELSE %]slot[% END %] and, when "from my kitchen" is ticked, deducts the ingredients. Untick it for a restaurant or takeout.</p>
+    <div class="card mb-2"><div class="card-body p-2">
+        [% INCLUDE healthkitchen/_meal_card.tt
+             hk_key       = hk_key
+             hk_date      = hk_date
+             hk_today     = hk_today
+             hk_state     = hk_state
+             hk_started   = hk_started
+             hk_duration  = hk_duration
+             hk_recipe_id = hk_recipe_id
+        %]
+    </div></div>
+    <p><a href="[% c.uri_for('/healthkitchen') %]?date=[% hk_mark_date | html %]">Open Health Kitchen</a></p>
+</div>

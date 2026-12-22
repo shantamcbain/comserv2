@@ -2,6 +2,7 @@ package Comserv::Controller::User;
 use Moose;
 use namespace::autoclean;
 use Digest::SHA qw(sha256_hex);  # For hashing verification codes; passwords use PBKDF2
+use Crypt::URandom ();           # OS CSPRNG for CSRF tokens (never rand())
 use Comserv::Util::PasswordHash;
 use Comserv::Util::LoginThrottle;
 use Comserv::Util::ClientIP;
@@ -153,6 +154,16 @@ sub login :Local {
     $c->stash(template => 'user/login.tt');
     $c->forward($c->view('TT'));
 }
+# Join the app base and the return path with string concat.
+# uri_for() on a path that already contains "?" encodes it as %3F.
+sub login_redirect_target {
+    my ($self, $base, $redirect_path) = @_;
+    $base = '' unless defined $base;
+    $base =~ s{/\z}{};
+    $redirect_path = '/' unless defined $redirect_path && $redirect_path ne '';
+    return $base . $redirect_path;
+}
+
 # Return a safe same-site path (path + query) for post-login redirect, or ''.
 # Accepts "/path?q" or an absolute URL whose host matches this request's host.
 # Rejects external hosts, "//host", backslash/control-char tricks, and auth pages.
@@ -769,8 +780,13 @@ sub do_login :Local {
     # No need for a template here as this is an action, not a route
     # Normalize and redirect
     if ($redirect_path =~ /^\// && $redirect_path !~ /^https?:\/\//i) {
-        $c->res->redirect($c->uri_for($redirect_path));
-        $self->logging->log_with_details($c, 'info', __FILE__, __LINE__, 'do_login', "Using uri_for for redirect: " . $c->uri_for($redirect_path));
+        # uri_for() treats its argument as a path, so a "?" in a return path
+        # (e.g. /todo/details?record_id=N) became %3F and the target 404ed.
+        # Build the URL from the app base + the already sanitised local path
+        # (_safe_return_path guarantees a single leading "/", no "//").
+        my $login_target = $self->login_redirect_target($c->uri_for('/'), $redirect_path);
+        $c->res->redirect($login_target);
+        $self->logging->log_with_details($c, 'info', __FILE__, __LINE__, 'do_login', "Redirecting after login to: $login_target");
     } else {
         $c->res->redirect($redirect_path);
     }
@@ -1104,6 +1120,20 @@ sub settings :Local {
         return;
     }
 
+    # Dashboard cards (Dec 8 2026, todo #2991): sites/roles and the user's own
+    # Nextcloud link. Each block fails soft so the profile form always shows.
+    my @site_roles;
+    eval {
+        my $rs = $user->can('user_site_roles') ? $user->user_site_roles : undef;
+        while ($rs && (my $usr = $rs->next)) {
+            my $site = $usr->site_id ? $c->model('DBEncy')->resultset('Site')->find($usr->site_id) : undef;
+            push @site_roles, { sitename => ($site ? $site->name : 'site#' . ($usr->site_id // '?')), role_name => ($usr->role || 'Unknown') };
+        }
+        1;
+    } or $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__, 'settings', "Site roles not loaded: $@");
+    my $nc = eval { $c->controller('UserNextcloud')->dashboard_data($c, $user) };
+    $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__, 'settings', "Nextcloud card not loaded: $@") unless $nc;
+
     # Set template and stash data
     $c->stash(
         user => {
@@ -1112,7 +1142,11 @@ sub settings :Local {
             last_name => $user->last_name,
             email => $user->email,
             email_notifications => eval { $user->email_notifications } || 0,
+            roles => $c->session->{roles} || [],
         },
+        site_roles   => \@site_roles,
+        nextcloud    => $nc || { error => 'Nextcloud status could not be loaded.' },
+        account_csrf => eval { $c->controller('UserNextcloud')->csrf_token($c) } || '',
         template => 'user/settings.tt'
     );
 
@@ -1354,7 +1388,7 @@ sub do_create_account :Local {
         my $num2 = int(rand(8)) + 2;
         $c->session->{math_challenge_sum} = $num1 + $num2;
         
-        my $csrf_token = sha256_hex(time() . rand() . ($c->sessionid || ''));
+        my $csrf_token = sha256_hex(Crypt::URandom::urandom(32));
         $c->session->{csrf_token} = $csrf_token;
         
         $c->stash(
@@ -1603,6 +1637,36 @@ sub verify_email :Local {
             return;
         }
         
+        # Real attempt limit for the e-mailed code (CA-20261205-10). The session
+        # counter below only drives the admin alert; a dropped cookie resets it,
+        # so the durable cap lives in LoginThrottle (system_log, no schema change).
+        my $ip   = Comserv::Util::ClientIP->from_c($c);
+        my $acct = 'uid:' . $user_id;
+        my $thr  = eval { $self->_login_throttle($c) };
+        my $gate = ($thr && ref $thr) ? eval { $thr->check_login($ip, $acct) } : undef;
+
+        if ($thr && $gate && $gate->{action} eq 'block') {
+            my $retry_s   = defined $gate->{retry_after} ? $gate->{retry_after} : 0;
+            my $retry_min = int($retry_s / 60);
+            $retry_min++ if $retry_s % 60;
+            $retry_min = 1 if $retry_min < 1;
+
+            $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__, 'verify_email',
+                "verification blocked for user_id=$user_id ip=$ip reason="
+                . ($gate->{reason} // '')
+                . " retry=" . ($gate->{retry_after} // ''));
+
+            $c->stash(
+                error_msg  => 'Code entry is temporarily locked after too many wrong attempts. '
+                            . "Please try again in about $retry_min "
+                            . ($retry_min == 1 ? 'minute' : 'minutes')
+                            . '.',
+                code_failed => 1,
+                template   => 'user/VerifyEmail.tt',
+            );
+            return;
+        }
+
         my $verified = $self->user_verification->verify_code($user, $code);
         
         if ($verified) {
@@ -1623,10 +1687,14 @@ sub verify_email :Local {
 
             delete $c->session->{verification_code_display};
             delete $c->session->{verify_fail_count};
+            eval { $thr->record_success($ip, $acct) } if $thr;   # never break the page
             $c->response->redirect($c->uri_for('/user/complete_profile'));
         } else {
             my $fail_count = ($c->session->{verify_fail_count} || 0) + 1;
             $c->session->{verify_fail_count} = $fail_count;
+
+            # Durable failure count for the throttle (session counter above is display/alert only).
+            eval { $thr->record_failure($ip, $acct) } if $thr;
 
             $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__, 'verify_email',
                 "Invalid or expired verification code for user_id=$user_id fail_count=$fail_count ip=" . ($c->req->address || 'unknown'));
@@ -3495,7 +3563,7 @@ sub register :Local {
             "Stored return_to in session: $return_to");
     }
 
-    my $csrf_token = sha256_hex(time() . rand() . ($c->sessionid || ''));
+    my $csrf_token = sha256_hex(Crypt::URandom::urandom(32));
     $c->session->{csrf_token} = $csrf_token;
 
     my $num1 = int(rand(8)) + 2; # 2 to 9

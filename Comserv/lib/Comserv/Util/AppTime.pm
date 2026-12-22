@@ -338,6 +338,15 @@ sub today_ymd_for {
     return DateTime->now( time_zone => $tz )->ymd;
 }
 
+# A real calendar day in YYYY-MM-DD shape. 2026-02-31 passes the shape but is not
+# a day; it must never reach a query or a written row.
+sub is_ymd {
+    my ( $class, $ymd ) = @_;
+    return 0 unless defined $ymd && $ymd =~ /\A(\d{4})-(\d{2})-(\d{2})\z/;
+    _load_dt();
+    return eval { DateTime->new( year => $1, month => $2, day => $3 ); 1 } ? 1 : 0;
+}
+
 # ---- display ----------------------------------------------------------------
 
 # Format a stored UTC value for the viewer.

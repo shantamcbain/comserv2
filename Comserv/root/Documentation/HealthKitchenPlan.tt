@@ -4,13 +4,13 @@
    roles = "admin,developer"
    TemplateType = "Documentation"
    category = "plans"
-   page_version = "0.06"
-   last_updated = "2026-11-12"
+   page_version = "0.08"
+   last_updated = "2026-12-15"
    site_specific = "false"
    project_id = "296"
    project_code = "HEALTHKITCHEN"
 %]
-[% PageVersion = 'Documentation/HealthKitchenPlan.tt,v 0.06 2026/11/12 hermes-agent Exp shanta - a recipe is ingredients, steps, notes and a rating' %]
+[% PageVersion = 'Documentation/HealthKitchenPlan.tt,v 0.08 2026/12/15 hermes-agent Exp shanta - the calendar mail lands on the same one-slot card' %]
 [% IF c.session.debug_mode == 1 %]
     [% PageVersion %]
 [% END %]
@@ -38,6 +38,7 @@
                 <a href="#architecture" class="doc-navlink">Architecture</a>
                 <a href="#workstreams" class="doc-navlink">Workstreams</a>
                 <a href="#first-drink" class="doc-navlink">First drink</a>
+                <a href="#mailroute" class="doc-navlink">Mail → same card</a>
                 <a href="#schema" class="doc-navlink">Schema</a>
                 <a href="#safety" class="doc-navlink">Safety</a>
                 <a href="#chart" class="doc-navlink">Chart</a>
@@ -69,7 +70,8 @@
                 <ul class="doc-body">
                     <li><strong>Current.</strong> The day grid is embedded on <code class="doc-code">/healthkitchen</code>. It still shows generic names (Breakfast, plate). That is wrong. The card must name the actual main course. The owner chart exists as encrypted text. A practitioner grant does not.</li>
                     <li><strong>Blocked by.</strong> A meal instance is not its own row yet. Marking a recurring todo done would lock the template, not that day. Guest consumption and prep alarms wait on that instance. Schema-compare, not hand DDL.</li>
-                    <li><strong>Next.</strong> Show the named main course at its time. Click tunnels to the meal plan. Morning drink stays on every Health Kitchen page. Done writes a day-locked consumption row and deducts stock.</li>
+                    <li><strong>Done writes and deducts (2026-12-14).</strong> One card renders on My day and on <code class="doc-code">/healthkitchen</code> from the same partial. Done writes the day-locked consumption row <em>and</em> deducts the recipe in one transaction; the "from my kitchen" tick is on for home food and off for a restaurant meal (logged, stock untouched). Chat with AI takes typed or spoken "I had a coffee" / "I ate breakfast at Denny's" and calls the same writer, which is D11 made real. Tracked as <a href="[% c.uri_for('/todo/details') %]?record_id=3031" class="doc-link">todo #3031</a>.</li>
+                    <li><strong>Next.</strong> Show the named main course at its time. Click tunnels to the meal plan. Morning drink stays on every Health Kitchen page.</li>
                     <li><strong>Do not confuse.</strong>
                         <a href="[% c.uri_for('/project/details') %]?project_id=199" class="doc-link">#199 HEALTH-PLAN</a>
                         is server/application monitoring, not human health.</li>
@@ -342,6 +344,61 @@ ENCY editors still own herb/formula truth; AI only stages suggestions.</pre></di
                 <li>New page <code class="doc-code">/healthkitchen/recipe/&lt;id&gt;</code>: header block, ingredients grouped by section with every herb-linked ingredient pointing at <code class="doc-code">/ENCY/herb_detail/&lt;id&gt;</code>, numbered steps, notes, star rating, then the existing “Mark as made”. <code class="doc-code">recipes.tt</code> becomes a card index over it.</li>
             </ul>
             <p class="doc-body"><strong>GATE:</strong> a food recipe opens on its own page with grouped, ENCY-linked ingredients, numbered procedure steps, notes and a 1-5 star rating that aggregates across users; no part of the standard shape is left as an unparsed free-text blob.</p>
+
+            <h3 id="ws-mealcard" class="doc-h3">HK-MEALCARD — one card, one writer, chat/voice (done 2026-12-14)</h3>
+            <p class="doc-body"><strong>The rule.</strong> Stock movement is a property of the meal event, not a
+            second button. <code class="doc-code">MealLog::log_meal</code> is the only writer: it writes the
+            <code class="doc-code">hk_intake_log</code> row and, when <code class="doc-code">consume=1</code>,
+            calls <code class="doc-code">HealthKitchen::_consume_recipe_locked</code> inside a single
+            <code class="doc-code">txn_do</code>, so either both land or neither does. <code class="doc-code">consume=0</code>
+            is the restaurant / takeout case: logged, stock untouched. <code class="doc-code">consume_recipe</code>
+            kept its public signature and still wraps the same body in its own transaction, so "Made extra" and
+            the Android <code class="doc-code">recipe_make</code> action are unchanged.</p>
+            <p class="doc-body"><strong>One surface.</strong> <code class="doc-code">root/healthkitchen/_meal_card.tt</code>
+            plus <code class="doc-code">static/js/healthkitchen/meal-card.js</code> render and drive My day, the
+            Health Kitchen page and (through the <code class="doc-code">actions</code> array in the dashboard
+            payload) the Android app. <code class="doc-code">static/js/planning/my-day.js</code> is retired.
+            My day's only planning-side change is the <code class="doc-code">INCLUDE</code> line in
+            <code class="doc-code">MyDay.tt</code>.</p>
+            <p class="doc-body"><strong>Chat and voice.</strong> A meal statement is a write, not a question:
+            <code class="doc-code">ChatIntent::looks_like_meal_log</code> gates it and
+            <code class="doc-code">Model::AI2::HealthKitchen</code> resolves slot, out-of-home wording and food
+            name, then calls the same writer. Voice costs nothing extra because the transcript arrives as the
+            prompt. <strong>GATE:</strong> Done on either page and the spoken sentence produce the same intake
+            row and the same stock movement; a repeated Done or sentence does not deduct twice; a restaurant
+            meal logs with stock unchanged.</p>
+            <p class="doc-backtop"><a href="#toc">&#8593; Back to Top</a></p>
+        </div>
+    </div>
+
+    <div class="row">
+        <div class="col-100">
+            <h2 id="mailroute" class="doc-h2">6a. The calendar mail lands on the same card</h2>
+            <p class="doc-body"><strong>No detour through the todo (2026-12-15).</strong> A routine meal on the
+            Health Kitchen calendar used to carry <code class="doc-code">Open in Comserv: /todo/details?record_id=N</code>,
+            so ticking a coffee from the reminder mail opened a todo first. On the next CalDAV sync the event URL
+            becomes <code class="doc-code">/healthkitchen/mark/&lt;slot&gt;</code> when the todo's comments carry
+            <code class="doc-code">hk_day_slot:&lt;slot&gt;</code>, and <code class="doc-code">/healthkitchen</code>
+            otherwise. The description lists both, and the todo link is stripped
+            (<code class="doc-code">NextcloudCalDAV::add_meal_links</code>). Ordinary todos still open their todo
+            (<code class="doc-code">add_todo_link</code>). Live check on the real calendar: 9 Health Kitchen events
+            would update, the 6 personal todos are unchanged.</p>
+            <p class="doc-body"><strong>The one-slot page.</strong> <code class="doc-code">GET /healthkitchen/mark/&lt;slot&gt;</code>
+            (Controller::HealthKitchen::mark) renders a single <code class="doc-code">_meal_card.tt</code>: the same
+            buttons, the same POST to <code class="doc-code">/healthkitchen/slot_log</code>. The link carries no date
+            on purpose — a daily reminder must mean today, not the day the event was written; <code class="doc-code">?date=</code>
+            is accepted when a real day is passed. The mail link cannot write by itself (a mail client prefetches
+            GET); the login redirect uses the existing <code class="doc-code">destination</code> parameter, so signing
+            in returns to that slot. Verified as a logged-in session: the card shows the slot, today's date, Start and
+            Done, the kitchen tick on; Done wrote the row and left stock alone when the tick was removed.</p>
+            <p class="doc-body"><strong>One day per request.</strong> <code class="doc-code">SlotApi</code> now adopts
+            the posted <code class="doc-code">date</code> for the state read, the write and the JSON reply, so a card
+            showing another day reads and writes that day. Only real calendar days pass
+            (<code class="doc-code">AppTime::is_ymd</code> rejects 2026-02-31); anything else falls back to today.
+            Start and Stop are refused with 400 <code class="doc-code">bad_request</code> off today, because a timer
+            only exists today, and the card hides those buttons on another day. <strong>GATE:</strong> Done from My
+            day, the Health Kitchen page, the mark page and the API writes one row on the day shown and deducts stock
+            once.</p>
             <p class="doc-backtop"><a href="#toc">&#8593; Back to Top</a></p>
         </div>
     </div>

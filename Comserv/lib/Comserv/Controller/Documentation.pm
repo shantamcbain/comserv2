@@ -304,7 +304,7 @@ sub auto :Private {
 my $SCAN_STATE_REL_PATH = File::Spec->catfile('Documentation', 'config', 'scan_state.json');
 
 sub _fingerprint_fs {
-    my ($docs_root) = @_;
+    my ($self, $docs_root) = @_;
     my @entries;
     find(
         {

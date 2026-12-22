@@ -108,14 +108,32 @@
         box.scrollTop = box.scrollHeight;
     }
 
+    function textFromHtml(html) {
+        const doc = new DOMParser().parseFromString(String(html || ''), 'text/html');
+        return (doc.body && doc.body.textContent || '').trim();
+    }
+
     // Last AI message text (stripped of HTML) — used to prefill the "Add Todo" form.
     function lastAiText() {
         for (let i = chatLog.length - 1; i >= 0; i--) {
-            if (chatLog[i].who === 'AI') {
-                const tmp = document.createElement('div');
-                tmp.innerHTML = chatLog[i].html;
-                return (tmp.textContent || '').trim();
+            if (chatLog[i].who === 'AI') return textFromHtml(chatLog[i].html);
+        }
+        return '';
+    }
+
+    // The plan to implement. Skip a short "still checking" reply and use the
+    // real plan above it. Capped so the implement turn still has room for source.
+    function approvedPlanText() {
+        for (let i = chatLog.length - 1; i >= 0; i--) {
+            if (chatLog[i].who !== 'AI') continue;
+            const text = textFromHtml(chatLog[i].html);
+            if (!text) continue;
+            if (/^Plan verified\b/i.test(text)) continue;
+            if (text.length < 800 && !/##\s*Plan/.test(text)
+                && /\b(I am checking|I'm checking|I will check|I'll check|checking the existing)\b/i.test(text)) {
+                continue;
             }
+            return text.slice(0, 12000);
         }
         return '';
     }
@@ -283,6 +301,182 @@ function ensureThinkingStyles(doc) {
         refreshChatViews();
     }
 
+    // '' until the user picks. 'new' means the next send must not reuse the session chat.
+    var _editorChatChoice = '';
+    var _editorChatLoad = 0;
+
+    function stampedEditorChatId() {
+        const side = document.getElementById('ai-chat-sidebar');
+        const id = side && (side.dataset.conversationId || side.getAttribute('data-conversation-id'));
+        return id ? String(id) : '';
+    }
+
+    function pinnedEditorChatId() {
+        try {
+            if (window.sessionStorage) {
+                const pinned = sessionStorage.getItem('ai2editor_conversation_id');
+                if (pinned) return String(pinned);
+            }
+        } catch (e) { /* storage blocked */ }
+        return stampedEditorChatId();
+    }
+
+    function selectedEditorChatId() {
+        if (_editorChatChoice === 'new') return '';
+        const sel = document.getElementById('ai-editor-chat');
+        if (sel && sel.value) return String(sel.value);
+        if (_editorChatChoice) return String(_editorChatChoice);
+        return pinnedEditorChatId();
+    }
+
+    function rememberEditorChat(id) {
+        if (!id) return;
+        _editorChatChoice = String(id);
+        _lastConversationId = String(id);
+        const conv = editorConvFor(currentFilePath() || '');
+        conv.id = id;
+        try {
+            if (window.sessionStorage) {
+                sessionStorage.setItem('ai2editor_conversation_id', String(id));
+                sessionStorage.removeItem('ai2editor_cleared');
+            }
+        } catch (e) { /* storage blocked */ }
+        const sel = document.getElementById('ai-editor-chat');
+        if (sel && sel.value !== String(id)) sel.value = String(id);
+    }
+
+    function applyEditorMessages(id, msgs) {
+        rememberEditorChat(id);
+        _approvedPlan = '';
+        _approvedSpec = '';
+        let phase = '';
+        msgs.forEach(function (m) {
+            const who = m.role === 'user' ? 'You' : 'AI';
+            recordMessage(who, escapeHtml(m.content || '').replace(/\n/g, '<br>'));
+            if (m.role !== 'user') notePlanCandidate(m.content);
+            else noteSpecCandidate(m.content);
+            if (!m.metadata) return;
+            try {
+                const meta = typeof m.metadata === 'string' ? JSON.parse(m.metadata) : m.metadata;
+                if (meta && meta.phase) phase = String(meta.phase);
+            } catch (e) { /* metadata is optional */ }
+        });
+        if (phase) setEditorPhase(phase);
+        if (phase === 'implement') _planApproved = true;
+        setStatus('Chat #' + id + ' (' + msgs.length + ' messages)');
+        let lastAi = '';
+        for (let i = msgs.length - 1; i >= 0; i--) {
+            if (msgs[i] && msgs[i].role !== 'user') { lastAi = msgs[i].content || ''; break; }
+        }
+        if (lastAi && /<<<<<<< SEARCH/.test(lastAi)) {
+            const open = currentFilePath();
+            const planPaths = pathsFromAsk(_approvedPlan).filter(function (p) { return p !== open; });
+            const hunkPaths = pathsFromAsk(lastAi);
+            const onlyOpen = !!(open && hunkPaths.length && hunkPaths.every(function (p) { return p === open; }));
+            if (!(planPaths.length && onlyOpen)) {
+                queueSuggestionsFromReply(lastAi, { allowSuggest: true, usedModel: 'saved reply', target: {} });
+            }
+        }
+    }
+
+    function loadEditorConversation(id) {
+        if (!id) return;
+        const token = ++_editorChatLoad;
+        chatLog = [];
+        refreshChatViews();
+        rememberEditorChat(id);
+        fetch('/api/chat/messages/' + encodeURIComponent(id), { credentials: 'same-origin' })
+            .then(function (r) { return r.json(); })
+            .then(function (data) {
+                if (token !== _editorChatLoad) return;
+                const msgs = data && data.messages;
+                if (!msgs || !msgs.length) {
+                    setStatus('Chat #' + id + ' has no messages');
+                    return;
+                }
+                chatLog = [];
+                applyEditorMessages(id, msgs);
+            })
+            .catch(function () { /* leave the panel empty */ });
+    }
+
+    function fillEditorChatList() {
+        const sel = document.getElementById('ai-editor-chat');
+        if (!sel || typeof sel.appendChild !== 'function') return;
+        fetch('/ai/get_conversation_list', { credentials: 'same-origin' })
+            .then(function (r) { return r.json(); })
+            .then(function (data) {
+                const rows = (data && data.conversations) || [];
+                const current = selectedEditorChatId();
+                while (sel.firstChild) sel.removeChild(sel.firstChild);
+                const blank = document.createElement('option');
+                blank.value = '';
+                blank.textContent = 'New chat';
+                sel.appendChild(blank);
+                const seen = {};
+                rows.forEach(function (c) {
+                    if (!c || c.id == null) return;
+                    seen[String(c.id)] = 1;
+                    const opt = document.createElement('option');
+                    opt.value = String(c.id);
+                    const title = String(c.title || c.preview || 'Chat').replace(/\s+/g, ' ').slice(0, 72);
+                    opt.textContent = '#' + c.id + ' ' + title;
+                    sel.appendChild(opt);
+                });
+                if (current && !seen[current]) {
+                    const opt = document.createElement('option');
+                    opt.value = current;
+                    opt.textContent = '#' + current;
+                    sel.appendChild(opt);
+                }
+                if (current) sel.value = current;
+            })
+            .catch(function () { /* the picker stays on New chat */ });
+    }
+
+    function wireEditorChatSelect() {
+        const sel = document.getElementById('ai-editor-chat');
+        if (!sel || sel._wired) return;
+        sel._wired = true;
+        sel.addEventListener('change', function () {
+            if (!sel.value) {
+                _editorChatChoice = 'new';
+                _editorChatLoad += 1;
+                _lastConversationId = '';
+                const conv = editorConvFor(currentFilePath() || '');
+                conv.id = null;
+                chatLog = [];
+                refreshChatViews();
+                if (typeof clearSuggestion === 'function') clearSuggestion();
+                try {
+                    if (window.sessionStorage) {
+                        sessionStorage.removeItem('ai2editor_conversation_id');
+                        const stamped = stampedEditorChatId();
+                        if (stamped) sessionStorage.setItem('ai2editor_cleared', stamped);
+                    }
+                } catch (e) { /* storage blocked */ }
+                setStatus(_approvedPlan
+                    ? 'New chat. Failed turns dropped. The plan will be sent with the next message. The open page stays loaded and is not the file to edit.'
+                    : 'New chat');
+                return;
+            }
+            loadEditorConversation(sel.value);
+        });
+        fillEditorChatList();
+    }
+
+    // Hard refresh wipes the in-page log. Prefer the chat the user picked;
+    // the session id is only the fallback, and it moves to whichever chat was saved last.
+    function restoreEditorChat() {
+        if (chatLog.length) return;
+        const id = pinnedEditorChatId();
+        if (!id) return;
+        try {
+            if (window.sessionStorage && sessionStorage.getItem('ai2editor_cleared') === String(id)) return;
+        } catch (e) { /* storage blocked */ }
+        loadEditorConversation(id);
+    }
+
     // Build conversation history for the model — strips HTML to plain text
     // and returns [{role:'user'|'assistant', content}] for the last N exchanges.
     // This lets the AI editor maintain context across turns (like Hermes).
@@ -306,6 +500,48 @@ function ensureThinkingStyles(doc) {
             count++;
         }
         return history;
+    }
+
+    // The plan is the first long assistant reply that is a plan, not a hunk dump.
+    // Later sends keep that text. The last few turns are not a substitute for it.
+    function notePlanCandidate(text) {
+        if (_approvedPlan) return;
+        const t = String(text || '').trim();
+        if (t.length < 800) return;
+        if (/<<<<<<< SEARCH/.test(t)) return;
+        if (/^##\s+(?:Analyze|Plan)\b/m.test(t) || /\n##\s+(?:Analyze|Plan)\b/.test(t)) {
+            _approvedPlan = t.slice(0, 12000);
+        }
+    }
+
+    function noteSpecCandidate(text) {
+        if (_approvedSpec) return;
+        const t = String(text || '');
+        if (!pathsFromAsk(t).length) return;
+        _approvedSpec = t.slice(0, 12000);
+    }
+
+    function historyWithPlan(plan, recent) {
+        const tail = (recent || []).slice(-4).map(function (m) {
+            const c = String((m && m.content) || '');
+            return { role: m.role, content: c.length > 1200 ? c.slice(0, 1200) + ' …' : c };
+        });
+        const p = String(plan || '').trim();
+        if (!p) return tail;
+        const head = p.length > 12000 ? p.slice(0, 12000) : p;
+        return [{ role: 'assistant', content: head }].concat(tail.filter(function (m) {
+            return !(m.role === 'assistant' && head.indexOf(String(m.content || '').slice(0, 80)) === 0);
+        }));
+    }
+
+    function turnsWithoutFailedEdits(turns, openPath) {
+        const open = String(openPath || '');
+        return (turns || []).filter(function (m) {
+            const c = String((m && m.content) || '');
+            if (/This turn edits only|The previous reply was not applied|Reply with ONLY one hunk/i.test(c)) return false;
+            if (open && m.role === 'assistant' && c.indexOf(open) !== -1 && /<<<<<<< SEARCH/.test(c)) return false;
+            return true;
+        });
     }
 
     // Live thinking trail in chat (visible + kept for daily agent analysis).
@@ -844,9 +1080,38 @@ function ensureThinkingStyles(doc) {
         currentSuggestion = 0;
         renderSuggestions();
         revealSuggestionPane();
-        pendingSuggestions.forEach(function (s) {
-            probeSuggestionTarget(s).then(function () { if (pendingSuggestions.indexOf(s) !== -1) renderSuggestions(); });
+        const probes = pendingSuggestions.map(function (s) {
+            return probeSuggestionTarget(s).then(function () {
+                if (pendingSuggestions.indexOf(s) !== -1) renderSuggestions();
+            });
         });
+        Promise.all(probes).then(function () {
+            if (!pendingSuggestions.length) return;
+            renderSuggestions();
+            announcePendingDecisions();
+        });
+    }
+
+    function announcePendingDecisions() {
+        const byPath = {};
+        pendingSuggestions.forEach(function (s) {
+            byPath[s.path] = (byPath[s.path] || 0) + 1;
+        });
+        const where = Object.keys(byPath).map(function (p) { return byPath[p] + ' on ' + p; }).join(', ');
+        const dead = pendingSuggestions.filter(function (s) {
+            return s.kind === 'edit' && s.match && s.match.ok === false;
+        });
+        let msg;
+        if (dead.length === pendingSuggestions.length) {
+            msg = pendingSuggestions.length + ' edit(s) are shown (' + where
+                + '), but none match the file. Nothing was changed. Reject them.';
+        } else {
+            msg = pendingSuggestions.length + ' edit(s) need your decision (' + where
+                + '). Approve or Reject them in the diff pane on the right. Nothing is saved until you Approve.';
+            if (dead.length) msg += ' ' + dead.length + ' of them do not match and cannot be approved.';
+        }
+        recordMessage('AI', '<span style="color:#ffd27a;">[needs you]</span> ' + escapeHtml(msg));
+        setStatus(msg, dead.length === pendingSuggestions.length);
     }
 
     function removeSuggestion(s) {
@@ -913,6 +1178,31 @@ function ensureThinkingStyles(doc) {
         return out;
     }
 
+    // Drop the lines this client appends, and a "do not edit PATH" mention,
+    // so those paths are not treated as the work.
+    function pathsFromAsk(text) {
+        let body = String(text || '');
+        body = body.replace(/\n*This turn edits only[\s\S]*$/i, '');
+        body = body.replace(/\n*The previous reply was not applied[\s\S]*$/i, '');
+        body = body.replace(/\bdo not (?:edit|touch|change)\b[^\n]*/gi, ' ');
+        return promptNamedSourcePaths(body);
+    }
+
+    // The editor always opens the page it was launched from. That file stays
+    // in the editor. It is not the work when this prompt, or an earlier user
+    // message in the chat, names other source files.
+    function workPathsForPrompt(prompt, openPath, priorText) {
+        const open = String(openPath || '');
+        const asked = pathsFromAsk(prompt).filter(function (p) { return p !== open; });
+        if (asked.length) return asked;
+        if (pathsFromAsk(prompt).length) return [];
+        const fromPrior = pathsFromAsk(priorText).filter(function (p) { return p !== open; });
+        if (fromPrior.length) return fromPrior;
+        const fromSpec = pathsFromAsk(_approvedSpec).filter(function (p) { return p !== open; });
+        if (fromSpec.length) return fromSpec;
+        return pathsFromAsk(_approvedPlan).filter(function (p) { return p !== open; });
+    }
+
     // eval #31: attach the four AI2 sources only when the ask is about the
     // editor itself. Do not count /ai2/ that appears only in a how-to URL.
     function isAboutAiEditor(text, openPath) {
@@ -961,6 +1251,22 @@ function ensureThinkingStyles(doc) {
     // models, includes, date logic, action bars, etc.).
     async function inferRelatedPipelineFiles(openPath, promptHint = '') {
         const related = [];
+        // The prompt's named sources are the investigation set. Do not also
+        // pull the launch page's controller (the editor is often opened from
+        // an unrelated page, and that file then fills the prompt budget).
+        const hint = String(promptHint || '').replace(
+            /\bdo not (?:edit|touch|change)\s+(?:lib|root|script|t)\/[\w\/.-]+\.(?:pm|tt|js|pl|t)/gi, ' ');
+        const named = promptNamedSourcePaths(hint);
+        if (named.length) {
+            // The named files are the whole set. A path like Model/AI2/Router.pm
+            // used to look like "this ask is about the editor" and the four
+            // editor sources were added on top, which pushed the prompt over
+            // the size that grok-4.7 will answer.
+            named.forEach(function (p) {
+                if (related.indexOf(p) === -1) related.push(p);
+            });
+            return related;
+        }
         const ctx = getEditorContext();
         const primary = openPath || ctx.openFile || '';
         if (!primary && !ctx.currentPage) return related;
@@ -1027,10 +1333,13 @@ function ensureThinkingStyles(doc) {
                 // better: we already have the open file
             }
 
-            // Always consider core AI/editor files (prefer AI2 during refactor)
-            DEFAULT_APP_PATHS.forEach(f => {
-                if (!related.includes(f)) related.push(f);
-            });
+            // Core editor sources only when the ask is about the editor.
+            // The page the editor was opened from is not that ask.
+            if (isAboutAiEditor(promptHint, '')) {
+                DEFAULT_APP_PATHS.forEach(function (f) {
+                    if (!related.includes(f)) related.push(f);
+                });
+            }
         }
 
         // Dedup
@@ -1159,6 +1468,8 @@ function ensureThinkingStyles(doc) {
     let _escalatedThisSend = false;
     let _editorPhase = 'analyze'; // clarify | analyze | plan | implement
     let _planApproved = false;
+    let _approvedPlan = '';
+    let _approvedSpec = '';
     // Pending clarify session: original vague ask + gap questions awaiting answers.
     let _clarifySession = null; // { original, gaps, askedAt }
     // 2026-10-15: one conversation per open file. Server only knows history we
@@ -1316,7 +1627,29 @@ function ensureThinkingStyles(doc) {
             return true;
         }
         if ((t.match(/\[run,\s*cwd=/gi) || []).length >= 3) return true;
+        if ((phase === 'plan' || phase === 'implement') && t.length < 800
+            && !/##\s*Plan/.test(t) && !/SEARCH\/REPLACE/.test(t) && !/\[READ_FILE:/.test(t)
+            && /\b(I am checking|I'm checking|I will check|I'll check|checking the existing|Loading the|Loading those|I'll load|I will load|Let me start|Now I'll)\b/i.test(t)) {
+            return true;
+        }
+        // An implement reply that only narrates, or cites [FILE: path] lines, changes nothing.
+        // The applier accepts <<<<<<< SEARCH hunks, or a fence whose info line names a path.
+        if (phase === 'implement' && implementReplyIsUnusable(t)) return true;
         return false;
+    }
+
+    function implementReplyHasEdit(text) {
+        const t = String(text || '');
+        if (/<<<<<<< SEARCH/.test(t)) return true;
+        if (/```[^\n]{0,120}\b(?:lib|root|script|t)\//.test(t)) return true;
+        return false;
+    }
+
+    function implementReplyIsUnusable(text) {
+        const t = String(text || '').trim();
+        if (!t || implementReplyHasEdit(t)) return false;
+        if (/\[FILE:/.test(t)) return true;
+        return t.length >= 40;
     }
 
     function looksVague(prompt, filePath) {
@@ -1426,9 +1759,9 @@ function ensureThinkingStyles(doc) {
             lines.push('Current phase ANALYZE: respond with analysis only. Prefer evidence from loaded files'
                 + (navRelevant ? ' and Comserv patterns (features/modules/nav).' : ' (template, controller, settings).'));
         } else if (phase === 'plan') {
-            lines.push('Current phase PLAN: propose the plan; wait for user "approve plan" / Verify before code. Reference background pipeline from auto-loaded files.');
+            lines.push('Current phase PLAN: propose the full plan in this reply. Do not end by saying you are still checking the code. Wait for user "approve plan" / Verify before code. Reference background pipeline from auto-loaded files.');
         } else {
-            lines.push('Current phase IMPLEMENT: provide concrete code suggestion for Approve/Reject. For an EXISTING file give SEARCH/REPLACE hunks (only the changed lines, each labelled with the file path); whole files only for NEW or small files.');
+            lines.push('Current phase IMPLEMENT: the plan is already approved. Do not restate it and do not stop to say you are checking the code. Provide concrete code for Approve/Reject in this reply. For an EXISTING file give SEARCH/REPLACE hunks (only the changed lines, each labelled with the file path); whole files only for NEW or small files. A [FILE: path] block is a citation of existing lines and is discarded. An edit is applied only from a fenced block that contains <<<<<<< SEARCH / ======= / >>>>>>> REPLACE, or a fence info line that names the path (```perl lib/Foo.pm). Do not edit the open buffer unless the plan names that file.');
         }
         return lines.join('\n');
     }
@@ -1513,6 +1846,14 @@ function ensureThinkingStyles(doc) {
         const filePathEarly = currentFilePath();
 
         const conv = editorConvFor(filePathEarly);
+        const chosenChat = selectedEditorChatId();
+        if (_editorChatChoice === 'new') {
+            conv.id = null;
+            _lastConversationId = '';
+        } else if (chosenChat) {
+            conv.id = chosenChat;
+            _lastConversationId = chosenChat;
+        }
         if (!opts.retry && !conv.firstAsk && !_clarifySession) conv.firstAsk = String(prompt).trim();
 
         // Answer an open clarify session → fabricate analyze prompt (no extra clarify model $).
@@ -1566,24 +1907,26 @@ function ensureThinkingStyles(doc) {
             file: filePath || '(none)'
         });
 
+        const workPaths = workPathsForPrompt(prompt, filePath, chatLog.filter(function (e) {
+            return e && e.who === 'You';
+        }).map(function (e) {
+            return String(e.html || '').replace(/<[^>]+>/g, ' ');
+        }).join('\n'));
         loadCurrentFileContent().then(function (fileContent) {
             liveThink.addStep('Loaded editor buffer' + (fileContent && fileContent.length
                 ? ' (' + fileContent.length + ' chars)' : ' (empty)'));
             const wantEval = isEvaluatePrompt(prompt);
             let filesP = wantEval
                 ? loadFilesForEval(filePath, fileContent, prompt)
-                : Promise.resolve(fileContent && fileContent.length
+                : Promise.resolve((!workPaths.length && fileContent && fileContent.length)
                     ? [{ path: filePath, content: fileContent }] : []);
 
-            // NEW: Auto-load related pipeline files (controller etc.) early for .tt / page analysis.
-            // This gives the AI direct knowledge of the background pipeline (stash population,
-            // models, includes, date logic, etc.) before clarify/analyze/plan. Greatly improves
-            // self-direction and planning accuracy.
-            if (!wantEval && filePath) {
-                // Beefed up inference is async (tries resolve_route + error extraction)
+            // The launch page stays in the editor. It is not attached when the
+            // chat already names other source files.
+            if (!wantEval && (filePath || workPaths.length)) {
                 filesP = filesP.then(async function (baseFiles) {
-                    const promptForHint = prompt || '';
-                    const pipelinePaths = await inferRelatedPipelineFiles(filePath, promptForHint);
+                    const promptForHint = workPaths.length ? workPaths.join('\n') : (prompt || '');
+                    const pipelinePaths = await inferRelatedPipelineFiles(workPaths.length ? '' : filePath, promptForHint);
                     const extra = await Promise.all(pipelinePaths.map(function (rp) {
                         if (rp === filePath) return null;
                         return fetchLoadFile(rp);
@@ -1596,11 +1939,54 @@ function ensureThinkingStyles(doc) {
                             seen.add(ef.path);
                         }
                     });
+                    const named = promptNamedSourcePaths(promptForHint);
+                    if (named.length) {
+                        baseFiles = baseFiles.filter(function (f) {
+                            const p = f.path || '';
+                            if (named.indexOf(p) !== -1) return true;
+                            return !/\.tt$/i.test(p);
+                        });
+                        baseFiles.sort(function (a, b) {
+                            const ia = named.indexOf(a.path);
+                            const ib = named.indexOf(b.path);
+                            if (ia === -1 && ib === -1) return 0;
+                            if (ia === -1) return 1;
+                            if (ib === -1) return -1;
+                            return ia - ib;
+                        });
+                    }
                     return baseFiles;
                 });
             }
 
             return filesP.then(function (files) {
+                let ask = prompt;
+                if (phase === 'implement' && files.length > 1 && !opts.formatFix) {
+                    const named = workPaths.length ? workPaths : promptNamedSourcePaths(prompt);
+                    const keep = (named.length ? named[0] : files[0].path);
+                    const kept = files.filter(function (f) { return f.path === keep; });
+                    files = kept.length ? kept : files.slice(0, 1);
+                }
+                if (opts.formatFix) {
+                    const named = workPaths.length ? workPaths : promptNamedSourcePaths(prompt);
+                    const keep = named.length ? named[0] : '';
+                    if (keep) {
+                        files = files.filter(function (f) { return f.path === keep; });
+                    } else if (files.length > 1) {
+                        files = files.slice(0, 1);
+                    }
+                    const one = keep || (files[0] && files[0].path) || 'the file';
+                    ask += '\n\nThe previous reply was not applied. It had no SEARCH hunk. '
+                        + 'Reply with ONLY one hunk for ' + one + ' and no other file. '
+                        + 'Do not narrate. A [FILE: path] block is not an edit.\n\n'
+                        + '```perl ' + one + '\n'
+                        + '<<<<<<< SEARCH\nexact current lines\n=======\nnew lines\n>>>>>>> REPLACE\n```';
+                }
+                if (filePath && workPaths.length && workPaths.indexOf(filePath) === -1) {
+                    ask += '\n\nThe editor is open on ' + filePath
+                        + '. That loaded page stays as-is. Do not edit it. This turn edits '
+                        + workPaths[0] + '.';
+                }
                 const blob = filesToPromptBlob(files);
                 const contract = phaseContract(phase, agentId, prompt) + todoStartReminder();
                 const ctx = getEditorContext();
@@ -1611,15 +1997,15 @@ function ensureThinkingStyles(doc) {
                         ' (may differ when fixing errors from another surface; error details usually in prompt)';
                 }
                 const fullPrompt = blob
-                    ? (contract + contextNote + '\n\n' + prompt + '\n\n---\nThese files were loaded live from this app via GET /ai2/load_file (including auto pipeline controllers). They ARE in this message. Never say you cannot see them or ask the user to paste.\n\n' + blob)
-                    : (contract + contextNote + '\n\n' + prompt);
+                    ? (contract + contextNote + '\n\n' + ask + '\n\n---\nThese files were loaded live from this app via GET /ai2/load_file (including auto pipeline controllers). They ARE in this message. Never say you cannot see them or ask the user to paste.\n\n' + blob)
+                    : (contract + contextNote + '\n\n' + ask);
                 if (files.length) {
                     liveThink.addStep('Attached files: ' + files.map(function (f) { return f.path; }).join(', '));
                     if (target.status) target.status('Loaded ' + files.map(function (f) { return f.path; }).join(', '));
                 }
                 liveThink.addStep('Calling /ai2/chat (waiting on provider)…');
                 if (target.status) target.status('Asking AI…');
-                const history = buildConversationHistory(8);
+                const history = historyWithPlan(_approvedPlan, turnsWithoutFailedEdits(buildConversationHistory(8), filePath).slice(-4));
 
                 return fetch('/ai2/chat', {
                     method: 'POST',
@@ -1631,10 +2017,10 @@ function ensureThinkingStyles(doc) {
                         user_picked: _userPickedModel ? 1 : 0,
                         agent_id: agentId,
                         phase: phase,
-                        page_path: filePath || (files[0] && files[0].path) || '',
-                        page_title: filePath ? filePath.split('/').pop() : '',
-                        page_content: (files[0] && files[0].content) || fileContent || '',
-                        history: (conv.history && conv.history.length) ? conv.history.slice(-6) : history,
+                        page_path: (workPaths.length && files[0] && files[0].path) || filePath || (files[0] && files[0].path) || '',
+                        page_title: ((workPaths.length && files[0] && files[0].path) || filePath || '').split('/').pop(),
+                        page_content: (files[0] && files[0].content) || (workPaths.length ? '' : fileContent) || '',
+                        history: history,
                         ...((conv.id || _lastConversationId) ? { conversation_id: conv.id || _lastConversationId } : {})
                     })
                 });
@@ -1644,7 +2030,11 @@ function ensureThinkingStyles(doc) {
               if (sendBtn) { sendBtn.disabled = false; sendBtn.textContent = 'Send'; }
               // Remember conversation_id for next turn
               if (data && data.conversation_id) {
-                  _lastConversationId = String(data.conversation_id);
+                  if (_editorChatChoice && _editorChatChoice !== 'new') {
+                      rememberEditorChat(_editorChatChoice);
+                  } else {
+                      rememberEditorChat(data.conversation_id);
+                  }
               }
               if (!data || data.success === 0 || data.error) {
                   const err = (data && data.error) ? data.error : 'No response';
@@ -1673,6 +2063,13 @@ function ensureThinkingStyles(doc) {
               const display = extracted.cleanText || resp;
               // Prefix the reply with the model actually used, for transparency.
               if (looksLikeJunkAnalyzeReply(display, phase) && !opts.retry) {
+                  if (phase === 'implement' && implementReplyIsUnusable(display)) {
+                      liveThink.finalize(false, ['Implement reply had no SEARCH hunk; asking again for one file']);
+                      recordMessage('AI', '<span style="color:#f88;font-size:0.85em;">[not applied]</span> '
+                          + 'That reply had no SEARCH hunk, so nothing was changed. Asking again for one file.');
+                      sendPrompt(prompt, target, { retry: true, formatFix: true });
+                      return;
+                  }
                   // 2026-10-15: retry once on the next model in the chain before giving up.
                   const nextModel = /gemma-4-31b/i.test(String(data.model || model || ''))
                       ? 'openrouter|nvidia/nemotron-3.5-lightning:free' : EDITOR_RETRY_MODEL;
@@ -1741,6 +2138,7 @@ function ensureThinkingStyles(doc) {
               }
               conv.history.push({ role: 'user', content: String(rawAsk).slice(0, 4000) });
               conv.history.push({ role: 'assistant', content: String(display).slice(0, 4000) });
+              notePlanCandidate(display);
               var bodyHtml = escapeHtml(display).replace(/\n/g, '<br>');
               recordMessage('AI', '<span style="color:#7fb7ff;font-size:0.85em;">[' + escapeHtml(usedModel) + ']</span> ' + bodyHtml);
 
@@ -1812,16 +2210,19 @@ function ensureThinkingStyles(doc) {
         const target = o.target || {};
         const setS = function (m, err) { if (target.status) target.status(m, err); };
         if (o.coderead) { setS('Replied (no code suggestion)'); return null; }
-        if (o.cut && o.allowSuggest && /```|~~~/.test(String(display))) {
+        const parsed = (window.AI2CodeBlocks && typeof window.AI2CodeBlocks.parse === 'function')
+            ? window.AI2CodeBlocks.parse(display, currentFilePath())
+            : legacyParse(display, currentFilePath());
+        if (o.cut && o.allowSuggest && !(parsed.edits && parsed.edits.length) && /```|~~~|<<<<<<< SEARCH/.test(String(display))) {
             // E4: the model stopped at its length limit, so any code in this reply may be incomplete.
             recordMessage('AI', '<span style="color:#ffd27a;">[held]</span> The reply stopped at the model\'s length limit, '
                 + 'so its code may be incomplete and was NOT offered for Approve. Ask for one file at a time, or for a shorter change.');
             setS('Reply was cut off at the length limit: code held', true);
             return { targets: [], unresolved: [], skipped: [], held: true };
         }
-        const parsed = (window.AI2CodeBlocks && typeof window.AI2CodeBlocks.parse === 'function')
-            ? window.AI2CodeBlocks.parse(display, currentFilePath())
-            : legacyParse(display, currentFilePath());
+        if (o.cut && parsed.edits && parsed.edits.length) {
+            recordMessage('AI', '<span style="color:#ffd27a;">[tail cut]</span> The reply hit the length limit. Closed hunks are offered; the unfinished tail was not.');
+        }
         // E4b: SEARCH/REPLACE hunks become 'edit' suggestions next to the whole-file ones.
         const editSugs = (parsed.edits || []).map(function (e) {
             return { kind: 'edit', path: e.path, code: e.replace, search: e.search, replace: e.replace,
@@ -1849,6 +2250,9 @@ function ensureThinkingStyles(doc) {
             // A suggestion is always applied to the MAIN editor window,
             // even when chat is detached into its own window.
             showSuggestions(allSugs);
+            const where = allSugs.map(function (s) { return s.path; }).filter(function (p, i, a) { return a.indexOf(p) === i; }).join(', ');
+            recordMessage('AI', '<span style="color:#ffd27a;">[needs you]</span> '
+                + escapeHtml(allSugs.length + ' edit(s) are ready (' + where + '). Checking whether they match. Nothing is saved until you Approve or Reject.'));
             setS((allSugs.length > 1 ? allSugs.length + ' suggestions ready' : 'Suggestion ready')
                 + ' (' + (o.usedModel || 'model') + ')' + (parsed.unresolved.length ? ' — ' + parsed.unresolved.length + ' block(s) need a file name' : ''));
         } else {
@@ -2273,6 +2677,10 @@ function ensureThinkingStyles(doc) {
                     const w = window._aiChatWin;
                     if (w && !w.closed) renderChatLog(w.document.getElementById('chat-messages'));
                     input.value = '';
+                    try {
+                        const id = pinnedEditorChatId();
+                        if (id && window.sessionStorage) sessionStorage.setItem('ai2editor_cleared', String(id));
+                    } catch (e) { /* storage blocked */ }
                 });
             });
         }
@@ -2335,15 +2743,20 @@ function ensureThinkingStyles(doc) {
         if (verifyBtn && !verifyBtn._wired) {
             verifyBtn._wired = true;
             verifyBtn.addEventListener('click', function () {
+                if (verifyBtn.disabled) return;
                 _planApproved = true;
                 setEditorPhase('implement');
-                recordMessage('You', escapeHtml('approve plan'));
-                recordMessage('AI', '<em>Plan verified. Phase → implement. Ask for the code change (or Send again).</em>');
-                if (typeof setStatus === 'function') setStatus('Plan approved — implement phase');
+                const plan = approvedPlanText();
+                const prompt = 'approve plan. Implement now. Do not restate the plan and do not stop to say you are checking the code. '
+                    + 'Apply the approved plan in this turn as SEARCH/REPLACE hunks, each labelled with its file path. '
+                    + 'The open buffer is not the work unless the plan names that file.\n\n'
+                    + (plan ? ('Approved plan:\n' + plan) : 'Use the plan already in this conversation.');
+                sendPrompt(prompt);
             });
         }
 
         console.log('[AI2EditorChat] chat + suggestion wiring ready');
+        guardStep('chat select', wireEditorChatSelect);
         guardStep('prompt seed', seedGuardPrompt);
     }
 
@@ -2371,9 +2784,10 @@ function ensureThinkingStyles(doc) {
     }
 
     if (document.readyState === 'loading') {
-        document.addEventListener('DOMContentLoaded', function () { wire(); initAutoRefresh(); });
+        document.addEventListener('DOMContentLoaded', function () { wire(); restoreEditorChat(); initAutoRefresh(); });
     } else {
         wire();
+        restoreEditorChat();
         initAutoRefresh();
     }
 
@@ -2398,7 +2812,12 @@ function ensureThinkingStyles(doc) {
             isLongOrStructuredAsk: isLongOrStructuredAsk,
             promptGaps: promptGaps,
             looksVague: looksVague,
-            synthesizePrompt: synthesizePrompt
+            synthesizePrompt: synthesizePrompt,
+            implementReplyHasEdit: implementReplyHasEdit,
+            implementReplyIsUnusable: implementReplyIsUnusable,
+            workPathsForPrompt: workPathsForPrompt,
+            historyWithPlan: historyWithPlan,
+            turnsWithoutFailedEdits: turnsWithoutFailedEdits
         },
         _suggestions: {
             queueFromReply: queueSuggestionsFromReply,

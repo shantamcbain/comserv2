@@ -11,6 +11,12 @@ use JSON;
 
 BEGIN { extends 'Catalyst::Controller'; }
 
+# CA-20261205-26/27 (CWE-434): the only extensions a favicon upload may use. Both
+# set_favicon() and set_domain_favicon() write under root/static, which the app serves from
+# its own origin, so the client never gets to choose an arbitrary extension. 'svg' is allowed
+# on purpose (favicons are commonly SVG) but it can carry <script>/event handlers.
+my @FAVICON_EXTENSIONS = qw(ico png gif jpg jpeg svg webp);
+
 has 'logging' => (
     is => 'ro',
     default => sub { Comserv::Util::Logging->instance }
@@ -744,7 +750,35 @@ sub set_favicon :Path('/admin/theme/set_favicon') :Args(0) {
             my $favicon_dir  = $c->path_to('root', 'static', 'images', 'favicons');
             File::Path::make_path($favicon_dir) unless -d $favicon_dir;
 
-            my $filename = lc($site_name) . '_favicon.' . ($upload->filename =~ /\.(\w+)$/ ? $1 : 'ico');
+            # CA-20261205-26 (CWE-434): the site component lands in a filename, so it
+            # must not be able to carry '/', '..' or anything outside [a-z0-9_-].
+            # Cap at 40 chars to keep the name inside filesystem limits.
+            my $site_slug = lc($site_name // '');
+            $site_slug =~ s/[^a-z0-9_-]//g;
+            $site_slug = substr($site_slug, 0, 40);
+
+            unless ($site_slug) {
+                $self->logging->log_with_details($c, 'error', __FILE__, __LINE__, 'set_favicon',
+                    "Refused favicon upload: SiteName '$site_name' has no usable [a-z0-9_-] characters");
+                $c->flash->{error} = "Cannot save favicon: the site name is not valid for a filename.";
+                $c->response->redirect($c->uri_for("/admin/theme"));
+                $c->response->status(302);
+                return;
+            }
+
+            # CA-20261205-27 (CWE-434): the extension comes from the client, so it is
+            # whitelisted by _favicon_extension() - the single place that decides what may
+            # be written under root/static (served from the app origin).
+            my $ext = $self->_favicon_extension($c, $upload, 'set_favicon');
+
+            unless (defined $ext) {
+                $c->flash->{error} = "Favicon must be one of: ico, png, gif, jpg, jpeg, svg, webp.";
+                $c->response->redirect($c->uri_for("/admin/theme"));
+                $c->response->status(302);
+                return;
+            }
+
+            my $filename = "${site_slug}_favicon.$ext";
             my $dest     = "$favicon_dir/$filename";
 
             try {
@@ -752,8 +786,23 @@ sub set_favicon :Path('/admin/theme/set_favicon') :Args(0) {
                 my $favicon_url = "/static/images/favicons/$filename";
                 $c->model('ThemeConfig')->set_site_favicon($c, $site_name, $favicon_url);
                 $c->stash->{site_favicon} = $favicon_url;
+
+                # Drop the previous favicon if it used another extension, so the static
+                # dir does not accumulate. Only names we would have written ourselves
+                # (same sanitised slug, same whitelist) are considered, so the path
+                # always stays directly inside $favicon_dir.
+                for my $old_ext (@FAVICON_EXTENSIONS) {
+                    next if $old_ext eq $ext;
+                    my $old_path = "$favicon_dir/${site_slug}_favicon.$old_ext";
+                    next unless -f $old_path;
+                    unlink $old_path
+                        or $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__, 'set_favicon',
+                            "Could not remove old favicon '$old_path': $!");
+                }
+
                 $c->flash->{message} = "Favicon updated successfully for '$site_name'.";
             }
+
             catch {
                 $self->logging->log_with_details($c, 'error', __FILE__, __LINE__, 'set_favicon',
                     "Error saving uploaded favicon for '$site_name': $_");
@@ -780,6 +829,23 @@ sub set_favicon :Path('/admin/theme/set_favicon') :Args(0) {
 }
 
 # Set a custom favicon for a specific domain hostname
+# CA-20261205-26/27 (CWE-434): both favicon uploads write into root/static, which the app
+# serves from its own origin. The extension comes from the client, so it is decided here and
+# nowhere else. 'svg' is allowed on purpose (favicons are commonly SVG) but it can carry
+# <script>/event handlers - do not extend this list without that in mind.
+# Returns the lower-cased extension, or undef when the upload may not be stored.
+sub _favicon_extension {
+    my ($self, $c, $upload, $context) = @_;
+    return undef unless $upload;    # no file posted: nothing may be written
+    my %allowed = map { $_ => 1 } @FAVICON_EXTENSIONS;
+    my $ext = ($upload && $upload->filename && $upload->filename =~ /\.(\w+)$/) ? lc($1) : 'ico';
+    return $ext if $allowed{$ext};
+    $self->logging->log_with_details($c, 'error', __FILE__, __LINE__, $context,
+        "Refused favicon upload: extension '$ext' is not allowed (filename '"
+        . (($upload && $upload->filename) // '') . "')");
+    return undef;
+}
+
 sub set_domain_favicon :Path('/admin/theme/set_domain_favicon') :Args(0) {
     my ($self, $c) = @_;
 
@@ -799,7 +865,13 @@ sub set_domain_favicon :Path('/admin/theme/set_domain_favicon') :Args(0) {
         if ($upload) {
             my $favicon_dir = $c->path_to('root', 'static', 'images', 'favicons');
             File::Path::make_path($favicon_dir) unless -d $favicon_dir;
-            my $ext      = ($upload->filename =~ /\.(\w+)$/) ? $1 : 'ico';
+            # Same whitelist as set_favicon(): one place decides the extension.
+            my $ext = $self->_favicon_extension($c, $upload, 'set_domain_favicon');
+            unless (defined $ext) {
+                $c->flash->{error} = "Favicon must be one of: ico, png, gif, jpg, jpeg, svg, webp.";
+                $c->response->redirect($c->uri_for("/admin/theme"));
+                return;
+            }
             my $filename = lc($domain) . '_domain_favicon.' . $ext;
             $filename    =~ s/[^\w._-]/_/g;
             my $dest     = "$favicon_dir/$filename";

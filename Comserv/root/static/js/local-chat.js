@@ -3231,6 +3231,12 @@
                 const cleanText = _stripSupportTag(_rawClean).replace(/https?:\/\/(?:example\.com|localhost(?::\d+)?)(\/[^\s"')\]>]*)/g, '$1');
                 addMessage(cleanText, 'ai-message');
 
+                // If the reply landed while the user was in another tab, badge the
+                // site/port icon and flash the title until they come back.
+                if (window.ComservTabAttention) {
+                    window.ComservTabAttention.flag('AI reply ready');
+                }
+
                 // Voice mode: read the AI response aloud, then restart listening
                 if (state._speakResponse) { state._speakResponse(cleanText); }
 

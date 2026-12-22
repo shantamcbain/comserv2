@@ -9,7 +9,7 @@
 %]
 [% SET is_csc = is_csc || (c.stash.SiteName == 'CSC') || (c.session.SiteName == 'CSC') %]
 
-<link rel="stylesheet" href="/static/css/planning/daily-plan.css?v=20261127">
+<link rel="stylesheet" href="/static/css/planning/daily-plan.css?v=20261212">
 
 <div class="daily-index">
 

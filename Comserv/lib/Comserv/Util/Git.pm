@@ -3095,8 +3095,45 @@ sub merge_branch {
         $result->{fix_hint} =
             "On the target checkout, finish the in-progress merge or use Merge Abort, then retry.";
     }
+    elsif ($out =~ /commit-gate: BLOCKED|pre-merge-commit/i) {
+        # The merge content applied cleanly but the *merge commit* was refused by
+        # a git hook (commit-gate). Git leaves MERGE_HEAD behind, so the next
+        # merge dies with "You have not concluded your merge" — and the dashboard
+        # used to hide Abort here because it only revealed on conflicts, leaving
+        # no way out of the half-merge. Roll it back: nothing was committed.
+        my $first = '';
+        for my $line (split /\n/, $out) {
+            next unless defined $line && $line =~ /\S/;
+            next if $line =~ /^\s*hint:/i;
+            $first = $line;
+            last;
+        }
+        $first =~ s/^\s+//;
+        my $aborted = 0;
+        if (_worktree_merge_in_progress($repo)) {
+            my $a = $self->_run($c, 'merge', '--abort',
+                (defined $repo && length $repo) ? { repo => $repo } : {});
+            $aborted = $a->{success} ? 1 : 0;
+            $self->logging->log_with_details($c, $aborted ? 'warn' : 'error',
+                __FILE__, __LINE__, 'git_merge',
+                "merge commit refused by hook; merge --abort "
+                . ($aborted ? 'ok' : 'FAILED: ' . join(' ', grep { defined && length } $a->{output}, $a->{error})));
+        }
+        $result->{reason}            = 'commit_blocked';
+        $result->{merge_in_progress} = _worktree_merge_in_progress($repo) ? 1 : 0;
+        $result->{aborted}           = $aborted;
+        $result->{error_msg} = "Merge of '$branch' into $current was applied but its merge commit "
+            . "was refused by a git hook, so it was rolled back"
+            . ($aborted ? '' : ' (the rollback also failed — use Abort merge)')
+            . ": $first";
+        $result->{fix_hint} = 'Fix the hook\'s cause (the text above names it), then retry the merge.';
+        $self->restore_runtime_trial_snapshots($c, $repo, $trial_keep);
+    }
     else {
         $result->{reason} = 'merge_failed';
+        # A failed merge can still leave MERGE_HEAD behind; tell the UI so it can
+        # offer Abort instead of leaving the checkout wedged (2026-12-14).
+        $result->{merge_in_progress} = _worktree_merge_in_progress($repo) ? 1 : 0;
         my $first = '';
         for my $line (split /\n/, $out) {
             next unless defined $line && $line =~ /\S/;
@@ -3189,34 +3226,78 @@ than raising a false error.
 
 =cut
 
+=head2 merge_abort($c, %opts)
+
+Abort a half-finished merge. The merge that needs aborting is NOT necessarily in
+the checkout this server runs from: a branch -> main merge runs in the PRIMARY
+checkout (L</main_repo_path>), while C<repo_path($c)> is only the worktree that
+served the request. Aborting just C<repo_path> answered "No merge was in
+progress" while MERGE_HEAD stayed in the main checkout, so every retry was
+refused as "nested/incomplete merge" with no way out (2026-12-14). Sweep every
+checkout this dashboard can see, and report exactly what was aborted.
+
+Returns { success, success_msg | error_msg, output, aborted_repos }.
+
+=cut
+
 sub merge_abort {
-    my ($self, $c) = @_;
+    my ($self, $c, %opts) = @_;
     my $result = { success => 0, output => '', action => 'merge_abort' };
 
-    my $repo = $self->repo_path($c);
-    my $state = $self->merge_target_state($c, $repo);
-    # Git versions differ: some return 0 and some return 128 for `merge --abort`
-    # when there is nothing to abort. Make the dashboard action idempotent based
-    # on repository state instead of treating that harmless variation as an
-    # application error.
-    if ($state->{success} && !$state->{merge_in_progress}
-        && !@{ $state->{unmerged_files} || [] }) {
-        $result->{success}     = 1;
-        $result->{success_msg} = 'No merge was in progress.';
-        $result->{output}      = 'No merge was in progress.';
+    my (@candidates, %seen);
+    for my $cand ($opts{repo}, $self->repo_path($c), scalar $self->main_repo_path($c)) {
+        next unless defined $cand && length $cand;
+        next if $seen{$cand}++;
+        next unless -d $cand;
+        push @candidates, $cand;
+    }
+    unless (@candidates) {
+        $result->{error_msg} = 'Could not resolve any checkout to abort a merge in.';
+        $self->logging->log_with_details($c, 'error', __FILE__, __LINE__,
+            'git_merge_abort', 'no candidate checkouts resolved');
         return $result;
     }
 
-    my $run_opts = (defined $repo && length $repo) ? { repo => $repo } : {};
-    my $r = $self->_run($c, 'merge', '--abort', $run_opts);
-    $result->{output} = join("\n", grep { defined && length } $r->{output}, $r->{error});
-    if ($r->{success}) {
+    my (@aborted, @failed);
+    for my $repo (@candidates) {
+        my $state = $self->merge_target_state($c, $repo);
+        my $in_progress = ($state->{merge_in_progress} ? 1 : 0)
+            || (@{ $state->{unmerged_files} || [] } ? 1 : 0);
+        next unless $in_progress;
+
+        # Git versions differ: some return 0 and some 128 for `merge --abort`;
+        # judge by repository state, not by the exit code alone.
+        my $r = $self->_run($c, 'merge', '--abort', { repo => $repo });
+        my $after = $self->merge_target_state($c, $repo);
+        my $still = ($after->{merge_in_progress} ? 1 : 0)
+            || (@{ $after->{unmerged_files} || [] } ? 1 : 0);
+        if ($r->{success} || !$still) {
+            push @aborted, $repo;
+            $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__,
+                'git_merge_abort', "aborted half-merge in $repo");
+        }
+        else {
+            my $why = join(' ', grep { defined && length } $r->{output}, $r->{error});
+            push @failed, "$repo: $why";
+            $self->logging->log_with_details($c, 'error', __FILE__, __LINE__,
+                'git_merge_abort', "merge --abort FAILED in $repo: $why");
+        }
+    }
+
+    $result->{aborted_repos} = \@aborted;
+    if (@failed) {
+        $result->{error_msg} = 'Merge abort failed: ' . join('; ', @failed);
+        $result->{output}    = $result->{error_msg};
+    }
+    elsif (@aborted) {
         $result->{success}     = 1;
-        $result->{success_msg} = "Merge aborted.";
+        $result->{success_msg} = 'Merge aborted in ' . join(', ', @aborted) . '.';
+        $result->{output}      = $result->{success_msg};
     }
     else {
-        $result->{error_msg} = "Merge abort failed: "
-            . ($result->{output} || 'git returned a non-zero status.');
+        $result->{success}     = 1;
+        $result->{success_msg} = 'No merge was in progress.';
+        $result->{output}      = $result->{success_msg};
     }
     return $result;
 }

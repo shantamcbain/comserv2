@@ -431,6 +431,10 @@ sub dashboard_action :Path('/admin/git/action') :Args(0) {
     elsif ($op eq 'commit') {
         my $message = $c->req->param('message') || '';
         $message =~ s/^\s+|\s+$//g;
+        # Cycle clock (todo 3018): this request pays for the reviewer call and the
+        # commit itself. The draft cost was stamped by suggest_commit_message.
+        require Time::HiRes;
+        my $cyc = { t0 => Time::HiRes::time(), review_secs => 0, commit_secs => 0 };
         if (!length $message) {
             $msg = 'Commit message is required.';
         }
@@ -617,14 +621,27 @@ sub dashboard_action :Path('/admin/git/action') :Args(0) {
             }
 
             # 2026-10-15: reviewer gate before the commit goes through.
+            my $t_review = Time::HiRes::time();
             my $g = $self->_dashboard_commit_gate($c, $message);
-            unless ($g->{proceed}) { $msg = $g->{msg}; $c->flash->{commit_message_keep} = $message; goto COMMIT_DONE; }
+            $cyc->{review_secs} = Time::HiRes::time() - $t_review;
+            unless ($g->{proceed}) {
+                $msg = $g->{msg};
+                $c->flash->{commit_message_keep} = $message;
+                # Blocked by the reviewer: this is the attempt that should have
+                # been billed and was not (todo 3018).
+                $self->_commit_cycle_record($c, $cyc, { blocked => 1, reason => $g->{msg} });
+                goto COMMIT_DONE;
+            }
 
+            my $t_commit = Time::HiRes::time();
             my ($out, $code) = $self->_git_list($c, 'commit', '-m', $message);
+            $cyc->{commit_secs} = Time::HiRes::time() - $t_commit;
             $ok = ($code == 0);
             $msg = $ok ? "Committed staged changes." : "Commit failed: $out";
             $msg .= ' ' . $copy_note if length $copy_note;
             $msg .= ' ' . $g->{note} if $ok && $g->{note};
+            # Record BEFORE the gate is cleared: the event carries the findings.
+            $self->_commit_cycle_record($c, $cyc, { ok => $ok, out => $out, note => $g->{note} });
             $self->_save_user_gate($c, undef) if $ok;
         }
         COMMIT_DONE:
@@ -1034,6 +1051,9 @@ sub suggest_commit_message :Path('/admin/git/suggest_message') :Args(0) {
     my ($self, $c) = @_;
 
     $c->response->content_type('application/json');
+    # Cycle clock (todo 3018): drafting the message is one leg of the commit cost.
+    require Time::HiRes;
+    my $t_draft = Time::HiRes::time();
     return unless $self->admin_auth->require_admin_access($c, 'git_suggest_message');
 
     unless ($c->req->method eq 'POST') {
@@ -1205,6 +1225,32 @@ sub suggest_commit_message :Path('/admin/git/suggest_message') :Args(0) {
         }
     }
 
+    # Stamp the draft leg of the commit cycle (todo 3018). The cycle id survives
+    # a blocked review so the fix round and the second draft bill to the same
+    # cycle; it is cleared only when a commit succeeds (_commit_cycle_record).
+    {
+        require Comserv::Util::CommitGate;
+        my $draft_secs = int(Time::HiRes::time() - $t_draft + 0.5);
+        my $prev = $self->_user_timing($c) || {};
+        $self->_save_user_timing($c, {
+            %$prev,   # keep cycle_id, attempt and the running cycle totals
+            cycle_id => ($prev->{cycle_id} || Comserv::Util::CommitGate::new_cycle_id()),
+            msg_secs => (($prev->{msg_secs} || 0) + $draft_secs),
+            draft_at => time(),   # NOT 'at': that one is the last attempt's clock
+            model    => $used_model,
+        });
+
+        # Asking for the commit message is the start of a commit cycle, so it
+        # starts the ledger todo: the clock opened here is what the commit stops
+        # with what was done, and what a blocked review writes into.
+        # draft_at above is already overwritten with NOW, so the age check needs the
+        # PREVIOUS stamp: otherwise every draft looks brand new and a clock left
+        # running by an abandoned cycle can never be closed.
+        $self->_cycle_open_log($c, $self->_gate_user($c),
+            Comserv::Util::CommitGate::ledger_todo_id($self->_app_root($c)),
+            $prev->{draft_at});
+    }
+
     $self->logging->log_with_details($c, 'info', __FILE__, __LINE__, 'suggest_commit_message',
         "Suggested commit message (" . length($message) . " chars) via $used_model");
 
@@ -1331,6 +1377,13 @@ sub index :Path('/admin/git') :Args(0) {
         recent_commits  => $self->get_recent_commits($c),
         git_status      => $status,
         stash_list      => $self->get_git_stash_list($c),
+        # A merge commit refused by a hook leaves MERGE_HEAD behind. Render the
+        # Abort button visible on load in that case, so the checkout can always
+        # be unwedged from the page (2026-12-14).
+        git_merge_in_progress => do {
+            my $ms = eval { $self->git_service->merge_target_state($c, $tinfo->{repo}) } || {};
+            $ms->{merge_in_progress} ? 1 : 0;
+        },
         tracking        => $self->get_tracking_info($c),
         git_targets     => $self->git_service->list_targets($c),
         git_target      => $target_key,
@@ -1341,6 +1394,11 @@ sub index :Path('/admin/git') :Args(0) {
         # tab's "Branch Servers" panel shows, so the two can never drift.
         worktree_list   => $self->git_service->build_worktree_list,
         update_all_csrf => $self->_update_all_csrf_token($c),
+        # Same idea for the merge card: a per-session token rendered onto the
+        # merge buttons and verified by POST /admin/git/merge. The planning
+        # page's attention panel reads the same session key (Planning.pm
+        # _merge_csrf_token), so both entry points share one token.
+        merge_csrf      => $self->_merge_csrf_token($c),
         # One-shot: the previous "Update all from main" result, rendered server-side
         # so the card works as a plain form POST (no JS required).
         update_all_result => delete $c->session->{git_update_all_result},
@@ -2234,6 +2292,370 @@ sub _save_user_gate {
     $self->_write_gates($c, $all);
 }
 
+# ---------------------------------------------------------------------------
+# Commit-cycle timing (todo 3018).
+#
+# The cycle costs real time in two requests: suggest_commit_message drafts the
+# message with an AI, and op=commit runs the reviewer and then git. Both stamp
+# their own elapsed seconds here so the work log bills what actually happened.
+# Until this existed the agent estimated afterwards: a ~40 minute blocked cycle
+# was recorded as 1 minute, which is exactly the number this removes.
+#
+# Kept in its own file, not in ai_commit_gate.json: the gate file drives whether
+# a commit proceeds, and a timing hash in there would look like a pending review.
+# ---------------------------------------------------------------------------
+sub _timing_path {
+    my ($self, $c) = @_;
+    return $self->_app_root($c) . '/data/commit_gate_timing.json';
+}
+
+sub _read_timing {
+    my ($self, $c) = @_;
+    my $f = $self->_timing_path($c);
+    open my $fh, '<', $f or return {};
+    local $/;
+    my $d = eval { JSON->new->decode(scalar <$fh>) };
+    close $fh;
+    return ref $d eq 'HASH' ? $d : {};
+}
+
+sub _write_timing {
+    my ($self, $c, $all) = @_;
+    my $f = $self->_timing_path($c);
+    if (open my $fh, '>', "$f.tmp") {
+        print $fh JSON->new->canonical->encode($all);
+        close $fh;
+        rename "$f.tmp", $f or $self->logging->log_with_details($c, 'error', __FILE__, __LINE__,
+            '_write_timing', "rename failed: $!");
+    }
+}
+
+sub _user_timing {
+    my ($self, $c) = @_;
+    return $self->_read_timing($c)->{ $self->_gate_user($c) };
+}
+
+sub _save_user_timing {
+    my ($self, $c, $t) = @_;
+    my $all = $self->_read_timing($c);
+    if (defined $t) { $all->{ $self->_gate_user($c) } = $t }
+    else { delete $all->{ $self->_gate_user($c) } }
+    $self->_write_timing($c, $all);
+}
+
+=head2 _cycle_open_log
+
+Start the ledger todo's clock for this commit cycle, once, at the moment the AI is
+asked for a commit message.
+
+The user's requirement (2026-12-12): clicking "ask AI for a commit statement" must
+START the todo, a blocked review must be written into that running log, and the
+commit must stop it with what was done. So the ledger todo (3018) goes to status 5
+while a cycle is in flight, and the minutes come from the log window itself rather
+than from seconds added up afterwards.
+
+Returns the log id, or undef when no clock could be opened (ledger missing, or
+another session already holds the ledger open - adopting someone else's clock
+would make its close bill their time wrongly).
+
+=cut
+
+sub _cycle_open_log {
+    my ($self, $c, $user, $ledger, $prev_draft_at) = @_;
+    return undef unless $ledger;
+
+    my $timing = $self->_user_timing($c) || {};
+    my $have   = $timing->{log_id};
+    if ($have) {
+        # A cycle abandoned (browser closed, commit never made) leaves its clock
+        # running; a new draft half an hour later is a new cycle, not a 40-minute
+        # one. Close what is open, then start clean. $prev_draft_at is the stamp
+        # from BEFORE this draft overwrote it - $timing->{draft_at} is always now.
+        my $age = $prev_draft_at ? (time() - int($prev_draft_at)) : 0;
+        if ($age > 1800) {
+            my $closed = eval {
+                Comserv::Util::TodoLog->close_log($c,
+                    record_id => $ledger, username => $user,
+                    summary   => 'Commit cycle abandoned: no commit was made within 30 min of asking for a message',
+                    preserve_comments => 1,
+                );
+            };
+            if (!$closed || (ref $closed eq 'HASH' && !$closed->{success})) {
+                # Without a close the old clock is still running, so toggle_start
+                # would answer already_active and no cycle would bill at all.
+                $self->logging->log_with_details($c, 'error', __FILE__, __LINE__,
+                    '_cycle_open_log', 'abandoned cycle could not be closed (age '
+                    . int($age) . 's, log ' . $have . '): ' . ($@ || 'unknown'));
+                return undef;
+            }
+        }
+        else {
+            return $have;
+        }
+    }
+
+    my $res = eval {
+        Comserv::Util::TodoLog->toggle_start($c,
+            record_id => $ledger,
+            username  => $user,
+            summary   => 'Commit cycle in progress',
+            note      => 'opened by the commit gate when the AI commit message was requested',
+        );
+    };
+    if (!$res || ref $res ne 'HASH') {
+        $self->logging->log_with_details($c, 'warning', __FILE__, __LINE__,
+            '_cycle_open_log', 'could not start the ledger clock: ' . ($@ || 'unknown'));
+        return undef;
+    }
+    if ($res->{already_active}) {
+        # Somebody else's clock is running on the ledger. Never adopt it.
+        return undef;
+    }
+    my $log_id = $res->{log_id};
+    if (!$log_id) {
+        $self->logging->log_with_details($c, 'warning', __FILE__, __LINE__,
+            '_cycle_open_log', 'toggle_start returned no log_id');
+        return undef;
+    }
+
+    my $now = $self->_user_timing($c) || {};
+    $now->{log_id} = $log_id;
+    $self->_save_user_timing($c, $now);
+    return $log_id;
+}
+
+=head2 _commit_cycle_record
+
+Record one commit ATTEMPT (blocked or resolved) as a commit_gate_event row, append
+the classified findings to the ledger todo, and on success write a measured work
+log row for the whole cycle.
+
+$cyc is { review_secs, commit_secs }; $out is { blocked => 1 } or { ok => 0|1 }.
+
+Never throws: telemetry must not be able to stop a commit or turn a clean commit
+into an error-audit todo.
+
+=cut
+
+sub _commit_cycle_record {
+    my ($self, $c, $cyc, $out) = @_;
+    my $recorded = eval {
+        require Comserv::Util::CommitGate;
+        require Time::HiRes;
+
+        my $root    = $self->_app_root($c);
+        my $user    = $self->_gate_user($c);
+        my $timing  = $self->_user_timing($c) || {};
+        my $gate    = $self->_user_gate($c) || {};
+        my $rv      = ($gate->{review} || {})->{review} || {};
+        my $findings = ref $rv->{findings} eq 'ARRAY' ? $rv->{findings} : [];
+        my $info    = Comserv::Util::CommitGate::classes_for($findings);
+        my $cycle   = $timing->{cycle_id} || Comserv::Util::CommitGate::new_cycle_id();
+        my $ledger  = Comserv::Util::CommitGate::ledger_todo_id($root);
+        my $msg     = int($timing->{msg_secs} || 0);   # this attempt's draft legs
+        my $review  = int($cyc->{review_secs} || 0);
+        my $commit  = int($cyc->{commit_secs} || 0);
+        my $attempt = int($timing->{attempt} || 0) + 1;
+
+        # Attempt number and fix round come from the timing file, not from the
+        # event rows: the table may not exist yet (schema-compare Create Table is
+        # a human click), and a blocked cycle still has to be counted correctly.
+        my $fix = 0;
+        if ($attempt > 1 && $timing->{at}) {
+            my $span = time() - int($timing->{at});
+            $fix = $span - ($msg + $review + $commit);
+            $fix = 0 if $fix < 0;
+            $fix = 7200 if $fix > 7200;   # a "fix round" over 2h is not the gate
+        }
+
+        # Cycle totals accumulate across attempts. The cost of a commit cycle is
+        # the whole cycle, not the attempt that happened to land it: billing only
+        # the final attempt reported 1 min for a 194 second cycle on the first
+        # real run (2026-12-12, reviewer finding).
+        my $acc = ref $timing->{acc} eq 'HASH' ? $timing->{acc} : {};
+        $acc->{msg_secs}    = int($acc->{msg_secs}    || 0) + $msg;
+        $acc->{review_secs} = int($acc->{review_secs} || 0) + $review;
+        $acc->{commit_secs} = int($acc->{commit_secs} || 0) + $commit;
+        $acc->{fix_secs}    = int($acc->{fix_secs}    || 0) + $fix;
+
+        my $rs = eval { $c->model('DBEncy')->resultset('CommitGateEvent') };
+
+        my $now_utc = do {
+            require DateTime;
+            DateTime->now(time_zone => 'UTC')->strftime('%Y-%m-%d %H:%M:%S');
+        };
+        my $rec = Comserv::Util::CommitGate::record($c,
+            cycle_id       => $cycle,
+            attempt        => $attempt,
+            created_at     => $now_utc,
+            sitename       => ($c->stash->{sitename} || $c->session->{sitename} || ''),
+            username       => $user,
+            branch         => ($self->get_current_branch($c) // ''),
+            checkout       => ($self->git_service->repo_path($c) // ''),
+            todo_record_id => $ledger,
+            msg_secs       => $msg,
+            review_secs    => $review,
+            commit_secs    => $commit,
+            fix_secs       => $fix,
+            blocked        => ($out->{blocked} ? 1 : 0),
+            resolved       => ($out->{ok} ? 1 : 0),
+            finding_count  => scalar @$findings,
+            worst_severity => $info->{worst},
+            classes        => $info->{classes},
+            findings_json  => (scalar(@$findings)
+                ? JSON->new->canonical->encode($info->{list})
+                : undef),
+            actor          => $user,
+        );
+        unless ($rec->{ok}) {
+            # The table may not exist yet (schema-compare Create Table is a human
+            # click). Warn once per attempt, keep committing.
+            $self->logging->log_with_details($c, 'warning', __FILE__, __LINE__,
+                '_commit_cycle_record', 'event not recorded: ' . ($rec->{error} // 'unknown'));
+        }
+
+        # Ledger: one line per finding on a blocked attempt, so the recurring
+        # classes are countable without anyone copy-pasting the gate output.
+        if ($out->{blocked} && @{ $info->{list} || [] }) {
+            my $day = substr($now_utc, 0, 10);
+            my $mins = int((($msg + $review + $commit + $fix) + 30) / 60);
+            my @lines = map {
+                sprintf '%s | %s | %s | %s%s | %d min | auto (cycle %s)',
+                    $day, $_->{severity}, $_->{class}, $_->{file},
+                    (length $_->{line} ? ':' . $_->{line} : ''), $mins, substr($cycle, 0, 8)
+            } @{ $info->{list} };
+            Comserv::Util::CommitGate::append_ledger($c, $ledger, \@lines);
+
+            # What the reviewer objected to goes into the RUNNING log as well:
+            # the log is finished with what happened, not just how long it took.
+            if (my $log_id = $timing->{log_id}) {
+                require Comserv::Util::TodoLog;
+                my @brief = map {
+                    sprintf '%s %s (%s%s)', $_->{severity}, $_->{class},
+                        $_->{file}, (length $_->{line} ? ':' . $_->{line} : '')
+                } @{ $info->{list} };
+                splice(@brief, 4) if @brief > 4;   # keep the log readable
+                my $note = sprintf 'Attempt %d blocked by the reviewer: %d finding(s): %s. Handed back to the AI to fix.',
+                    $attempt, scalar(@{ $info->{list} }), join('; ', @brief);
+                my $res = eval {
+                    Comserv::Util::TodoLog->append_open_log_note($c,
+                        record_id => $ledger,
+                        log_id    => $log_id,
+                        text      => $note,
+                        stamp     => 'commit gate ' . substr($cycle, 0, 8),
+                    );
+                };
+                if (!$res || !$res->{success}) {
+                    $self->logging->log_with_details($c, 'warning', __FILE__, __LINE__,
+                        '_commit_cycle_record', 'blocked note not written to log: '
+                        . ($@ || (ref $res eq 'HASH' ? ($res->{message} // $res->{error} // 'unknown') : 'unknown')));
+                }
+            }
+        }
+
+        # Success: bill the measured minutes to the ledger todo as its own
+        # completed row. It must NOT close the agent's open log (the agent is
+        # usually mid-session on that same todo) - hence log_measured_work.
+        my $log;
+        if ($out->{ok}) {
+            require Comserv::Util::TodoLog;
+            my ($sha) = $self->_git_list($c, 'rev-parse', '--short', 'HEAD');
+            $sha = '' unless defined $sha;
+            $sha =~ s/\s+\z//;
+            my $subject = '';
+            if (ref $gate eq 'HASH' && length($gate->{message} // '')) {
+                ($subject) = split /\n/, $gate->{message};
+            }
+            my $total = int($acc->{msg_secs} || 0) + int($acc->{review_secs} || 0)
+                      + int($acc->{commit_secs} || 0) + int($acc->{fix_secs} || 0);
+            # Round UP, never to nearest: 84 s billed as 1 min throws away a third
+            # of a real cycle, and the whole point of this ledger is that the
+            # minutes are not a guess (the "1 min bs", 2026-12-12).
+            my $mins  = int(($total + 59) / 60);
+            $mins = 1 if $mins < 1;
+            my $classes = @{ $info->{classes} || [] } ? join(',', @{ $info->{classes} }) : 'none';
+            my $summary = sprintf
+                'Commit %s%s. Cycle closed by the gate after %d attempt(s) (draft %ds, review %ds, commit %ds, fix %ds). Findings classes: %s.',
+                $sha, (length $subject ? " \"$subject\"" : ''), $attempt,
+                int($acc->{msg_secs} || 0), int($acc->{review_secs} || 0),
+                int($acc->{commit_secs} || 0), int($acc->{fix_secs} || 0), $classes;
+
+            # The gate's blocked-attempt notes live in the running log, and the
+            # ledger lines live in the todo comments. close_log replaces both by
+            # default, so pass preserve_comments and let it append the summary.
+            if ($timing->{log_id}) {
+                # Stop the clock the draft opened. Its window (AI message request ->
+                # commit) IS the measured time, so nothing has to be reconstructed
+                # from leg seconds; close_log also returns the todo to idle.
+                $log = eval {
+                    Comserv::Util::TodoLog->close_log($c,
+                        record_id         => $ledger,
+                        username          => $user,
+                        summary           => $summary,
+                        preserve_comments => 1,
+                    );
+                };
+                if (!$log || !$log->{success}) {
+                    $self->logging->log_with_details($c, 'warning', __FILE__, __LINE__,
+                        '_commit_cycle_record', 'cycle stop failed, billing measured minutes instead: ' . ($@ || 'unknown'));
+                    $log = undef;
+                }
+            }
+            if (!$log) {
+                # No clock was opened for this cycle (ledger busy, or the draft
+                # endpoint was not used): fall back to billing the gate's seconds.
+                $log = eval {
+                    Comserv::Util::TodoLog->log_measured_work($c,
+                        record_id => $ledger,
+                        username  => $user,
+                        minutes   => $mins,
+                        abstract  => 'Commit cycle: ' . ($subject || $sha),
+                        summary   => $summary,
+                    );
+                };
+            }
+            if (!$log || !$log->{success}) {
+                $self->logging->log_with_details($c, 'warning', __FILE__, __LINE__,
+                    '_commit_cycle_record', 'measured work log failed: ' . ($@ || 'unknown'));
+            }
+            elsif (ref $rec eq 'HASH' && $rec->{ok} && $rs) {
+                # Link the two halves of the record: without this the event row
+                # keeps log_id NULL and fix_report cannot append the fixer's
+                # account to the work log (reviewer finding, 2026-12-12).
+                my $linked = eval { $rs->find($rec->{id})->update({ log_id => $log->{log_id} }); 1 };
+                if (!$linked) {
+                    $self->logging->log_with_details($c, 'warning', __FILE__, __LINE__,
+                        '_commit_cycle_record', "event $rec->{id} not linked to log $log->{log_id}: $@");
+                }
+            }
+            $self->_save_user_timing($c, undef);   # cycle complete: next draft starts a new one
+        }
+        else {
+            # Keep the cycle id and the running totals for the next attempt; only
+            # the per-attempt draft seconds reset, because the next attempt's row
+            # records its own draft against the accumulated cycle total.
+            $self->_save_user_timing($c, {
+                cycle_id => $cycle,
+                attempt  => $attempt,
+                acc      => $acc,
+                msg_secs => 0,
+                at       => time(),
+                draft_at => $timing->{draft_at},   # keeps _cycle_open_log from closing this clock
+                log_id   => $timing->{log_id},     # the fix round bills to the same open clock
+            });
+        }
+
+        { attempt => $attempt, cycle_id => $cycle, log_id => ($log ? $log->{log_id} : undef) };
+    };
+    if ($@) {
+        $self->logging->log_with_details($c, 'warning', __FILE__, __LINE__,
+            '_commit_cycle_record', 'cycle record failed: ' . substr("$@", 0, 300));
+        return;
+    }
+    return $recorded;
+}
+
+
 # 2026-10-15: commit gate for the Git dashboard (the AI Editor's Git panel).
 # First click reviews the staged diff and shows findings. A clean review
 # commits at once; findings need a second click on the same diff; a
@@ -2970,6 +3392,39 @@ aborted; no branch or port is special-cased). Returns JSON { success, rows, summ
 
 =cut
 
+=head2 _merge_csrf_token / _merge_csrf_ok
+
+Per-session CSRF token for POST /admin/git/merge, on the same pattern as
+_update_all_csrf_token. Rendered into the Git dashboard's Merge card buttons
+and into the planning page's attention panel (Planning.pm issues the identical
+session key), echoed back as the C<csrf> param. Without it a one-click merge is
+reachable by a cross-site form POST from any page the admin happens to visit.
+
+=cut
+
+sub _merge_csrf_token {
+    my ($self, $c) = @_;
+    my $t = $c->session->{git_merge_csrf};
+    unless ($t) {
+        require Digest::SHA;
+        my $rand = '';
+        if (open(my $fh, '<:raw', '/dev/urandom')) { read($fh, $rand, 32); close $fh }
+        $t = Digest::SHA::sha256_hex($rand . time . $$ . rand());
+        $c->session->{git_merge_csrf} = $t;
+    }
+    return $t;
+}
+
+sub _merge_csrf_ok {
+    my ($self, $c) = @_;
+    my $want = $c->session->{git_merge_csrf};
+    my $got  = $c->req->params->{csrf};
+    return 0 unless defined $want && length $want && defined $got && length($got) == length($want);
+    my $diff = 0;
+    $diff |= ord(substr($want, $_, 1)) ^ ord(substr($got, $_, 1)) for 0 .. length($want) - 1;
+    return $diff == 0 ? 1 : 0;
+}
+
 sub _update_all_csrf_token {
     my ($self, $c) = @_;
     my $t = $c->session->{git_update_all_csrf};
@@ -3207,6 +3662,21 @@ sub merge :Path('/admin/git/merge') :Args(0) {
     my $source = $c->req->param('source') // '';
     my $target = $c->req->param('target') // '';
 
+    # CSRF: a merge button is one click and it mutates a checkout. The admin
+    # session alone does not prove the request came from our own page (a
+    # cross-site form POST carries the cookie too), so require the per-session
+    # token rendered onto the button. A stale page gets a readable reason.
+    unless ($self->_merge_csrf_ok($c)) {
+        $c->response->status(403);
+        $c->response->body(encode_json({
+            success => 0,
+            error   => 'Merge token missing or expired - reload the page and click Merge again.',
+        }));
+        $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__, 'git_merge',
+            'merge: CSRF token missing or wrong');
+        return;
+    }
+
     unless ($source && $target) {
         $c->response->body(encode_json({ success => 0, error => 'Both source and target are required.' }));
         return;
@@ -3437,12 +3907,15 @@ sub merge_abort :Path('/admin/git/merge/abort') :Args(0) {
 
     my $res = $self->git_service->merge_abort($c);
     $self->logging->log_with_details($c, $res->{success} ? 'info' : 'error', __FILE__, __LINE__,
-        'git_merge_abort', "success=" . ($res->{success} // 0));
+        'git_merge_abort', "success=" . ($res->{success} // 0)
+        . ' aborted=' . join(',', @{ $res->{aborted_repos} || [] }));
 
     $c->response->body(encode_json({
         success => $res->{success} ? 1 : 0,
         output  => $res->{output},
         error   => $res->{error_msg},
+        message => $res->{success_msg},
+        aborted_repos => $res->{aborted_repos} || [],
     }));
 }
 

@@ -652,10 +652,14 @@ sub _ai2_require_editor_role {
     my ($self, $c) = @_;
     # Content "editor" is a site/content role, not code-editor access.
     # Shanta's rule: the AI editor is available only to developer and admin.
-    return 1 if $c->session->{username}
+    my $allowed = ($c->session->{username}
         && grep { $_ =~ /^(admin|developer)$/i }
                (ref($c->session->{roles}) ? @{$c->session->{roles}}
-                : split(/\s*,\s*/, $c->session->{roles} || ''));
+                : split(/\s*,\s*/, $c->session->{roles} || ''))) ? 1 : 0;
+    # AF-12 phase 1 (todo #2982): log-only comparison with Util::RoleCheck. Returns $allowed unchanged.
+    require Comserv::Util::RoleCheck;
+    Comserv::Util::RoleCheck::shadow($c, 'ai_editor', $allowed, 'AI2::_ai2_require_editor_role');
+    return 1 if $allowed;
     $c->res->status(403);
     $c->res->content_type('application/json');
     $c->res->body(encode_json({ success => 0, error => 'Editor access required' }));
@@ -1239,9 +1243,62 @@ sub token_login :Local :Args(0) {
     }));
 }
 
+# Todo #2744: every /ai2/chat early return (PhotoIntent, HelpDesk, Todo, Page,
+# Invoice, Scheduler, CodeRead, GitFix, FocusTune) must persist both the user
+# prompt and the returned reply to ai_messages via Chat::persist_exchange, and
+# return the saved conversation_id / title / created_at to the client.
+sub _persist_early_chat {
+    my ($self, $c, $payload, %ctx) = @_;
+    return $payload unless ref($payload) eq 'HASH';
+    # Picks and bare errors have no response text. Put it on a copy so the
+    # client payload stays as the caller built it. The save itself is
+    # Chat::_persist_early_return, the same method process() uses.
+    my $for_save = { %$payload };
+    if (!defined $for_save->{response} || !length $for_save->{response}) {
+        if (ref($for_save->{picks}) eq 'ARRAY') {
+            $for_save->{response} = eval { encode_json({ picks => $for_save->{picks}, note => $for_save->{note} }) } || '';
+        } elsif (defined $for_save->{error} && length $for_save->{error}) {
+            $for_save->{response} = "[Error] $for_save->{error}";
+        }
+    }
+    my $chat = eval { $c->model('AI2::Chat') };
+    if (!$chat || !ref $chat) {
+        my $err;
+        eval {
+            require Comserv::Model::AI2::Chat;
+            $chat = Comserv::Model::AI2::Chat->new(logging => $self->logging);
+            1;
+        } or do { $err = $@ || 'Chat->new failed'; };
+        if (!$chat || !ref $chat) {
+            $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__, 'ai2_chat',
+                'early chat not saved: AI2::Chat unavailable: ' . ($err || 'no model'));
+            return $payload;
+        }
+    }
+    return $payload unless $chat->can('_persist_early_return');
+    my $saved = $chat->_persist_early_return($c, {
+        prompt             => $ctx{prompt} // '',
+        conversation_id    => $payload->{conversation_id} // $ctx{conversation_id},
+        agent_id           => $payload->{agent_id} // $ctx{agent_id} // 'general',
+        model              => $payload->{model} // $ctx{model} // '',
+        phase              => $ctx{phase},
+        page_path          => $ctx{page_path},
+        project_id         => $ctx{project_id},
+        task_id            => $ctx{task_id},
+        audio_file_id      => $ctx{audio_file_id},
+        transcript_file_id => $ctx{transcript_file_id},
+    }, $for_save);
+    if ($saved && ref($saved) eq 'HASH') {
+        $payload->{conversation_id} = $saved->{conversation_id} if $saved->{conversation_id};
+        $payload->{title}           = $saved->{title}           if defined $saved->{title} && !defined $payload->{title};
+        $payload->{created_at}      = $saved->{created_at}      if $saved->{created_at} && !$payload->{created_at};
+    }
+    return $payload;
+}
+
 # -------------------------------------------------------------------
 # Main chat endpoint (v2). Mirrors the v1 /ai/chat request/response
-# contract so local-chat.js needs no other changes — just point
+# contract so local-chat.js needs no other changes - just point
 # config.apiEndpoints.generateResponse at /ai2/chat. Routing of
 # provider+model is delegated to Model::AI2::Router (openrouter/grok/
 # ollama all handled), so any model in the dropdown works.
@@ -1392,6 +1449,20 @@ sub chat :Local :Args(0) {
         return;
     }
 
+    # Shared context for _persist_early_chat() on every early return below (#2744).
+    my %early_persist_ctx = (
+        prompt             => $prompt,
+        conversation_id    => $conversation_id,
+        agent_id           => $agent_id,
+        model              => $model,
+        phase              => $editor_phase,
+        page_path          => $page_path,
+        project_id         => $project_id,
+        task_id            => $task_id,
+        audio_file_id      => $audio_file_id,
+        transcript_file_id => $transcript_file_id,
+    );
+
     # AF-10 (Shanta Dec 4): the server decides what a requester may be told about
     # pages. A guest or member asking to open, link or list an admin / developer /
     # git / AI-editor page gets the neutral "not found" answer: no model call, no
@@ -1427,7 +1498,7 @@ sub chat :Local :Args(0) {
             'ai2_chat', "PhotoIntent try_chat threw: $@");
     }
     if ($photo_hit && $photo_hit->{handled}) {
-        $c->res->body(encode_json({
+        my $payload = $self->_persist_early_chat($c, {
             success         => $photo_hit->{success} ? 1 : 0,
             response        => $photo_hit->{response} // '',
             model           => '(photo-read)',
@@ -1436,7 +1507,8 @@ sub chat :Local :Args(0) {
             photo_action    => $photo_hit->{photo_action},
             conversation_id => $conversation_id,
             thinking        => [],
-        }));
+        }, %early_persist_ctx);
+        $c->res->body(encode_json($payload));
         return;
     }
 
@@ -1466,7 +1538,7 @@ sub chat :Local :Args(0) {
             'ai2_chat', "HelpDeskTicketCreate try_chat_create threw: $@");
     }
     if ($hd_hit && $hd_hit->{handled}) {
-        $c->res->body(encode_json({
+        my $payload = $self->_persist_early_chat($c, {
             success         => $hd_hit->{success} ? 1 : 0,
             response        => $hd_hit->{response} // '',
             model           => $hd_hit->{model} // '(helpdesk-ticket-create)',
@@ -1476,7 +1548,8 @@ sub chat :Local :Args(0) {
             ticket_action   => $hd_hit->{ticket_action},
             conversation_id => $conversation_id,
             thinking        => [],
-        }));
+        }, %early_persist_ctx);
+        $c->res->body(encode_json($payload));
         return;
     }
 
@@ -1499,7 +1572,7 @@ sub chat :Local :Args(0) {
                 'ai2_chat', "TodoCreate try_chat_create threw: $@");
         }
         if ($todo_hit && $todo_hit->{handled}) {
-            $c->res->body(encode_json({
+            my $payload = $self->_persist_early_chat($c, {
                 success         => $todo_hit->{success} ? 1 : 0,
                 response        => $todo_hit->{response} // '',
                 model           => $todo_hit->{model} // '(todo-create)',
@@ -1509,7 +1582,8 @@ sub chat :Local :Args(0) {
                 todo_action     => $todo_hit->{todo_action},
                 conversation_id => $conversation_id,
                 thinking        => [],
-            }));
+            }, %early_persist_ctx);
+            $c->res->body(encode_json($payload));
             return;
         }
     }
@@ -1525,7 +1599,7 @@ sub chat :Local :Args(0) {
             'ai2_chat', "PageCreate try_chat_create threw: $@");
     }
     if ($page_hit && $page_hit->{handled}) {
-        $c->res->body(encode_json({
+        my $payload = $self->_persist_early_chat($c, {
             success         => $page_hit->{success} ? 1 : 0,
             response        => $page_hit->{response} // '',
             model           => $page_hit->{model} // '(page-create)',
@@ -1534,7 +1608,8 @@ sub chat :Local :Args(0) {
             page_action     => $page_hit->{page_action},
             conversation_id => $conversation_id,
             thinking        => [],
-        }));
+        }, %early_persist_ctx);
+        $c->res->body(encode_json($payload));
         return;
     }
 
@@ -1550,7 +1625,7 @@ sub chat :Local :Args(0) {
             'ai2_chat', "InvoiceCreate try_chat_create threw: $@");
     }
     if ($inv_hit && $inv_hit->{handled}) {
-        $c->res->body(encode_json({
+        my $payload = $self->_persist_early_chat($c, {
             success         => $inv_hit->{success} ? 1 : 0,
             response        => $inv_hit->{response} // '',
             model           => $inv_hit->{model} // '(invoice-create)',
@@ -1560,7 +1635,8 @@ sub chat :Local :Args(0) {
             invoice_action  => $inv_hit->{invoice_action},
             conversation_id => $conversation_id,
             thinking        => [],
-        }));
+        }, %early_persist_ctx);
+        $c->res->body(encode_json($payload));
         return;
     }
 
@@ -1577,7 +1653,7 @@ sub chat :Local :Args(0) {
             'ai2_chat', "Scheduler try_chat_schedule threw: $@");
     }
     if ($sched_hit && $sched_hit->{handled}) {
-        $c->res->body(encode_json({
+        my $payload = $self->_persist_early_chat($c, {
             success          => $sched_hit->{success} ? 1 : 0,
             response         => $sched_hit->{response} // '',
             model            => $sched_hit->{model} // '(scheduler)',
@@ -1587,7 +1663,8 @@ sub chat :Local :Args(0) {
             schedule_action  => $sched_hit->{schedule_action},
             conversation_id  => $conversation_id,
             thinking         => [],
-        }));
+        }, %early_persist_ctx);
+        $c->res->body(encode_json($payload));
         return;
     }
 
@@ -1608,7 +1685,7 @@ sub chat :Local :Args(0) {
                 'ai2_chat', "CodeRead try_chat_read threw: $@");
         }
         if ($read_hit && $read_hit->{handled}) {
-            $c->res->body(encode_json({
+            my $payload = $self->_persist_early_chat($c, {
                 success          => $read_hit->{success} ? 1 : 0,
                 response         => $read_hit->{response} // '',
                 model            => $read_hit->{model} // '(code-read)',
@@ -1617,7 +1694,8 @@ sub chat :Local :Args(0) {
                 files_read       => $read_hit->{files_read} || [],
                 conversation_id  => $conversation_id,
                 thinking         => [],
-            }));
+            }, %early_persist_ctx);
+            $c->res->body(encode_json($payload));
             return;
         }
     }
@@ -1634,7 +1712,7 @@ sub chat :Local :Args(0) {
         $self->logging->log_with_details($c, 'error', __FILE__, __LINE__, 'ai2_chat', "GitFix threw: $@");
     }
     if ($gitfix_hit && $gitfix_hit->{handled}) {
-        $c->res->body(encode_json({
+        my $payload = $self->_persist_early_chat($c, {
             success => $gitfix_hit->{success} ? 1 : 0,
             response => $gitfix_hit->{response} // '',
             model => $gitfix_hit->{model} // '(router-gitfix)',
@@ -1642,7 +1720,9 @@ sub chat :Local :Args(0) {
             git_fix_proposal => $gitfix_hit->{git_fix_proposal} || 0,
             verification_steps => $gitfix_hit->{verification_steps} || [],
             conversation_id => $conversation_id,
-        }));
+            thinking => $gitfix_hit->{thinking} || [],
+        }, %early_persist_ctx);
+        $c->res->body(encode_json($payload));
         return;
     }
 
@@ -1651,7 +1731,8 @@ sub chat :Local :Args(0) {
     # UI button uses) so the question is answerable from Chat-with-AI too.
     # Triggered by the 'focustune' agent_id OR a natural-language intent.
     # Programming/coding agents in AI Editor must not divert to FocusTune on plan/build words.
-    my $editor_prog = Comserv::Model::AI2::ModelPick->is_editor_agent($agent_id) ? 1 : 0;
+    # AF-11: the Page & newsletter helper (editor role) is not a Focus-Tune agent either.
+    my $editor_prog = (Comserv::Model::AI2::ModelPick->is_editor_agent($agent_id) || lc($agent_id) eq 'page_newsletter_helper') ? 1 : 0;
     # Admin tool: FocusTune reads the todo queue; Guests never get it.
     my $is_focus = (!$is_guest_chat) && (!$editor_prog) && ((lc($agent_id) eq 'focustune')
         || ($prompt =~ /\b(top\s*5|top five|most important|should i (do|work on|tackle)|what (todo|todos) (should|to) i|priorit)/i
@@ -1667,8 +1748,16 @@ sub chat :Local :Args(0) {
         # the UI (no silent default). If none supplied, surface a clear error.
         my $req_model = $model || '';
         unless ($req_model) {
-            $c->res->body(encode_json({ success => 0, error => 'Select a model',
-                detail => 'The Focus-Tune agent needs an explicit model (no default). Pick one in the chat model dropdown.' }));
+            my $payload = $self->_persist_early_chat($c, {
+                success         => 0,
+                error           => 'Select a model',
+                detail          => 'The Focus-Tune agent needs an explicit model (no default). Pick one in the chat model dropdown.',
+                agent_id        => 'focustune',
+                provider        => 'ai2-focustune',
+                conversation_id => $conversation_id,
+                thinking        => [],
+            }, %early_persist_ctx);
+            $c->res->body(encode_json($payload));
             return;
         }
         my $can_select = 0;
@@ -1678,11 +1767,13 @@ sub chat :Local :Args(0) {
 
         my $raw = $tune->run_one($c, { name => $req_model }, $system, $user_prompt, $can_select);
         my $parsed = $tune->parse_result($c, $raw, $top, $rbid, $now_epoch);
-        my $payload = {
+        my $payload = $self->_persist_early_chat($c, {
             %$parsed,
-            agent_id => 'focustune',
-            note => 'Top-5-by-function from the AI Focus-Tune brain (shared with /api/focus/top5). Advisory only — does not reorder or mutate todos.',
-        };
+            agent_id        => 'focustune',
+            provider        => $parsed->{provider} // 'ai2-focustune',
+            conversation_id => $conversation_id,
+            note => 'Top-5-by-function from the AI Focus-Tune brain (shared with /api/focus/top5). Advisory only - does not reorder or mutate todos.',
+        }, %early_persist_ctx);
         $c->res->body(encode_json($payload));
         return;
     }

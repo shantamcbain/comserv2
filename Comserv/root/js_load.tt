@@ -66,7 +66,7 @@
     Place this file include just before </body> in footer/layout
     ================================================ %]
 
-[%- SET cv = c.stash.css_v || c.stash.version || '20261127' -%]
+[%- SET cv = c.stash.css_v || c.stash.version || '20261215' -%]
 
 <!-- ================================================ -->
 <!-- CONFIRMED PRESENT FILES (as of 2026-06-30) -->
@@ -97,7 +97,12 @@
 
 <!-- Core utilities & common functionality (early load) -->
 <script src="/static/js/common/ui.js?v=[% cv %]" defer></script>
+<!-- Tab attention: amber icon badge + title flash while the tab is in the background
+     and the page needs the user (health, support chat, AI reply, failed post). -->
+<script src="/static/js/common/tab-attention.js?v=[% cv %]" defer></script>
+<script src="/static/js/common/scroll-memory.js?v=[% cv %]" defer></script>
 <script src="/static/js/common/form-filler.js?v=[% cv %]" defer></script>
+<script src="/static/js/common/tab-targets.js?v=[% cv %]" defer></script>
 <script src="/static/js/ai-common.js?v=[% cv %]" defer></script>
 <script src="/static/js/floating-buttons.js?v=[% cv %]" defer></script>
 
@@ -224,7 +229,7 @@
      git-dashboard.js so ComservGitDiff exists when bindFileDiff() runs. -->
 <script src="/static/js/git-diff-viewer.js?v=[% cv %]" defer></script>
 <link rel="stylesheet" href="/static/css/components/git-diff-viewer.css?v=[% cv %]">
-<script src="/static/js/git-dashboard.js?v=[% cv %]-hermes6" defer></script>
+<script src="/static/js/git-dashboard.js?v=[% cv %]-hermes8" defer></script>
 <script>
     // Give the git dashboard the same canonical catalog (with price_* / tier)
     // so model-select.js uses the fast path and shows real per-token cost,
@@ -277,9 +282,11 @@
 <script src="/static/js/page-ai-assist.js?v=[% cv %]" defer></script>
 [% END %]
 
-<!-- Health Kitchen dashboard: activity check-off -->
+<!-- Health Kitchen dashboard: activity check-off + the shared meal card controls
+     (root/healthkitchen/_meal_card.tt, also used by My day) -->
 [% IF c.request.uri.match('/healthkitchen') %]
 <script src="/static/js/healthkitchen/dashboard.js?v=[% cv %]" defer></script>
+<script src="/static/js/healthkitchen/meal-card.js?v=[% cv %]" defer></script>
 [% END %]
 
 <!-- Planning / Daily page JS (covers both /planning/daily and /Documentation/DailyPlan) -->

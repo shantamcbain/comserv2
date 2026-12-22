@@ -19,6 +19,7 @@ use Comserv::Util::TodoLog;
 use Comserv::Util::AccessCheck;
 use Comserv::Util::AI::UsageDedupe;
 use Comserv::Util::ApkDownload;
+use Crypt::URandom ();   # OS CSPRNG for API bearer tokens (no rand())
 
 # Resolve the default model for the AI Focus-Tune picker from the SAME shared
 # catalog every other AI surface uses (ModelCatalog::default_for) — NEVER a
@@ -2701,7 +2702,10 @@ sub api_planning_my_day :Path('planning/my_day') :Args(0) {
     # are always true in Perl, so they must be applied after grouping.
     my $agenda = eval {
         require Comserv::Util::DailyAgenda;
-        Comserv::Util::DailyAgenda->build(\@items, schema => $schema);
+        my $map = Comserv::Util::DailyAgenda->site_domain_map($schema);
+        Comserv::Util::DailyAgenda->build(
+            \@items, schema => $schema, site_domains => $map,
+        );
     };
     my $agenda_err = $@;
     if ($agenda_err || ref($agenda) ne 'HASH') {
@@ -2918,11 +2922,25 @@ sub _todo_to_hash {
     };
 }
 
+# 32-char bearer token from the OS CSPRNG (Crypt::URandom), NOT Perl's rand()
+# — rand() is a non-cryptographic PRNG whose state is guessable from a few
+# outputs, which made issued API tokens predictable.
+#
+# Output shape is unchanged: 32 characters from [a-zA-Z0-9-_]. Bytes are mapped
+# through the charset with rejection sampling above the largest multiple of the
+# charset size (64 = 4*16) so no character is favoured (a plain `byte % 64`
+# would not bias here, but rejecting keeps it correct if the charset changes).
 sub _generate_random_token {
     my @chars = ('a'..'z', 'A'..'Z', 0..9, '-', '_');
+    my $n     = scalar @chars;        # 64
+    my $limit = 256 - (256 % $n);     # 256 here: every byte is usable
     my $token = '';
-    for (1..32) {
-        $token .= $chars[int(rand(@chars))];
+    while (length($token) < 32) {
+        for my $byte (unpack('C*', Crypt::URandom::urandom(64))) {
+            next if $byte >= $limit;
+            $token .= $chars[$byte % $n];
+            last if length($token) >= 32;
+        }
     }
     return $token;
 }
@@ -4276,11 +4294,65 @@ sub api_db_apply_grants :Path('db/apply_grants') :Args(0) {
     my $ok = 1;
     my $err = '';
 
+    # ---- SQL injection guard ------------------------------------------------
+    # How the GRANT / CREATE USER SQL is assembled (policy and behaviour are
+    # unchanged — only the text construction):
+    #   * the database name is the only identifier that comes from outside; it is
+    #     validated with Comserv::Util::SqlIdent::check($name) and rejected (400)
+    #     when check() returns undef;
+    #   * the account names (comserv_app / comserv_admin) and the host ('%') are
+    #     fixed constants in this sub, not request input, so they are only quoted;
+    #   * every string literal (passwords, user@host identities) is escaped with
+    #     SqlIdent::quote_value($dbh, $value), so a quote/backslash can never
+    #     terminate the literal and no second statement can be appended.
+    require Comserv::Util::SqlIdent;
+    unless (Comserv::Util::SqlIdent->can('check') && Comserv::Util::SqlIdent->can('quote_value')) {
+        $self->logging->log_with_details($c, 'error', __FILE__, __LINE__,
+            'api_db_apply_grants', 'Comserv::Util::SqlIdent unavailable - refusing to build GRANT SQL');
+        $c->res->status(500);
+        $c->res->body(encode_json({ success => 0, error => 'SqlIdent helper unavailable' }));
+        return;
+    }
+    my $_reject = sub {
+        my ($what, $value) = @_;
+        # Never echo a password back; identifiers are safe to name in the error.
+        my $e = "Rejected $what"
+              . ($what eq 'password' ? '' : (defined $value ? ": '$value'" : ': undef'))
+              . ' (invalid characters or length)';
+        $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__,
+            'api_db_apply_grants', "Rejected $what (invalid identifier/literal)");
+        $c->res->status(400);
+        $c->res->body(encode_json({ success => 0, error => $e, database => $db, log => \@log }));
+        return;
+    };
+
+    my $db_ident = Comserv::Util::SqlIdent::check($db);
+    return $_reject->('database name', $db) unless defined $db_ident;
+
+    # The two accounts this endpoint provisions (constants, see note above).
+    my @accounts = (
+        { user => 'comserv_app',   host => '%', password => $app_password,   role => 'app'   },
+        { user => 'comserv_admin', host => '%', password => $admin_password, role => 'admin' },
+    );
+
+    my (@create_sql, %quoted);
+    for my $acct (@accounts) {
+        my $pw = Comserv::Util::SqlIdent::quote_value($dbh, $acct->{password});
+        return $_reject->('password', '') unless defined $pw;
+
+        # Quoted user@host identity, reused verbatim by CREATE USER and GRANT so
+        # both refer to the same account.
+        my $who = Comserv::Util::SqlIdent::quote_value($dbh, $acct->{user})
+                . '@' . Comserv::Util::SqlIdent::quote_value($dbh, $acct->{host});
+        $quoted{ $acct->{role} } = { who => $who, pw => $pw };
+
+        push @create_sql, "CREATE USER IF NOT EXISTS $who IDENTIFIED BY $pw";
+    }
+
     my @statements = (
-        "CREATE USER IF NOT EXISTS 'comserv_app'@'%' IDENTIFIED BY '$app_password'",
-        "CREATE USER IF NOT EXISTS 'comserv_admin'@'%' IDENTIFIED BY '$admin_password'",
-        "GRANT SELECT, INSERT, UPDATE, DELETE ON `$db`.* TO 'comserv_app'@'%'",
-        "GRANT ALL PRIVILEGES ON `$db`.* TO 'comserv_admin'@'%'",
+        @create_sql,
+        "GRANT SELECT, INSERT, UPDATE, DELETE ON `$db_ident`.* TO $quoted{app}{who}",
+        "GRANT ALL PRIVILEGES ON `$db_ident`.* TO $quoted{admin}{who}",
         "FLUSH PRIVILEGES",
     );
 
@@ -5300,6 +5372,251 @@ sub _api_healthkitchen_dashboard_run {
     $c->res->content_type('application/json; charset=utf-8');
     $c->res->body(encode_json($body));
     $c->detach;
+}
+
+=head2 api_commit_gate_events
+
+GET /api/commit_gate/events?since=YYYY-MM-DD&limit=500
+
+Read-only. Returns every recorded commit attempt plus a per-class tally. The
+weekly skill cron is the intended caller: it reads this, counts the classes that
+keep blocking commits, and sharpens the prevention skill.
+
+=cut
+
+sub api_commit_gate_events :Path('commit_gate/events') :Args(0) {
+    my ($self, $c) = @_;
+    $c->res->content_type('application/json');
+    my $gate = $self->_api_gate($c, module => 'todo', action => 'read', defer_site => 1) or return;
+
+    unless (($c->req->method || '') =~ /^(GET|HEAD)$/i) {
+        $c->res->status(405);
+        $c->res->body(encode_json({ success => 0, error => 'GET only' }));
+        return;
+    }
+
+    my $q     = $c->req->query_parameters;
+    my $since = $q->{since} // '';
+    $since = '' unless $since =~ /^\d{4}-\d{2}-\d{2}$/;
+    my $limit = $q->{limit} // 500;
+    $limit = 500 unless $limit =~ /^\d+$/ && $limit > 0;
+    $limit = 2000 if $limit > 2000;
+
+    require Comserv::Util::CommitGate;
+    my $rs = eval { $c->model('DBEncy')->resultset('CommitGateEvent') };
+    my $rows = eval {
+        $rs or die "no resultset\n";
+        my $where = $since ? { created_at => { '>=' => "$since 00:00:00" } } : {};
+        [ $rs->search($where, { order_by => { -desc => 'id' }, rows => $limit })->all ];
+    };
+    if (!$rows) {
+        # Most likely the table has not been created yet (schema-compare Create
+        # Table is a human click). Not a server fault: say what to do instead of
+        # filing an error-audit todo.
+        $c->res->body(encode_json({
+            success => 0,
+            error   => 'commit_gate_event is not readable yet. Create the table in /admin/schema_compare (Result files without tables -> CommitGateEvent -> Create Table).',
+            detail  => substr("$@", 0, 200),
+        }));
+        return;
+    }
+
+    my @events = map {
+        my $r = $_;
+        {
+            id             => $r->id,
+            cycle_id       => $r->cycle_id,
+            attempt        => $r->attempt,
+            created_at     => ($r->created_at ? '' . $r->created_at : undef),
+            branch         => $r->branch,
+            username       => $r->username,
+            todo_record_id => $r->todo_record_id,
+            log_id         => $r->log_id,
+            msg_secs       => $r->msg_secs,
+            review_secs    => $r->review_secs,
+            commit_secs    => $r->commit_secs,
+            fix_secs       => $r->fix_secs,
+            total_secs     => $r->total_secs,
+            blocked        => $r->blocked,
+            resolved       => $r->resolved,
+            finding_count  => $r->finding_count,
+            worst_severity => $r->worst_severity,
+            classes        => $r->classes,
+            findings       => (eval { JSON->new->decode($r->findings_json // '[]') } || []),
+            fix_report     => $r->fix_report,
+        }
+    } @$rows;
+
+    $c->res->body(encode_json({
+        success => 1,
+        since   => $since,
+        count   => scalar @events,
+        events  => \@events,
+        tally   => Comserv::Util::CommitGate::tally(\@events),
+    }));
+}
+
+=head2 api_commit_gate_fix_report
+
+POST /api/commit_gate/fix_report
+  { cycle_id, notes, fix_mins?, actor? }
+
+The agent's "what was done" hook. The event row is written by the commit request
+itself; this fills in the part only the fixer knows: how long the fix took and
+what changed. The account is appended to the cycle's measured work-log row too,
+which is where a human reads it later.
+
+Graceful 404 for an unknown cycle (a stale page must not file an error todo).
+
+=cut
+
+sub api_commit_gate_fix_report :Path('commit_gate/fix_report') :Args(0) {
+    my ($self, $c) = @_;
+    $c->res->content_type('application/json');
+    my $gate = $self->_api_gate($c, module => 'todo', action => 'update', defer_site => 1) or return;
+
+    unless (($c->req->method || '') =~ /^POST$/i) {
+        $c->res->status(405);
+        $c->res->body(encode_json({ success => 0, error => 'POST only' }));
+        return;
+    }
+
+    my $data     = $self->_api_json_body($c);
+    my $cycle_id = $data->{cycle_id} // '';
+    my $notes    = $data->{notes} // $data->{summary} // '';
+    my $actor    = _api_actor($gate, $data->{actor});
+    unless ($cycle_id =~ /^[A-Za-z0-9_-]{8,40}$/) {
+        $c->res->status(400);
+        $c->res->body(encode_json({ success => 0, error => 'Missing or malformed cycle_id' }));
+        return;
+    }
+    $notes = substr($notes, 0, 4000) if length $notes > 4000;
+
+    my $fix_mins = $data->{fix_mins};
+    my $fix_secs = (defined $fix_mins && "$fix_mins" =~ /^\d+$/) ? $fix_mins * 60 : undef;
+    $fix_secs = 7200 if defined $fix_secs && $fix_secs > 7200;
+
+    my $rs  = eval { $c->model('DBEncy')->resultset('CommitGateEvent') };
+    my $row = $rs ? eval {
+        $rs->search({ cycle_id => $cycle_id }, { order_by => { -desc => 'id' }, rows => 1 })->first;
+    } : undef;
+
+    unless ($row) {
+        $c->res->status(404);
+        $c->res->body(encode_json({ success => 0, error => "No recorded attempt for cycle $cycle_id" }));
+        return;
+    }
+
+    my %set = (actor => $actor);
+    $set{fix_secs}   = $fix_secs if defined $fix_secs;
+    $set{fix_report} = $notes    if length $notes;
+    my $ok = eval { $row->update(\%set); 1 };
+    if (!$ok) {
+        $self->logging->log_with_details($c, 'error', __FILE__, __LINE__,
+            'api_commit_gate_fix_report', "update failed: $@");
+        $c->res->status(500);
+        $c->res->body(encode_json({ success => 0, error => 'Could not record the fix report' }));
+        return;
+    }
+
+    # Put the account where a human will read it: on the cycle's measured log row
+    # and as a FIX line in the ledger.
+    if (length $notes) {
+        if ($row->log_id) {
+            my $log = eval { $c->model('DBEncy')->resultset('Log')->find($row->log_id) };
+            if ($log) {
+                my $cur = $log->comments // '';
+                eval { $log->update({ comments => $cur . " What the fixer did: $notes" }) };
+            }
+        }
+        require Comserv::Util::CommitGate;
+        my $root = '' . $c->path_to('');
+        $root =~ s{/$}{};
+        my $ledger = Comserv::Util::CommitGate::ledger_todo_id($root);
+        require DateTime;
+        my $day = DateTime->now(time_zone => 'UTC')->ymd;
+        Comserv::Util::CommitGate::append_ledger($c, $ledger, [
+            sprintf('%s | info | FIX | cycle %s | +%s min | %s',
+                $day, substr($cycle_id, 0, 8),
+                (defined $fix_mins && "$fix_mins" =~ /^\d+$/ ? $fix_mins : '?'),
+                substr($notes, 0, 200)),
+        ]);
+    }
+
+    $c->res->body(encode_json({
+        success  => 1,
+        cycle_id => $cycle_id,
+        attempt  => $row->attempt,
+        fix_secs => $row->fix_secs,
+        log_id   => $row->log_id,
+    }));
+}
+
+=head2 api_todo_log_measured_work
+
+POST /api/todo/log_measured_work
+  { record_id, minutes, summary?, actor? }
+
+Bills work whose duration another process MEASURED (a build clock, a commit cycle)
+as its own completed log row. It deliberately does not touch todo status or any
+open window: closing the agent's open log for it would end a session mid-work.
+Use close_log when the caller is the one working.
+
+=cut
+
+sub api_todo_log_measured_work :Path('todo/log_measured_work') :Args(0) {
+    my ($self, $c) = @_;
+    $c->res->content_type('application/json');
+    my $gate = $self->_api_gate($c, module => 'todo', action => 'update', defer_site => 1) or return;
+
+    unless (($c->req->method || '') =~ /^POST$/i) {
+        $c->res->status(405);
+        $c->res->body(encode_json({ success => 0, error => 'POST only' }));
+        return;
+    }
+
+    my $data      = $self->_api_json_body($c);
+    my $record_id = $data->{record_id};
+    my $minutes   = $data->{minutes};
+    unless ($record_id && defined $minutes && "$minutes" =~ /^\d+$/ && $minutes >= 1) {
+        $c->res->status(400);
+        $c->res->body(encode_json({ success => 0, error => 'record_id and minutes (>=1) are required' }));
+        return;
+    }
+    my $body_actor = $data->{actor} // $data->{username};
+    my $username   = _api_actor($gate, $body_actor);
+    my $via_note   = _api_via_note($gate, $body_actor);
+
+    my $res = eval {
+        Comserv::Util::TodoLog->log_measured_work($c,
+            record_id => $record_id,
+            username  => $username,
+            minutes   => $minutes,
+            abstract  => $data->{abstract},
+            summary   => ($data->{summary} // '') . ($via_note ? " $via_note" : ''),
+        );
+    };
+    if ($@ || !$res || !$res->{success}) {
+        my $err = $@ || ($res && $res->{message}) || 'unknown error';
+        # An unknown todo is a client error, not a server fault.
+        if ("$err" =~ /Todo not found/) {
+            $c->res->status(404);
+            $c->res->body(encode_json({ success => 0, error => "Todo $record_id not found" }));
+            return;
+        }
+        $self->logging->log_with_details($c, 'error', __FILE__, __LINE__,
+            'api_todo_log_measured_work', "Failed measured log for todo $record_id: $err");
+        $c->res->body(encode_json({ success => 0, error => "$err" }));
+        return;
+    }
+
+    $self->logging->log_with_details($c, 'info', __FILE__, __LINE__, 'api_todo_log_measured_work',
+        "Billed measured $res->{duration_mins} min on log $res->{log_id} for todo $record_id by $username");
+    $c->res->body(encode_json({
+        success       => 1,
+        log_id        => $res->{log_id},
+        duration_mins => $res->{duration_mins},
+    }));
 }
 
 1;

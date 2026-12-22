@@ -7,7 +7,7 @@
    category = 'developer'
    tags = 'server, development, cpanfile, dependencies, perlbrew'
 %]
-[% PageVersion = 'admintopmenu.tt,v 0.13 2026/12/03 shanta Exp shanta ' %]
+[% PageVersion = 'admintopmenu.tt,v 0.14 2026/12/05 shanta Exp shanta ' %]
 [% IF debug == 1 %]
     [%# PageVersion %]
     [% #INCLUDE 'debug.tt' %]
@@ -121,6 +121,7 @@
                 <a href="/documentation?category=changelog"><i class="icon-changelog"></i>Changelog</a>
                 <a href="/planning/daily"><i class="icon-calendar"></i>Daily Plan</a>
                 <a href="/Documentation/Planning"><i class="icon-planning"></i>Planning</a>
+                <a href="/admin/code_audit"><i class="icon-shield"></i>Weekly Code Audit</a>
                 <a href="/documentation?category=tutorials"><i class="icon-tutorial"></i>Tutorials</a>
                 <a href="/documentation?category=user_guides"><i class="icon-user-guide"></i>User Guides</a>
                 [% IF c.session.roles.grep('admin').size || c.session.roles.grep('developer').size %]

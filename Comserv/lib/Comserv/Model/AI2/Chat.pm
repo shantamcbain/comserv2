@@ -264,7 +264,8 @@ sub build_system_prompt {
     my $uname = eval { $c->session->{username} } || '';
     require Comserv::Model::AI2::ChatIntent;
     my $editor_agent = Comserv::Model::AI2::ChatIntent::is_editor_agent($args{agent_id})
-        || $args{skip_app_writes};
+        || $args{skip_app_writes}
+        || (lc($args{agent_id} // '') eq 'page_newsletter_helper');   # AF-11
     if ($uname && lc($uname) ne 'guest' && !$editor_agent) {
         my $hd_contract = eval {
             require Comserv::Model::AI2::HelpDeskTicketCreate;
@@ -551,14 +552,86 @@ sub process {
     push @thinking, 'agent_id=' . ($args{agent_id} // '(none)');
 
     require Comserv::Model::AI2::ChatIntent;
+    # AF-11: the Page & newsletter helper (agent page_newsletter_helper) is for
+    # content editors. Its chat must not be hijacked by the todo / ticket /
+    # invoice intercepts ("write a newsletter about the new invoice feature").
+    # Whether the caller may actually use it is checked below (agent_allowed).
+    my $helper_agent = eval {
+        require Comserv::Model::AI2::EditorTools;
+        Comserv::Model::AI2::EditorTools->is_helper_agent($args{agent_id});
+    } ? 1 : 0;
     my $editor_todo_skip = Comserv::Model::AI2::ChatIntent::is_editor_agent($args{agent_id})
-        || $args{skip_app_writes};
+        || $args{skip_app_writes} || $helper_agent;
 
     # Declare early so visible for both enrich skipping and the later editor
     # process trace append (the latter was causing the "Global symbol" compile error).
     my $surface   = $args{surface} || '';
     my $is_editor = ($surface eq 'editor')
         || Comserv::Model::AI2::ChatIntent::is_editor_agent($args{agent_id});
+
+    # AF-11: a pending Page / newsletter-draft preview waits for the user's own
+    # next message ("OK", "confirm CODE", "cancel"). The model cannot confirm
+    # for the user. Any other message discards the pending preview.
+    my $et_hit = eval {
+        require Comserv::Model::AI2::EditorTools;
+        my $etools = eval { $c->model('AI2::EditorTools') };
+        $etools = Comserv::Model::AI2::EditorTools->new if !$etools || !ref $etools;
+        $etools->try_chat_confirm($c, prompt => $prompt);
+    };
+    if ($@) {
+        $self->logging->log_with_details($c, 'error', __FILE__, __LINE__, 'process',
+            "EditorTools try_chat_confirm threw: $@");
+    }
+    if ($et_hit && $et_hit->{handled}) {
+        push @thinking, 'Handled by editor tools (no LLM)';
+        return $self->_persist_early_return($c, \%args, {
+            success             => 1,
+            response            => $et_hit->{response} // '',
+            model               => $et_hit->{model} // '(editor-tools)',
+            provider            => $et_hit->{provider} // 'ai2-editor-tools',
+            editor_tool_action  => $et_hit->{editor_tool_action},
+            thinking            => \@thinking,
+        });
+    }
+
+    # A meal or drink the user says they already had is a write, not a question
+    # (todo #3031). Same writer as the Done button, so typed or spoken ("I had a
+    # coffee", "I ate breakfast at Denny's") behaves identically. Never for the AI
+    # Editor, the page/newsletter helper, or when the caller asked us not to write.
+    if ( !$editor_todo_skip
+        && Comserv::Model::AI2::ChatIntent::looks_like_meal_log($prompt) )
+    {
+        require Comserv::Model::AI2::HealthKitchen;
+        my $meal = eval { Comserv::Model::AI2::HealthKitchen->handle( $c, $prompt ) };
+        if ( my $err = $@ ) {
+            $self->logging->log_with_details( $c, 'error', __FILE__, __LINE__, 'process',
+                "HealthKitchen meal intent threw: $err" );
+        }
+        if ( $meal && $meal->{ok} ) {
+            push @thinking, 'Handled by Health Kitchen meal log (no LLM)';
+            return {
+                success            => 1,
+                response           => $meal->{reply} // '',
+                model              => '(healthkitchen)',
+                provider           => 'ai2-healthkitchen',
+                healthkitchen_slot => $meal->{slot},
+                thinking           => \@thinking,
+            };
+        }
+        # The intent matched but nothing was written. Say so HERE: letting the prompt
+        # fall through to the model lets it answer as if the meal had been logged, and
+        # the user never learns why the write failed (not logged in, rollback, ...).
+        push @thinking, 'Health Kitchen meal intent matched but the write failed';
+        return {
+            success  => 1,
+            response => ( $meal && $meal->{reply} )
+                ? $meal->{reply}
+                : 'I could not log that meal, so nothing was recorded.',
+            model    => '(healthkitchen)',
+            provider => 'ai2-healthkitchen',
+            thinking => \@thinking,
+        };
+    }
 
     # HelpDesk-ticket AGENT first — must beat TodoCreate when the prompt
     # mentions both "ticket" and "todo" (3180 / 6510 hijack).
@@ -582,14 +655,14 @@ sub process {
         $self->logging->log_with_details($c, 'info', __FILE__, __LINE__, 'process',
             'HelpDesk-ticket agent handled chat (no LLM)');
         push @thinking, 'Handled by HelpDesk-ticket agent (no LLM)';
-        return {
+        return $self->_persist_early_return($c, \%args, {
             success       => 1,
             response      => $hd_hit->{response} // '',
             model         => $hd_hit->{model} // '(helpdesk-ticket-create)',
             provider      => $hd_hit->{provider} // 'ai2-helpdesk',
             ticket_action => $hd_hit->{ticket_action},
             thinking      => \@thinking,
-        };
+        });
     }
 
     # Todo-create AGENT (in-chat job). Deterministic — does NOT use the
@@ -612,14 +685,14 @@ sub process {
             $self->logging->log_with_details($c, 'info', __FILE__, __LINE__, 'process',
                 'Todo-create agent handled chat (no LLM)');
             push @thinking, 'Handled by Todo-create agent (no LLM)';
-            return {
+            return $self->_persist_early_return($c, \%args, {
                 success     => 1,
                 response    => $todo_hit->{response} // '',
                 model       => $todo_hit->{model} // '(todo-create)',
                 provider    => $todo_hit->{provider} // 'ai2-todo',
                 todo_action => $todo_hit->{todo_action},
                 thinking    => \@thinking,
-            };
+            });
         }
     }
 
@@ -638,14 +711,14 @@ sub process {
         $self->logging->log_with_details($c, 'info', __FILE__, __LINE__, 'process',
             'Invoice-create agent handled chat (no LLM)');
         push @thinking, 'Handled by Invoice-create agent (no LLM)';
-        return {
+        return $self->_persist_early_return($c, \%args, {
             success        => 1,
             response       => $inv_hit->{response} // '',
             model          => $inv_hit->{model} // '(invoice-create)',
             provider       => $inv_hit->{provider} // 'ai2-invoice',
             invoice_action => $inv_hit->{invoice_action},
             thinking       => \@thinking,
-        };
+        });
     }
 
     # Consignment AGENT. Shanta's consignment model is fixed (partner sells,
@@ -666,14 +739,14 @@ sub process {
         $self->logging->log_with_details($c, 'info', __FILE__, __LINE__, 'process',
             'Consignment agent handled chat (no LLM)');
         push @thinking, 'Handled by Consignment agent (no LLM)';
-        return {
+        return $self->_persist_early_return($c, \%args, {
             success            => 1,
             response           => $cons_hit->{response} // '',
             model              => $cons_hit->{model} // '(consignment)',
             provider           => $cons_hit->{provider} // 'ai2-consignment',
             consignment_action => $cons_hit->{consignment_action},
             thinking           => \@thinking,
-        };
+        });
     }
 
     # Code-read AGENT. Hy3 invents "I have no filesystem access" — do not
@@ -696,14 +769,14 @@ sub process {
         push @thinking, 'Handled by Code-read agent (no LLM)';
         push @thinking, 'files_read=' . join(', ', @{ $read_hit->{files_read} || [] })
             if $read_hit->{files_read} && @{ $read_hit->{files_read} };
-        return {
+        return $self->_persist_early_return($c, \%args, {
             success    => 1,
             response   => $read_hit->{response} // '',
             model      => $read_hit->{model} // '(code-read)',
             provider   => $read_hit->{provider} // 'ai2-coderead',
             files_read => $read_hit->{files_read} || [],
             thinking   => \@thinking,
-        };
+        });
     }
 
     my $username  = $c->session->{username}  || 'Guest';
@@ -791,6 +864,7 @@ sub process {
                 : eval {
                     $code_read->prepare_turn($c,
                         prompt       => $prompt,
+                        model        => $args{model},
                         page_path    => $args{page_path} || '',
                         page_content => $args{page_content} || '',
                     );
@@ -804,13 +878,17 @@ sub process {
                 push @files_read, @{ $prep->{files_read} || [] };
                 $code_skip = $prep->{skip};
                 # 2026-10-15: add the code that shows how the open page works
-                # (rendering controller sub, Site.pm, chat route), 90K total cap.
+                # (rendering controller sub, Site.pm, chat route). Budget is the
+                # reader's total_prompt_chars cap (data/ai_editor_reader.json,
+                # per model) minus what the user prompt already spends.
                 my $rel = eval {
                     $code_read->related_context($c,
                         prompt => $prompt,
                         open   => $args{page_path} || '',
+                        model  => $args{model},
                         skip   => { %{ $prep->{skip} || {} }, %have },
-                        budget => 90000 - length($prompt),
+                        budget => $code_read->total_prompt_chars($c, $args{model})
+                                  - length($prompt),
                     );
                 };
                 if ($rel && $rel->{blocks}) {
@@ -826,6 +904,24 @@ sub process {
                 }
             }
         }
+    }
+
+    # AF-11: server-built context for the Page & newsletter helper (current site
+    # and the newsletters this editor may use). Only when agent_allowed kept the
+    # agent, i.e. the caller has the editor/admin/developer role on this site.
+    if ($helper_agent && lc($args{agent_id} // '') eq 'page_newsletter_helper') {
+        my $ctx = eval {
+            my $etools = eval { $c->model('AI2::EditorTools') };
+            $etools = Comserv::Model::AI2::EditorTools->new if !$etools || !ref $etools;
+            $etools->context_block($c);
+        };
+        if ($@) {
+            $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__, 'process',
+                "EditorTools context_block failed: $@");
+        }
+        $args{page_context} = join("\n\n", grep { defined $_ && length $_ } $args{page_context}, $ctx) if $ctx;
+        $args{_auto_enrich_done} = 1;     # no web enrich for page/newsletter drafting
+        delete $args{use_search};
     }
 
     my $messages = $self->build_messages($args{history}, $prompt);
@@ -890,8 +986,8 @@ sub process {
         ? eval { $grounding->prepare_turn($c, prompt => $prompt, args => \%args, thinking => \@thinking) }
         : undef;
     if ($gturn && $gturn->{enforce}) {
-        return $grounding->miss_reply($c, $gturn, args => \%args,
-            duration_ms => _aimps_elapsed_ms($t0), thinking => \@thinking) if $gturn->{miss};
+        return $self->_persist_early_return($c, \%args, $grounding->miss_reply($c, $gturn, args => \%args,
+            duration_ms => _aimps_elapsed_ms($t0), thinking => \@thinking)) if $gturn->{miss};
         $messages = $gturn->{messages} if $gturn->{messages};
         @herb_citations = ();       # grounded turn replaces the payload: no unlabelled herb context/citations
         $args{_auto_enrich_done} = 1;
@@ -1029,7 +1125,7 @@ sub process {
 
     if ($resp && $resp->{refused}) {
         push @thinking, 'Local harm refusal; not sent to a provider';
-        return {
+        return $self->_persist_early_return($c, \%args, {
             success  => $resp->{success} ? 1 : 0,
             refused  => 1,
             response => $resp->{response} // '',
@@ -1037,7 +1133,7 @@ sub process {
             provider => 'local-refusal',
             model    => 'harm-refusal',
             thinking => \@thinking,
-        };
+        });
     }
 
     unless ($resp && $resp->{success}) {
@@ -1066,7 +1162,15 @@ sub process {
         my $public = eval { $c->model('AI2::Router')->_user_facing_error($resp->{error}) }
                   || 'The AI provider did not complete this turn. Try again or pick another model.';
         push @thinking, 'Provider failed: ' . ($resp->{error} // $public);
-        return { success => 0, error => $public, thinking => \@thinking };
+        # $provider_name and $use_model are the lexicals from
+        # select_provider_and_model earlier in process().
+        return $self->_persist_early_return($c, \%args, {
+            success  => 0,
+            error    => $public,
+            model    => $use_model // '',
+            provider => $provider_name // '',
+            thinking => \@thinking,
+        });
     }
 
     push @thinking, 'Provider responded'
@@ -1107,9 +1211,10 @@ sub process {
     # Coding agent: if the model asked [READ_FILE:], load and continue (bounded).
     if ($code_read && $resp && $resp->{success} && !$args{_page_debug}) {
         my $loop = 0;
-        my $max_fu = eval { $code_read->max_followups } || 2;
+        my $max_fu = eval { $code_read->max_followups($c, $use_model) } || 2;
         while ($loop < $max_fu) {
-            my $fu = eval { $code_read->follow_up_context($c, $resp->{response}, $code_skip) };
+            my $fu = eval { $code_read->follow_up_context($c, $resp->{response}, $code_skip,
+                model => $use_model) };
             if ($@) {
                 $self->logging->log_with_details($c, 'error', __FILE__, __LINE__, 'process',
                     "CodeRead follow_up_context threw: $@");
@@ -1141,6 +1246,29 @@ sub process {
     # Skipped when the Router already ran it as the failover post-check.
     if ($gturn && $gturn->{enforce} && $resp && $resp->{success} && !$resp->{postchecked}) {
         $resp->{response} = $grounding->finish_turn($c, $gturn, $resp->{response} // '', \@thinking);
+    }
+
+    # AF-11: Page & newsletter helper. Strip the model's action block, check the
+    # role for this site, and replace it with a server-built preview (or the
+    # feature-guide list). Creates nothing; the user must reply OK.
+    my $editor_tool_action;
+    if ($helper_agent && $resp && $resp->{success}) {
+        my $pr = eval {
+            my $etools = eval { $c->model('AI2::EditorTools') };
+            $etools = Comserv::Model::AI2::EditorTools->new if !$etools || !ref $etools;
+            $etools->process_reply($c, agent_id => $args{agent_id}, response => $resp->{response} // '');
+        };
+        if ($@ || !$pr) {
+            $self->logging->log_with_details($c, 'error', __FILE__, __LINE__, 'process',
+                "EditorTools process_reply failed: " . ($@ || 'no result'));
+            # Fail closed: never show a raw action block.
+            $resp->{response} = Comserv::Model::AI2::EditorTools->strip_action_blocks($resp->{response} // '');
+        } else {
+            $resp->{response} = $pr->{response};
+            $editor_tool_action = $pr->{action};
+            push @thinking, 'Editor tool: ' . ($pr->{action}{tool} // '') . ' -> ' . ($pr->{action}{status} // '')
+                if $pr->{action};
+        }
     }
 
     # ── Auto-enrich when in-app context is insufficient (Shanta 2026-09-14) ──
@@ -1399,9 +1527,9 @@ sub process {
     }
 
 
-    # Every exchange is one user row + one assistant row. Early controller
-    # returns (GitFix, CodeRead, ticket/todo intercepts) call the same method
-    # so a turn cannot vanish before this block.
+    # One save for a turn that reached the model. Controller early returns
+    # persist and return before process() is called. process() early returns
+    # call _persist_early_return and return, so they never reach this call.
     my $saved_ex = $self->persist_exchange($c,
         prompt             => $prompt,
         response           => $resp->{response} // '',
@@ -1519,6 +1647,7 @@ sub process {
         all_exhausted   => $resp->{all_exhausted},
         finish_reason   => $resp->{finish_reason},
         reply_cut       => $resp->{reply_cut} ? 1 : 0,
+        ($editor_tool_action ? (editor_tool_action => $editor_tool_action) : ()),
         ($quota_msg ? (system_warning => $quota_msg, quota_switched => 1) : ()),
     };
 }
@@ -1838,6 +1967,46 @@ sub user_prompt_record {
         files => \@files,
         full  => $full,
     };
+}
+
+# Todo #2744: persist early returns inside Chat::process() so no handled turn
+# (EditorTools, HelpDesk, Todo, Invoice, Consignment, CodeRead, Grounding miss,
+# provider refusal/error) vanishes before the normal end-of-process persist.
+# This returns, so the end-of-process persist_exchange does not run again.
+# Controller::AI2 early returns call this same method and never call process().
+sub _persist_early_return {
+    my ($self, $c, $args, $res) = @_;
+    return $res unless ref($res) eq 'HASH';
+    my $reply = (defined $res->{response} && length $res->{response})
+        ? "$res->{response}"
+        : (defined $res->{error} && length $res->{error} ? "[Error] $res->{error}" : '');
+    my $saved = eval {
+        $self->persist_exchange($c,
+            prompt             => $args->{prompt} // '',
+            response           => $reply,
+            conversation_id    => $res->{conversation_id} // $args->{conversation_id},
+            agent_id           => $args->{agent_id},
+            model              => $res->{model} // $args->{model} // '',
+            provider           => $res->{provider} // '',
+            phase              => $args->{phase},
+            page_path          => $args->{page_path},
+            project_id         => $args->{project_id},
+            task_id            => $args->{task_id},
+            audio_file_id      => $args->{audio_file_id},
+            transcript_file_id => $args->{transcript_file_id},
+            thinking           => $res->{thinking} || [],
+        );
+    };
+    if ($@) {
+        $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__,
+            '_persist_early_return', "persist_exchange failed: $@");
+    }
+    if ($saved && ref($saved) eq 'HASH') {
+        $res->{conversation_id} = $saved->{conversation_id} if $saved->{conversation_id};
+        $res->{title}           = $saved->{title}           if defined $saved->{title} && !defined $res->{title};
+        $res->{created_at}      = $saved->{created_at}      if $saved->{created_at} && !$res->{created_at};
+    }
+    return $res;
 }
 
 # Write one exchange: the user prompt and the reply that was returned.

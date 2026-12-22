@@ -392,7 +392,7 @@
         </div>
 
         <!-- Right Chat Sidebar (resizable + detachable) -->
-        <div id="ai-chat-sidebar" class="chat-sidebar right-tool-window" data-right-panel-host="chat" style="width:var(--ai-chat-w,320px); min-width:220px; max-width:70vw; background:#313335; color:#ddd; display:flex; flex-direction:column; border-left:1px solid #555; position:relative;">
+        <div id="ai-chat-sidebar" class="chat-sidebar right-tool-window" data-right-panel-host="chat" data-conversation-id="[% (c.session.current_conversation_id OR '') | html %]" style="width:var(--ai-chat-w,320px); min-width:220px; max-width:70vw; background:#313335; color:#ddd; display:flex; flex-direction:column; border-left:1px solid #555; position:relative;">
             <!-- Resize handle (drag left edge to resize) -->
             <div id="ai-chat-resize" title="Drag to resize" style="position:absolute; left:-3px; top:0; bottom:0; width:6px; cursor:col-resize; z-index:5;"></div>
             <div class="chat-header" style="padding:6px 10px; background:#2b2b2b; font-weight:bold; display:flex; align-items:center; justify-content:space-between;">
@@ -403,6 +403,12 @@
                     <button id="ai-chat-clear" type="button" title="Clear chat" style="background:transparent;border:1px solid #555;color:#aaa;border-radius:3px;cursor:pointer;font-size:11px;padding:1px 6px;">Clear</button>
                     <button id="ai-chat-close" type="button" title="Hide chat (reopen from the 💬 button)" style="background:transparent;border:1px solid #555;color:#aaa;border-radius:3px;cursor:pointer;font-size:11px;padding:1px 6px;">✕</button>
                 </span>
+            </div>
+            <div style="padding:4px 6px; background:#2b2b2b; border-bottom:1px solid #555; display:flex; align-items:center; gap:4px;">
+                <label for="ai-editor-chat" style="margin:0; font-size:11px; color:#aaa; font-weight:normal;">Chat</label>
+                <select id="ai-editor-chat" title="Stay on this conversation. A refresh follows this choice, not whichever chat was saved last." style="background:#222;color:#ddd;border:1px solid #555;border-radius:3px;padding:1px 4px;font-size:11px;flex:1;min-width:0;">
+                    <option value="">New chat</option>
+                </select>
             </div>
             <div id="chat-messages" class="chat-messages" style="flex:1; padding:8px; overflow:auto; font-size:13px; background:#1a1b1e; color:#f2f2f2;">
                 <div><strong>AI:</strong> How can I help with this file?</div>

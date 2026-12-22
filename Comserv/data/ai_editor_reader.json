@@ -1,0 +1,29 @@
+{
+  "_doc": [
+    "AI2 editor reader limits (lib/Comserv/Model/AI2/CodeRead.pm).",
+    "max_chars = chars of ONE file injected in a turn. A bigger file is NOT sent as a blind head:",
+    "the reader sends an OUTLINE (declaration line numbers) plus outline_head_lines of head, and the",
+    "model requests ranges with [READ_FILE: path:START-END].",
+    "max_files = file reads per turn, max_follow = follow-up LLM rounds per turn,",
+    "total_prompt_chars = whole editor prompt budget (user text included).",
+    "values in data/ are the pre-2026-12-14 hardcoded numbers, so any model with no entry below",
+    "behaves exactly as before. Override the file path with $COMSERV_AI2_READER_CONFIG."
+  ],
+  "defaults": {
+    "max_chars": 48000,
+    "max_files": 6,
+    "max_follow": 2,
+    "total_prompt_chars": 90000,
+    "outline_head_lines": 40,
+    "outline_max_entries": 400
+  },
+  "by_model": {
+    "particle-1": {
+      "_doc": "Large-context primary: 120k per file so a 2742-line controller can be read in two or three slices instead of never.",
+      "max_chars": 120000,
+      "max_files": 8,
+      "max_follow": 3,
+      "total_prompt_chars": 200000
+    }
+  }
+}

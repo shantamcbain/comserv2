@@ -1,4 +1,4 @@
-[% PageVersion = 'root/admin/planning/_attention_panel.tt,v 0.05 2026/10/26 shanta Exp shanta ' %]
+[% PageVersion = 'root/admin/planning/_attention_panel.tt,v 0.07 2026/12/12 shanta Exp shanta ' %]
 [% IF c.session.debug_mode == 1 %][% PageVersion %][% END %]
 
 [% attention = attention_order || {} %]
@@ -33,6 +33,7 @@
                 <span class="attention-card-count">[% counts.branches || 0 %]</span>
             </summary>
             <div class="attention-card-body">
+                <p class="attention-hint">Update / merge buttons post to <code>/admin/git/merge</code>, the same action as the git page (test gate and dirty-tree checks included).</p>
                 <ul class="attention-list">
                     [% branch_count = 0 %]
                     [% FOREACH b IN attention.branch_attention %]
@@ -51,6 +52,35 @@
                             [% IF b.last_commit %] · last commit [% b.last_commit %][% END %]
                         </span>
                         <span class="attention-reason">[% b.attention_reason %]</span>
+                        [% IF b.exists && (b.behind_main > 0 || b.ahead_main > 0) %]
+                        <span class="attention-actions">
+                            [% IF b.behind_main > 0 %]
+                            <button type="button"
+                                    class="attention-action attention-action--keep"
+                                    data-attention-merge="1"
+                                    data-merge-source="main"
+                                    data-merge-target="[% b.name | html %]"
+                                    data-merge-url="[% c.uri_for('/admin/git/merge') | html %]"
+                                    data-merge-csrf="[% attention.merge_csrf | html %]"
+                                    title="Merge main into [% b.name | html %] — same as the git page Merge main → this branch">
+                                Update from main
+                            </button>
+                            [% END %]
+                            [% IF b.ahead_main > 0 %]
+                            <button type="button"
+                                    class="attention-action attention-action--keep"
+                                    data-attention-merge="1"
+                                    data-merge-source="[% b.name | html %]"
+                                    data-merge-target="main"
+                                    data-merge-url="[% c.uri_for('/admin/git/merge') | html %]"
+                                    data-merge-csrf="[% attention.merge_csrf | html %]"
+                                    title="Merge [% b.name | html %] into main — same as the git page Merge this branch → main">
+                                Merge to main
+                            </button>
+                            [% END %]
+                        </span>
+                        <p class="attention-merge-status" hidden></p>
+                        [% END %]
                     </li>
                     [% END %]
                 </ul>

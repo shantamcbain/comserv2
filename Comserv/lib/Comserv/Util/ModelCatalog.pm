@@ -287,6 +287,13 @@ sub agent_allowed {
         $min = (exists $agent->{public_access} && !$agent->{public_access})
             ? 'developer' : 'guest';
     }
+    # AF-11: min_role "editor" means the content editor or admin role (NOT developer
+    # alone; Shanta Dec 7) on the CURRENT SiteName, decided from the database, not the broad
+    # "member" rank (a normal member must not see the Page & newsletter helper).
+    if (lc($min) eq 'editor') {
+        require Comserv::Util::AI::EditorAccess;
+        return Comserv::Util::AI::EditorAccess->can_use($c, 'agent') ? 1 : 0;
+    }
     return $class->display_rank($c) >= $class->_display_rank_for($min) ? 1 : 0;
 }
 

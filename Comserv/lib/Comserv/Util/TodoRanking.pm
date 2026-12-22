@@ -27,6 +27,11 @@ use constant CROSS_BLOCK_BONUS => -1000;
 use constant BLOCK_BONUS        => -0.4;
 use constant SUPERSEDED_PENALTY => 10000;   # bury rows explicitly marked SUPERSEDED
 use constant ROUTINE_PROJECT_PENALTY => 8000; # project 1 routine daily-plan noise
+# One project step must beat a full todo-priority span (1..10) so main's
+# overall list orders by the project first. It must not beat a cross-project
+# blocker (-1000), a 180-day stale penalty (500), or a routine demotion.
+use constant PROJECT_PRIORITY_WEIGHT  => 10;
+use constant PROJECT_PRIORITY_DEFAULT => 5;
 
 # Project ids whose open todos are routine daily-plan entries rather than substantive
 # work (e.g. "Daily time", "daily Plan update", "Work on Daily Plan update"). These are
@@ -60,6 +65,61 @@ sub _looks_like_real_blocker {
     return 0;
 }
 
+# Stop-everything text is not buried under a someday project. is_blocking is
+# not an exemption: that flag already has its own bonus, and treating every
+# blocker as project P1 would erase the project order.
+sub _stop_everything {
+    my ($h) = @_;
+    return 0 unless $h;
+    my $text = join "\n", map { defined $_ ? $_ : '' } ($h->{subject}, $h->{description});
+    return 1 if $text =~ /\[Error\]/i;
+    return 1 if $text =~ /outage|connection reset|site down|data loss|cannot restore/i;
+    return 1 if $text =~ /merge of '.+' failed|merge conflict|conflict\):/i;
+    return 0;
+}
+
+# $source is a DBIC schema or a Catalyst model that can resultset().
+# Missing or out-of-range priority is the agreed default (5), not the old
+# display fallback of 2. Dies on a schema error; the caller logs that.
+sub load_project_priorities {
+    my ($source) = @_;
+    die "schema required\n" unless $source;
+    my $schema = $source->can('resultset') ? $source : $source->schema;
+    my %map;
+    my $rs = $schema->resultset('Project')->search(undef, { columns => [qw(id priority)] });
+    while (my $p = $rs->next) {
+        my $id = $p->id;
+        next unless defined $id;
+        my $pri = $p->get_column('priority');
+        if (defined $pri && $pri =~ /^\d+$/ && $pri >= 1 && $pri <= 10) {
+            $map{$id} = 0 + $pri;
+        } else {
+            $map{$id} = PROJECT_PRIORITY_DEFAULT;
+        }
+    }
+    return \%map;
+}
+
+sub project_priority_for {
+    my ($h, $ctx) = @_;
+    my $pp = $h->{project_priority};
+    if (!defined $pp && ref($ctx->{project_priority_by_id}) eq 'HASH' && defined $h->{project_id}) {
+        $pp = $ctx->{project_priority_by_id}{ $h->{project_id} };
+    }
+    if (!defined $pp || $pp !~ /^-?\d+(?:\.\d+)?$/) {
+        $pp = PROJECT_PRIORITY_DEFAULT;
+    } else {
+        $pp = int($pp);
+        $pp = PROJECT_PRIORITY_DEFAULT if $pp < 1 || $pp > 10;
+    }
+    if (_stop_everything($h)) {
+        $pp = 1;
+        $h->{project_priority_exempt} = 1;
+    }
+    $h->{project_priority_used} = $pp;
+    return $pp;
+}
+
 =head2 score_todo
 
     Comserv::Util::TodoRanking::score_todo(\%h, \%ctx)
@@ -70,11 +130,18 @@ plus a context hashref C<%ctx> with keys:
     now_epoch            => time() at call time
     cross_blocker_projects => { $project_id => [blocked project ids] }   (optional)
     row_by_id            => { $record_id => $todo_row }                  (optional, for blocker lookups)
+    project_priority_by_id => { $project_id => 1..10 }                   (optional)
+
+Project priority is also read from C<$h->{project_priority}> when the caller
+already loaded the project. Missing or out of range stays 5. One project step
+weighs 10, so it orders above the todo's own priority band. Stop-everything
+text is scored as project priority 1.
 
 ...computes and writes the following keys onto C<%h>:
 
     ap_score, status_tier, in_progress, stale_days, is_stale,
     priority, block_bonus, cross_block_bonus, due_bonus,
+    project_priority_used, project_priority_term,
     is_overdue, due_today, days_until_due, is_cross_blocker, blocker_subject, blocker_done
 
 This is the exact scoring math previously inline in Planning.pm (the Focus Queue). It
@@ -185,10 +252,13 @@ sub score_todo {
     # todo at P5. With weight < 1, a single priority step (1.0) always dominates the
     # status term (0 or 1 * W), so status can never cross a priority boundary — it
     # only breaks ties between two rows that are otherwise identical (same priority,
-    # due, staleness), where in-progress edges out new. Priority + due + staleness
-    # drive the real order.
+    # due, staleness), where in-progress edges out new. Project priority, then the
+    # todo's own priority + due + staleness, drive the real order.
+    my $pp_term = project_priority_for($h, $ctx) * $w->('project_priority', PROJECT_PRIORITY_WEIGHT);
+    $h->{project_priority_term} = $pp_term;
     $h->{ap_score} = ($status_tier * $w->('status_tier', 0.5))
                    + ($rank_priority + $block_bonus + $cross_block_bonus + $due_bonus + $incident_bonus)
+                   + $pp_term
                    + $stale_penalty
                    + $demotion;
 

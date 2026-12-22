@@ -231,7 +231,12 @@ sub _chat_http {
 
     my $harm = eval {
         require Comserv::Util::AI::HarmRefusal;
-        Comserv::Util::AI::HarmRefusal::scan_messages($messages);
+        # %args is the parameter list of _chat_http, a few lines above.
+        if (($args{purpose} // '') eq 'code_review') {
+            Comserv::Util::AI::HarmRefusal::scan_review_messages($messages);
+        } else {
+            Comserv::Util::AI::HarmRefusal::scan_messages($messages);
+        }
     };
     if ($@) {
         $self->logging->log_with_details($c, 'error', __FILE__, __LINE__, 'openrouter_chat',
@@ -412,6 +417,9 @@ sub _audit_ledger {
         $model =~ s/^[^|]+\|//;
         my $schema = $c->model('DBEncy')->schema or die "no schema\n";
         require Comserv::Model::AI::Usage;
+        # Dec 17 2026: this insert used to read session->{SiteID} only, so every
+        # router call landed with site_id NULL even though the site was known.
+        my $prov = Comserv::Model::AI::Usage::provenance($c, $schema);
         my $meta = {
             audit => 1, purpose => $purpose, caller => join(' < ', @chain),
             ($a{via_router} && defined $a{purpose} && !ref $a{purpose} ? (route_purpose => $a{purpose}) : ()),
@@ -421,15 +429,18 @@ sub _audit_ledger {
             (ref $u->{prompt_tokens_details} eq 'HASH' && defined $u->{prompt_tokens_details}{cached_tokens}
                 ? (cached_tokens => 0 + $u->{prompt_tokens_details}{cached_tokens}) : ()),
             branch   => (eval { Comserv::Model::AI::Usage::_app_branch($c) } || undef),
-            sitename => (eval { $c->session->{SiteName} } || eval { $c->stash->{SiteName} } || undef),
+            sitename => $prov->{sitename},
             username => (eval { $c->session->{username} } || undef),
+            domain   => $prov->{domain},
+            port     => $prov->{port},
+            server   => $prov->{server},
         };
         delete $meta->{$_} for grep { !defined $meta->{$_} } keys %$meta;
         my $pt = 0 + ($u->{prompt_tokens} // 0);
         my $ct = 0 + ($u->{completion_tokens} // 0);
         $schema->resultset('AiUsageLog')->create({
             user_id            => (eval { $c->session->{user_id} } || undef),
-            site_id            => (eval { $c->session->{SiteID} } || undef),
+            site_id            => $prov->{site_id},
             provider           => 'openrouter',
             model              => substr($model, 0, 100),
             prompt_tokens      => $pt,

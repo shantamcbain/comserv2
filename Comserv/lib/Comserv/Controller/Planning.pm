@@ -30,6 +30,29 @@ has 'logging' => (
     default => sub { Comserv::Util::Logging->instance },
 );
 
+=head2 _merge_csrf_token
+
+Per-session token for the attention panel's merge buttons. Admin::Git issues the
+same token from the SAME session key (C<git_merge_csrf>) and verifies it on
+POST /admin/git/merge, so one page-level token covers both entry points. A token,
+not just the admin session, because a cross-site form POST carries the session
+cookie too.
+
+=cut
+
+sub _merge_csrf_token {
+    my ($self, $c) = @_;
+    my $t = $c->session->{git_merge_csrf};
+    unless ($t) {
+        require Digest::SHA;
+        my $rand = '';
+        if (open(my $fh, '<:raw', '/dev/urandom')) { read($fh, $rand, 32); close $fh }
+        $t = Digest::SHA::sha256_hex($rand . time . $$ . rand());
+        $c->session->{git_merge_csrf} = $t;
+    }
+    return $t;
+}
+
 =head2 daily
 
 Main planning dashboard (formerly Documentation::daily_plan).
@@ -615,10 +638,13 @@ sub daily :Path('/planning/daily') :Args {
             if ($h{project_id}) {
                 unless (exists $proj_cache{$h{project_id}}) {
                     my $p = eval { $c->model('DBEncy')->resultset('Project')->find($h{project_id}) };
-                    $proj_cache{$h{project_id}} = $p ? { name => $p->name, parent_id => ($p->parent_id || '') } : { name => '', parent_id => '' };
+                    $proj_cache{$h{project_id}} = $p
+                        ? { name => $p->name, parent_id => ($p->parent_id || ''), priority => $p->priority }
+                        : { name => '', parent_id => '', priority => undef };
                 }
                 $h{project_name} = $proj_cache{$h{project_id}}{name};
                 $h{project_parent_id} = $proj_cache{$h{project_id}}{parent_id} || '';
+                $h{project_priority} = $proj_cache{$h{project_id}}{priority};
                 $ap_projects_seen{$h{project_id}} //= {
                     project_id   => $h{project_id},
                     project_name => $proj_cache{$h{project_id}}{name} || $h{project_code} || "Project #$h{project_id}",
@@ -1018,6 +1044,10 @@ sub daily :Path('/planning/daily') :Args {
             branch_attention  => $ao->branch_attention($c),
             project_attention => $ao->project_attention($c),
             stale_review      => $ao->stale_review_queue($c),
+            # CSRF token for the panel's merge buttons. Identical session key as
+            # Admin::Git (_merge_csrf_token), which verifies it on
+            # POST /admin/git/merge — the panel posts to the same action.
+            merge_csrf        => $self->_merge_csrf_token($c),
         };
         # Counts for the panel header.
         my $b_attn = scalar grep { $_->{needs_attention} } @{ $attention_order->{branch_attention} // [] };
@@ -1370,6 +1400,8 @@ sub my_day :Path('/planning/my_day') :Args {
             "my_day_items failed: $@");
     };
 
+    my $items = $out->{items} || [];
+
     $c->stash(
         selected_date    => $selected_date,
         current_date_str => $current_date_str,
@@ -1377,7 +1409,7 @@ sub my_day :Path('/planning/my_day') :Args {
         next_date        => $next_date,
         display_date     => $display_date,
         my_day_sites     => $out->{sites} || [],
-        my_day_items     => $out->{items} || [],
+        my_day_items     => $items,
         my_day_mode      => 1,
         template         => 'admin/planning/MyDay.tt',
         additional_css   => [ '/static/css/planning/daily-plan.css?v=' . time() ],
@@ -1692,6 +1724,15 @@ sub daily_impl :Private {
             site_filtered   => $is_csc_admin ? 0 : 1,
             checked_sites   => { $sitename => 1 },
         );
+        my $impl_pp = eval {
+            Comserv::Util::TodoRanking::load_project_priorities($c->model('DBEncy'));
+        };
+        if ($@) {
+            $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__, 'daily_impl',
+                "Project priority map failed, overall order uses default 5: $@");
+            $impl_pp = {};
+        }
+        $impl_pp ||= {};
         for my $t (@_focus_all) {
             my $h = $row_by_id{ $t->record_id };
             next if Comserv::Util::TodoTypes::is_calendar_fixture($h);
@@ -1700,6 +1741,8 @@ sub daily_impl :Private {
                 $h->{project_name} // '', $h->{project_code} // '', $h->{subject} // ''
             );
             next unless Comserv::Util::FocusRanking::passes_filters($h, \%impl_filter_ctx);
+            $h->{project_priority} = $impl_pp->{$h->{project_id}}
+                if $h->{project_id} && exists $impl_pp->{$h->{project_id}};
             Comserv::Util::TodoRanking::score_todo($h, { now_epoch => $now_epoch });
             my $tod       = $h->{time_of_day} // '';
             my $time_min  = 9 * 60;   # default when no time set (matches _reschedule_time_min)

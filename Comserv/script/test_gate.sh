@@ -136,6 +136,23 @@ if [ -f "$AUTH_GUARD" ] && command -v perl >/dev/null 2>&1; then
     echo "    (warn-only: does not affect the gate result)"
 fi
 
+# Deploy check: reads the off-repo code-audit register. BLOCKED means a known open finding would
+# ship, so the gate fails. No register (e.g. a fresh checkout on another host) is a warning, not a
+# failure - the audit simply has not run there yet.
+DEPLOY_CHECK="$(cd "$(dirname "$0")" && pwd)/git/weekly_code_audit.py"
+if [ -f "$DEPLOY_CHECK" ] && command -v python3 >/dev/null 2>&1; then
+    echo ""
+    echo "=== CODE AUDIT DEPLOY CHECK ==="
+    python3 "$DEPLOY_CHECK" --deploy-check
+    dc_rc=$?
+    if [ "$dc_rc" -eq 1 ]; then
+        echo "🛑 Deploy blocked by the code-audit register (see /admin/code_audit)."
+        [ "$rc" -eq 0 ] && rc=1
+    elif [ "$dc_rc" -eq 2 ]; then
+        echo "    (no audit register on this host - run script/git/weekly_code_audit.py first)"
+    fi
+fi
+
 if [ "$rc" -eq 0 ]; then
     echo "✅ TEST GATE PASSED — safe to merge."
 else

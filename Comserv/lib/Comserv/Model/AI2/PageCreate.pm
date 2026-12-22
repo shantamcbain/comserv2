@@ -52,7 +52,9 @@ sub save_draft {
         link_order  => ($f->{link_order} // '') =~ /^\d+$/ ? $f->{link_order} : 0,
         page_type   => (($f->{page_type} // '') eq 'documentation' ? 'documentation' : 'standard'),
         status      => 'draft',                 # always draft
-        roles       => 'admin',                 # hidden from visitors until published
+        # Hidden from visitors until published. AF-11: the editor helper passes
+        # 'editor,admin' (comma list, see Pages::_check_page_access). Anything else stays admin.
+        roles       => (($f->{roles} // '') eq 'editor,admin' ? 'editor,admin' : 'admin'),
         share_with  => '',
         created_by  => ($c->session->{username} || 'admin') . ' (AI draft)',
     );

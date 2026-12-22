@@ -47,7 +47,20 @@ my $CF = 'Comserv::Util::CalendarFeed';
     like($ics, qr/^BEGIN:VCALENDAR\r\nVERSION:2\.0\r\n/, 'calendar header, CRLF');
     like($ics, qr/SUMMARY:Hive\\, check\\; now\r\n/, 'summary escaped');
     like($ics, qr/DESCRIPTION:line1\\nline2\r\n/, 'description escaped');
-    like($ics, qr/DTSTART:20261105T160000Z\r\nDTEND:20261105T170000Z/, 'UTC times');
+    like($ics, qr/DTSTART;TZID=America\/Vancouver:20261105T160000\r\nDTEND;TZID=America\/Vancouver:20261105T170000\r\n/,
+        'timed items carry TZID=America/Vancouver, not a Z suffix');
+    unlike($ics, qr/DT(?:START|END):\d{8}T\d{6}Z/, 'no local time is mislabelled as UTC');
+    like($ics, qr/BEGIN:VTIMEZONE\r\nTZID:America\/Vancouver\r\n.*?TZOFFSETTO:[-+]\d{4}.*?END:VTIMEZONE\r\n/s,
+        'VTIMEZONE for America/Vancouver');
+    {
+        require DateTime::TimeZone;
+        my $tz = DateTime::TimeZone->new(name => 'America/Vancouver');
+        my $o = $tz->offset_for_datetime(DateTime->new(year => 2027, month => 1, day => 6, hour => 12, time_zone => 'UTC'));
+        my $want = sprintf('%s%02d%02d', $o < 0 ? '-' : '+', int(abs($o) / 3600), int((abs($o) % 3600) / 60));
+        my $vt = join "\r\n", $CF->vtimezone_lines(2027);
+        like($vt, qr/TZOFFSETTO:\Q$want\E/, "VTIMEZONE matches the server tz database for January ($want)");
+    }
+    like($ics, qr/DTSTAMP:20261104T150000Z/, 'DTSTAMP stays real UTC');
     like($ics, qr/DTSTART;VALUE=DATE:20261106\r\nDTEND;VALUE=DATE:20261107/, 'all-day');
     is(() = $ics =~ /BEGIN:VALARM/g, 2, 'one VALARM per offset');
     like($ics, qr/TRIGGER:-PT1H\r\n/, 'trigger');
@@ -282,6 +295,21 @@ SKIP: {
     ok($up->validate_value('calendar.visible_sites', ['CSC', 'BMaster']), 'visible_sites valid');
     ok(!$up->validate_value('calendar.visible_sites', 'CSC'), 'must be a list');
     ok(!$up->validate_value('calendar.visible_sites', ['<script>']), 'bad site name refused');
+}
+
+# ---- CalDAV object carries the Comserv link (Dec 9 2026, todo #2892)
+{
+    require Comserv::Util::NextcloudCalDAV;
+    local $ENV{COMSERV_PUBLIC_BASE_URL};
+    delete $ENV{COMSERV_PUBLIC_BASE_URL};
+    my $e = { uid => 'todo-2522@comserv', summary => 'Morning Break', start_date => '2026-12-10', description => 'Kitchen' };
+    Comserv::Util::NextcloudCalDAV->add_todo_link($e, 2522);
+    my $ics = $CF->build_ics(name => 'Comserv', caldav => 1, now => '2026-12-09 00:00:00', events => [$e]);
+    (my $flat = $ics) =~ s/\r\n //g;
+    like($flat, qr/^URL:https:\/\/computersystemconsulting\.ca\/todo\/details\?record_id=2522\r$/m, 'CalDAV object: URL property is the todo link');
+    like($flat, qr/^DESCRIPTION:Open in Comserv: https:\/\/computersystemconsulting\.ca\/todo\/details\?record_id=2522\\n\\nKitchen\r$/m,
+        'CalDAV object: DESCRIPTION begins with the link line');
+    unlike($flat, qr/^METHOD:/m, 'CalDAV object has no METHOD');
 }
 
 done_testing;
