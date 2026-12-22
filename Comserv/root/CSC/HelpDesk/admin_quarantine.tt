@@ -12,7 +12,7 @@
         [% FOREACH r IN rows; t = r.ticket; m = r.meta %]
         <tr>
             <td>[% t.ticket_number | html %]</td>
-            <td>[% t.created_at | html %]</td>
+            <td>[% t.created_at | user_time %]</td>
             <td>[% t.site_name | html %]</td>
             <td>[% (t.email || t.username) | html %]</td>
             <td><details><summary>[% t.subject | html %]</summary><pre style="white-space:pre-wrap">[% t.description | html %]</pre></details></td>
@@ -28,5 +28,56 @@
     </table>
     [% ELSE %]
     <p>No tickets in quarantine.</p>
+    [% END %]
+
+    <h2 id="spam">Spam ([% spam_rows.size || 0 %])</h2>
+    <p>Tickets staff marked as spam. They are kept, not deleted, and their wording helps score new submissions.
+       If one is not spam, press <strong>Not spam</strong>: it goes back to the open queue, nobody is emailed,
+       and its wording stops counting as spam.</p>
+    [% IF spam_rows.size %]
+    <table class="table">
+        <thead><tr><th>Ticket</th><th>Created</th><th>Site</th><th>From</th><th>Subject</th><th>Score / reasons</th><th>Marked spam</th><th>Actions</th></tr></thead>
+        <tbody>
+        [% FOREACH r IN spam_rows; t = r.ticket; m = r.meta; fb = m.spam_feedback; qr = m.quarantine_review %]
+        <tr>
+            <td><a href="[% c.uri_for('/HelpDesk/ticket/view/' _ t.ticket_number) %]">[% t.ticket_number | html %]</a></td>
+            <td>[% t.created_at | user_time %]</td>
+            <td>[% t.site_name | html %]</td>
+            <td>[% (t.email || t.username) | html %]</td>
+            <td><details><summary>[% t.subject | html %]</summary><pre style="white-space:pre-wrap">[% t.description | html %]</pre></details></td>
+            <td>[% m.spam_score | html %]<br><small>[% m.spam_reasons.join(', ') | html %]</small></td>
+            <td><small>[% IF fb && fb.label == 'spam' %][% fb.by | html %]<br>[% fb.at | user_time %]
+                [% ELSIF qr && qr.action == 'spam' %][% qr.by | html %]<br>[% qr.at | user_time %]
+                [% ELSE %]&ndash;[% END %]</small></td>
+            <td>
+                <form method="post" action="[% c.uri_for('/HelpDesk/admin/quarantine/not_spam', t.id) %]" style="display:inline"><button type="submit">Not spam</button></form>
+            </td>
+        </tr>
+        [% END %]
+        </tbody>
+    </table>
+    [% ELSE %]
+    <p>No tickets marked as spam.</p>
+    [% END %]
+
+    <h2 id="learned">Learned spam wording</h2>
+    <p>Words learned from staff marks: [% learn_stats.spam_tickets || 0 %] ticket(s) marked spam,
+       [% learn_stats.ham_tickets || 0 %] marked not spam or released.
+       A word counts only if it appears in at least 2 spam tickets and beats its not-spam count by 2.
+       Learned words add points only when at least 2 different learned words appear in a message
+       (one learned word adds nothing). Then each learned word adds 1, and learned words together add at most [% learned_cap | html %].
+       Prize wording (winner, prize, awarded, lottery, congratulations, claim your, you won) also adds points
+       only when at least 2 different prize terms appear.</p>
+    [% IF learned.size %]
+    <table class="table">
+        <thead><tr><th>Word</th><th>Weight</th><th>Spam tickets</th><th>Not-spam tickets</th></tr></thead>
+        <tbody>
+        [% FOREACH w IN learned %]
+        <tr><td>[% w.word | html %]</td><td>+[% w.weight | html %]</td><td>[% w.spam | html %]</td><td>[% w.ham | html %]</td></tr>
+        [% END %]
+        </tbody>
+    </table>
+    [% ELSE %]
+    <p>No learned words yet.</p>
     [% END %]
 </div>
