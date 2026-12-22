@@ -1162,6 +1162,8 @@ sub process {
         my $public = eval { $c->model('AI2::Router')->_user_facing_error($resp->{error}) }
                   || 'The AI provider did not complete this turn. Try again or pick another model.';
         push @thinking, 'Provider failed: ' . ($resp->{error} // $public);
+        # $provider_name and $use_model are the lexicals from
+        # select_provider_and_model earlier in process().
         return $self->_persist_early_return($c, \%args, {
             success  => 0,
             error    => $public,
@@ -1525,9 +1527,9 @@ sub process {
     }
 
 
-    # Every exchange is one user row + one assistant row. Early controller
-    # returns (GitFix, CodeRead, ticket/todo intercepts) call the same method
-    # so a turn cannot vanish before this block.
+    # One save for a turn that reached the model. Controller early returns
+    # persist and return before process() is called. process() early returns
+    # call _persist_early_return and return, so they never reach this call.
     my $saved_ex = $self->persist_exchange($c,
         prompt             => $prompt,
         response           => $resp->{response} // '',
@@ -1970,27 +1972,35 @@ sub user_prompt_record {
 # Todo #2744: persist early returns inside Chat::process() so no handled turn
 # (EditorTools, HelpDesk, Todo, Invoice, Consignment, CodeRead, Grounding miss,
 # provider refusal/error) vanishes before the normal end-of-process persist.
+# This returns, so the end-of-process persist_exchange does not run again.
+# Controller::AI2 early returns call this same method and never call process().
 sub _persist_early_return {
     my ($self, $c, $args, $res) = @_;
     return $res unless ref($res) eq 'HASH';
     my $reply = (defined $res->{response} && length $res->{response})
         ? "$res->{response}"
         : (defined $res->{error} && length $res->{error} ? "[Error] $res->{error}" : '');
-    my $saved = $self->persist_exchange($c,
-        prompt             => $args->{prompt} // '',
-        response           => $reply,
-        conversation_id    => $res->{conversation_id} // $args->{conversation_id},
-        agent_id           => $args->{agent_id},
-        model              => $res->{model} // $args->{model} // '',
-        provider           => $res->{provider} // '',
-        phase              => $args->{phase},
-        page_path          => $args->{page_path},
-        project_id         => $args->{project_id},
-        task_id            => $args->{task_id},
-        audio_file_id      => $args->{audio_file_id},
-        transcript_file_id => $args->{transcript_file_id},
-        thinking           => $res->{thinking} || [],
-    );
+    my $saved = eval {
+        $self->persist_exchange($c,
+            prompt             => $args->{prompt} // '',
+            response           => $reply,
+            conversation_id    => $res->{conversation_id} // $args->{conversation_id},
+            agent_id           => $args->{agent_id},
+            model              => $res->{model} // $args->{model} // '',
+            provider           => $res->{provider} // '',
+            phase              => $args->{phase},
+            page_path          => $args->{page_path},
+            project_id         => $args->{project_id},
+            task_id            => $args->{task_id},
+            audio_file_id      => $args->{audio_file_id},
+            transcript_file_id => $args->{transcript_file_id},
+            thinking           => $res->{thinking} || [],
+        );
+    };
+    if ($@) {
+        $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__,
+            '_persist_early_return', "persist_exchange failed: $@");
+    }
     if ($saved && ref($saved) eq 'HASH') {
         $res->{conversation_id} = $saved->{conversation_id} if $saved->{conversation_id};
         $res->{title}           = $saved->{title}           if defined $saved->{title} && !defined $res->{title};

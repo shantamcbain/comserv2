@@ -1243,13 +1243,6 @@ sub token_login :Local :Args(0) {
     }));
 }
 
-# -------------------------------------------------------------------
-# Main chat endpoint (v2). Mirrors the v1 /ai/chat request/response
-# contract so local-chat.js needs no other changes — just point
-# config.apiEndpoints.generateResponse at /ai2/chat. Routing of
-# provider+model is delegated to Model::AI2::Router (openrouter/grok/
-# ollama all handled), so any model in the dropdown works.
-# -------------------------------------------------------------------
 # Todo #2744: every /ai2/chat early return (PhotoIntent, HelpDesk, Todo, Page,
 # Invoice, Scheduler, CodeRead, GitFix, FocusTune) must persist both the user
 # prompt and the returned reply to ai_messages via Chat::persist_exchange, and
@@ -1257,43 +1250,45 @@ sub token_login :Local :Args(0) {
 sub _persist_early_chat {
     my ($self, $c, $payload, %ctx) = @_;
     return $payload unless ref($payload) eq 'HASH';
-    my $reply = '';
-    if (defined $payload->{response} && length $payload->{response}) {
-        $reply = "$payload->{response}";
-    } elsif (ref($payload->{picks}) eq 'ARRAY') {
-        $reply = eval { encode_json({ picks => $payload->{picks}, note => $payload->{note} }) } || '';
-    } elsif (defined $payload->{error} && length $payload->{error}) {
-        $reply = "[Error] $payload->{error}";
+    # Picks and bare errors have no response text. Put it on a copy so the
+    # client payload stays as the caller built it. The save itself is
+    # Chat::_persist_early_return, the same method process() uses.
+    my $for_save = { %$payload };
+    if (!defined $for_save->{response} || !length $for_save->{response}) {
+        if (ref($for_save->{picks}) eq 'ARRAY') {
+            $for_save->{response} = eval { encode_json({ picks => $for_save->{picks}, note => $for_save->{note} }) } || '';
+        } elsif (defined $for_save->{error} && length $for_save->{error}) {
+            $for_save->{response} = "[Error] $for_save->{error}";
+        }
     }
     my $chat = eval { $c->model('AI2::Chat') };
     if (!$chat || !ref $chat) {
+        my $err;
         eval {
             require Comserv::Model::AI2::Chat;
             $chat = Comserv::Model::AI2::Chat->new(logging => $self->logging);
-        };
+            1;
+        } or do { $err = $@ || 'Chat->new failed'; };
+        if (!$chat || !ref $chat) {
+            $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__, 'ai2_chat',
+                'early chat not saved: AI2::Chat unavailable: ' . ($err || 'no model'));
+            return $payload;
+        }
     }
-    return $payload unless $chat && $chat->can('persist_exchange');
-    my $saved = eval {
-        $chat->persist_exchange($c,
-            prompt             => $ctx{prompt} // '',
-            response           => $reply,
-            conversation_id    => $payload->{conversation_id} // $ctx{conversation_id},
-            agent_id           => $payload->{agent_id} // $ctx{agent_id} // 'general',
-            model              => $payload->{model} // $ctx{model} // '',
-            provider           => $payload->{provider} // '',
-            phase              => $ctx{phase},
-            page_path          => $ctx{page_path},
-            project_id         => $ctx{project_id},
-            task_id            => $ctx{task_id},
-            audio_file_id      => $ctx{audio_file_id},
-            transcript_file_id => $ctx{transcript_file_id},
-            thinking           => $payload->{thinking} || [],
-        );
-    };
-    if ($@) {
-        $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__,
-            'ai2_chat', "_persist_early_chat failed: $@");
-    } elsif ($saved && ref($saved) eq 'HASH') {
+    return $payload unless $chat->can('_persist_early_return');
+    my $saved = $chat->_persist_early_return($c, {
+        prompt             => $ctx{prompt} // '',
+        conversation_id    => $payload->{conversation_id} // $ctx{conversation_id},
+        agent_id           => $payload->{agent_id} // $ctx{agent_id} // 'general',
+        model              => $payload->{model} // $ctx{model} // '',
+        phase              => $ctx{phase},
+        page_path          => $ctx{page_path},
+        project_id         => $ctx{project_id},
+        task_id            => $ctx{task_id},
+        audio_file_id      => $ctx{audio_file_id},
+        transcript_file_id => $ctx{transcript_file_id},
+    }, $for_save);
+    if ($saved && ref($saved) eq 'HASH') {
         $payload->{conversation_id} = $saved->{conversation_id} if $saved->{conversation_id};
         $payload->{title}           = $saved->{title}           if defined $saved->{title} && !defined $payload->{title};
         $payload->{created_at}      = $saved->{created_at}      if $saved->{created_at} && !$payload->{created_at};
@@ -1301,6 +1296,13 @@ sub _persist_early_chat {
     return $payload;
 }
 
+# -------------------------------------------------------------------
+# Main chat endpoint (v2). Mirrors the v1 /ai/chat request/response
+# contract so local-chat.js needs no other changes - just point
+# config.apiEndpoints.generateResponse at /ai2/chat. Routing of
+# provider+model is delegated to Model::AI2::Router (openrouter/grok/
+# ollama all handled), so any model in the dropdown works.
+# -------------------------------------------------------------------
 sub chat :Local :Args(0) {
     my ($self, $c) = @_;
 
@@ -1770,7 +1772,7 @@ sub chat :Local :Args(0) {
             agent_id        => 'focustune',
             provider        => $parsed->{provider} // 'ai2-focustune',
             conversation_id => $conversation_id,
-            note => 'Top-5-by-function from the AI Focus-Tune brain (shared with /api/focus/top5). Advisory only — does not reorder or mutate todos.',
+            note => 'Top-5-by-function from the AI Focus-Tune brain (shared with /api/focus/top5). Advisory only - does not reorder or mutate todos.',
         }, %early_persist_ctx);
         $c->res->body(encode_json($payload));
         return;

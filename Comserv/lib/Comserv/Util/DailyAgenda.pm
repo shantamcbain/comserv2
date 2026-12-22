@@ -210,12 +210,6 @@ sub build {
     my $site_domains = ref $opts{site_domains} eq 'HASH' ? $opts{site_domains}
                      : $class->site_domain_map($opts{schema});
 
-    for my $it (@$items) {
-        next unless $it && ref $it eq 'HASH';
-        my $href = _item_href($it, $site_domains);
-        $it->{public_url} = $href if $href;
-    }
-
     return {
         site_domains          => $site_domains,
         personal              => \@personal,
@@ -252,15 +246,13 @@ sub public_base_url {
     return $b;
 }
 
-# Food / HealthKitchen host. Order: COMSERV_FOOD_HK_BASE_URL when it is an
-# https public host, then the Shanta row in the site-domain map, then this
-# fallback when neither is set.
-use constant FOOD_HK_FALLBACK => 'https://shanta.weaverbeck.com';
-
+# Food and HealthKitchen links: COMSERV_FOOD_HK_BASE_URL, else the Shanta
+# row in the site-domain map (built from sitedomains). No personal host
+# is hardcoded. With neither set, use the same public base as other links.
 sub food_hk_base_url {
     my ($class, $map) = @_;
     my $env = $ENV{COMSERV_FOOD_HK_BASE_URL};
-    if (defined $env && $env =~ m{\Ahttps://([^/\s]+)}i) {
+    if (defined $env && $env =~ m{\Ahttps://([^\s/]+)}i) {
         my $host = $1;
         if (public_domain_ok($host)) {
             $env =~ s{/+\z}{};
@@ -268,7 +260,7 @@ sub food_hk_base_url {
         }
     }
     return $map->{shanta} if ref $map eq 'HASH' && $map->{shanta};
-    return FOOD_HK_FALLBACK;
+    return public_base_url();
 }
 
 # A sitedomain value that can serve public HTTPS links. Rejects local, LAN,
@@ -336,9 +328,10 @@ sub site_domain_map {
         1;
     };
     unless ($ok) {
-        Comserv::Util::Logging->instance->log_with_details(
-            undef, 'error', __FILE__, __LINE__, 'site_domain_map',
-            'site_domain_map failed: ' . ($@ || 'unknown'));
+        my $err = $@ || 'unknown';
+        # _log eval-wraps Logging. A logger that dies on a missing context
+        # must not replace this failure; the caller still gets an empty map.
+        $class->_log(undef, 'error', "site_domain_map failed: $err");
         return {};
     }
     return \%map;
@@ -361,6 +354,9 @@ sub is_food_or_hk {
     return 0 unless $it->{is_personal};    # coding/work/data-entry buckets keep their site
     my $s = $it->{subject} // '';
     return 1 if $s =~ /\A\s*health\s*kitchen\s*:/i;
+    # A meeting that only mentions a meal ("Dinner meeting with client")
+    # stays on the item's own site. "Lunch" and "Buy groceries" still match.
+    return 0 if $s =~ /\b(?:meeting|appointment|client|standup|interview)\b/i;
     return 1 if $s =~ /\b(breakfast|lunch|dinner|supper|snack|pantry|recipe|groceries|grocery)\b/i;
     return 0;
 }
@@ -822,7 +818,7 @@ sub _claim_file {
             my $line = <$fh>; close $fh;
             ($state, $ts) = ($1, $2) if defined $line && $line =~ /^(sent|claimed)\s+(\d+)/;
         }
-        next if $class->_state_fresh($state, $ts);
+        return 0 if $class->_state_fresh($state, $ts);
         unlink $path;
         if (sysopen my $fh, $path, O_CREAT | O_EXCL | O_WRONLY, 0600) {
             print {$fh} "claimed $now ", $class->now_pt->strftime('%Y-%m-%d %H:%M:%S %Z'), "\n";
@@ -830,16 +826,21 @@ sub _claim_file {
             return 1;
         }
     }
-    return 0;
+    return -1;
 }
 
+# Returns:
+#   >0    this caller won the claim (1 or 2 stores updated)
+#   0     another host or worker already holds a fresh claim / sent today
+#   undef neither marker store is writable (do not send; log error)
 sub claim_send {
     my ($class, $uid, $ymd, %o) = @_;
     my $db = $o{schema} ? $class->_claim_db($uid, $ymd, $o{schema}) : -1;
     return 0 if $db == 0;
     my $file = $class->_claim_file($uid, $ymd);
-    return 0 if $db < 0 && !$file;
-    return ($db > 0 ? 1 : 0) + ($file ? 1 : 0);
+    return 0     if $db < 0 && $file == 0;
+    return undef if $db < 0 && $file < 0;
+    return ($db > 0 ? 1 : 0) + ($file > 0 ? 1 : 0);
 }
 sub mark_sent { my ($class, $uid, $ymd, %o) = @_; return $class->_write_marker($uid, $ymd, 'sent', %o) }
 
@@ -1070,8 +1071,12 @@ sub _maybe_run {
         my $claimed = $opts{test} ? 1
                     : $class->claim_send($user->{user_id}, $date, schema => $schema);
         unless ($claimed) {
-            push @skipped, { username => $user->{username}, reason => 'no marker store writable; not sending' };
-            $class->_log($c, 'error', "Daily agenda NOT sent for $user->{username}: no marker store (user_preferences and state dir both unwritable)");
+            if (defined $claimed) {
+                push @skipped, { username => $user->{username}, reason => 'already claimed by another worker/host' };
+            } else {
+                push @skipped, { username => $user->{username}, reason => 'no marker store writable; not sending' };
+                $class->_log($c, 'error', "Daily agenda NOT sent for $user->{username}: no marker store (user_preferences and state dir both unwritable)");
+            }
             next;
         }
         my $res = $class->send_agenda($c, user => $user, date => $date, schema => $schema,

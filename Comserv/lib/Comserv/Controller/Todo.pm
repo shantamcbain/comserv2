@@ -379,11 +379,10 @@ sub begin :Private {
         legacy_roles => [qw(admin developer)]);
     $c->stash(todo_access => $acc);
     unless ($acc->{ok}) {
-        # Not logged in: send to login and remember the todo link (path + query,
-        # e.g. /todo/details?record_id=N) so login returns the user to it, the
-        # same way /planning/my_day does. User.pm sanitises return_to.
-        my $todo_user = $c->session->{username} // '';
-        unless ($c->session->{user_id} || ($todo_user ne '' && $todo_user ne 'anonymous' && $todo_user ne 'Guest')) {
+        # Not logged in: no session user_id, the same check the planning API
+        # uses. Remember the todo link (path + query, e.g.
+        # /todo/details?record_id=N). User.pm sanitises return_to.
+        unless ($c->session->{user_id}) {
             $self->_send_to_login($c, 'Redirecting logged-out visitor to the login page.');
         }
 
