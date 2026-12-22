@@ -4,13 +4,13 @@
    roles = "admin,developer,devops"
    TemplateType = "Documentation"
    category = "infrastructure,nextcloud,docker"
-   page_version = "1.01"
-   last_updated = "2026-12-03"
+   page_version = "1.02"
+   last_updated = "2026-12-16"
    site_specific = "false"
    project_id = "315"
    project_code = "NEXTCLOUD"
 %]
-[% PageVersion = 'Documentation/NextcloudSetup.tt,v 1.01 2026/12/03 Cloud-server Exp shanta - Link the Nextcloud admin dashboard' %]
+[% PageVersion = 'Documentation/NextcloudSetup.tt,v 1.02 2026/12/16 shanta Exp shanta - Talk still not installed; link guest and admin guides' %]
 [% IF c.session.debug_mode == 1 %]
     [% PageVersion %]
 [% END %]
@@ -238,7 +238,7 @@ docker compose exec -u www-data app php occ status</pre></div>
                 </tr>
                 <tr class="doc-tr-alt">
                     <td class="doc-td">Talk (<code>spreed</code>)</td>
-                    <td class="doc-td">Not installed. Deferred: the VM has 4 GB RAM, and todo #2833 requires a separate server if Talk is wanted later.</td>
+                    <td class="doc-td">Not installed. Rechecked 16 Dec 2026: <code>/apps/spreed/</code> returns 404 while Files, Calendar and Contacts return 401. The VM has 4 GB RAM, and todo #2833 requires a separate server if Talk is wanted later. Guest and admin steps, for after it is installed, are in <a href="[% c.uri_for('/Documentation/NextcloudTalkGuest') %]" class="doc-link">Nextcloud Talk for guests</a> and <a href="[% c.uri_for('/Documentation/NextcloudTalkAdmin') %]" class="doc-link">Nextcloud Talk for admins</a>.</td>
                 </tr>
                 <tr>
                     <td class="doc-td">Mail</td>
@@ -274,7 +274,7 @@ docker compose exec -u www-data app php occ status</pre></div>
             <p class="doc-body">The instance runs <strong>35.0.4.3</strong>, upgraded 2026-12-11 17:49 UTC from 34.0.6.2 through the dashboard's Rebuild container button: database and html-volume dumps, then an image pull, then <code>occ upgrade</code> in the entrypoint. That upgrade ran before #2832's three-part backup existed, so the NFS data copy is the piece still missing. Before any later major or minor update:</p>
             <ol class="doc-body">
                 <li>Take a database dump, a copy of the HTML/config volume, and a consistent copy of <code>/mnt/ncdata</code>.</li>
-                <li>Read the upstream release notes for the target version and its app compatibility. The apps on this instance are <code>calendar</code>, <code>contacts</code>, <code>spreed</code> (Talk), plus <code>openrouter_connector</code> and <code>regibase</code> in <code>custom_apps</code>; an app that the new version will not load is disabled by <code>occ upgrade</code>, not deleted.</li>
+                <li>Read the upstream release notes for the target version and its app compatibility. The apps confirmed on this instance are <code>calendar</code> and <code>contacts</code>, plus <code>openrouter_connector</code> and <code>regibase</code> in <code>custom_apps</code>. Talk (<code>spreed</code>) is not installed. An app that the new version will not load is disabled by <code>occ upgrade</code>, not deleted.</li>
                 <li>Update the compose image pin / <code>nextcloud:stable-apache</code> in a planned window, then run <code>occ upgrade</code> as <code>www-data</code> if the image does not do it automatically.</li>
                 <li>Confirm login at the public hostname and <code>/status.php</code> after the update.</li>
             </ol>
@@ -353,6 +353,8 @@ docker compose exec -u www-data app php occ status</pre></div>
             <h2 id="see-also" class="doc-h2">11. See also</h2>
             <ul class="doc-body">
                 <li><a href="http://workstation.local:4017/admin/infrastructure/nextcloud" class="doc-link">Nextcloud admin dashboard</a></li>
+                <li><a href="[% c.uri_for('/Documentation/NextcloudTalkGuest') %]" class="doc-link">Nextcloud Talk for guests</a> — the app is not installed; the page says so</li>
+                <li><a href="[% c.uri_for('/Documentation/NextcloudTalkAdmin') %]" class="doc-link">Nextcloud Talk for admins</a> — invite steps for after Talk exists; no Talk section on the dashboard</li>
                 <li><a href="[% c.uri_for('/Documentation/Cloudflare') %]" class="doc-link">Cloudflare DNS Management</a> -  Comserv's DNS-only Cloudflare page</li>
                 <li><a href="[% c.uri_for('/Documentation/CloudflareApiAuthentication') %]" class="doc-link">Cloudflare API Authentication</a></li>
                 <li><a href="[% c.uri_for('/Documentation/Proxmox') %]" class="doc-link">Proxmox Documentation</a></li>
