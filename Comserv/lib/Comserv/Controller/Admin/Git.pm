@@ -512,13 +512,28 @@ sub dashboard_action :Path('/admin/git/action') :Args(0) {
             # copies came from files written into several worktrees (PhotoRead.pm,
             # Api.pm) and turn every later "Merge main" into an add/add conflict.
             # Skipped while concluding a merge, where main's content is expected.
+            #
+            # 2026-12-09: REPAIR instead of refusing. Refusing the whole commit for
+            # files nobody chose to change locked every dashboard commit behind a
+            # manual cleanup ("Commit refused (one branch per change)" on
+            # BranchServerControl.pm three days running). The staged bytes are
+            # PROVEN identical to main's blob, so dropping them from this commit
+            # cannot lose unique work:
+            #   - branch already tracks the path -> restore its own HEAD version
+            #     (index, plus the worktree copy only when that copy is main's too;
+            #     an extra working-tree edit is left alone). Main's version arrives
+            #     with the next 'Merge main -> this branch'.
+            #   - branch does not track the path -> untrack it and KEEP the disk copy,
+            #     so a running dev server keeps loading the file.
+            # A failed repair still refuses, with the old wording.
+            my $copy_note = '';
             {
                 my ($cur_b) = $self->_git_list($c, 'rev-parse', '--abbrev-ref', 'HEAD');
                 $cur_b //= ''; $cur_b =~ s/\s+\z//;
                 my (undef, $merging) = $self->_git_list($c, 'rev-parse', '--verify', '--quiet', 'MERGE_HEAD');
                 if (length $cur_b && $cur_b ne 'main' && $cur_b ne 'HEAD' && $merging != 0) {
                     my ($names) = $self->_git_list($c, 'diff', '--cached', '--name-only');
-                    my @copies;
+                    my (@copies, %tracks_own);
                     for my $p (grep { length } split /\n/, ($names // '')) {
                         my ($idx, $ic) = $self->_git_list($c, 'rev-parse', '--verify', '--quiet', ":$p");
                         next if $ic;                     # staged deletion
@@ -526,16 +541,63 @@ sub dashboard_action :Path('/admin/git/action') :Args(0) {
                         next if $mc;                     # not on main: genuinely this branch's work
                         my ($hd, $hc) = $self->_git_list($c, 'rev-parse', '--verify', '--quiet', "HEAD:$p");
                         s/\s+\z// for grep { defined } ($idx, $mn, $hd);
-                        push @copies, $p if $idx eq $mn && ($hc || $hd ne $mn);
+                        next unless $idx eq $mn && ($hc || $hd ne $mn);
+                        push @copies, $p;
+                        # rev-parse exit 0 ($hc == 0) means HEAD carries the path,
+                        # i.e. this branch has its own version to fall back to.
+                        $tracks_own{$p} = $hc ? 0 : 1;
                     }
                     if (@copies) {
-                        $msg = "Commit refused (one branch per change): "
-                             . join(', ', @copies)
-                             . " would be committed here as a copy of main's version. "
-                             . "Unstage or discard these file(s), then use 'Merge main \x{2192} this branch' to get them.";
-                        $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__, 'dashboard_action',
-                            "commit refused on $cur_b: copies of main: " . join(',', @copies));
-                        goto COMMIT_DONE;
+                        my (@restored, @untracked, @kept_disk, @failed);
+                        for my $p (@copies) {
+                            if ($tracks_own{$p}) {
+                                # Only touch the worktree when it holds main's bytes too.
+                                my (undef, $wtdiff) = $self->_git_list($c, 'diff', '--quiet', '--', $p);
+                                my @argv = $wtdiff == 0
+                                    ? ('restore', '--source=HEAD', '--staged', '--worktree', '--', $p)
+                                    : ('restore', '--source=HEAD', '--staged', '--', $p);
+                                my ($out, $code) = $self->_git_list($c, @argv);
+                                if ($code == 0) {
+                                    push @restored, $p;
+                                    push @kept_disk, $p if $wtdiff != 0;
+                                }
+                                else {
+                                    push @failed, $p;
+                                    $self->logging->log_with_details($c, 'error', __FILE__, __LINE__, 'dashboard_action',
+                                        "copy-of-main repair failed (restore) on $cur_b: $p: $out");
+                                }
+                            }
+                            else {
+                                my ($out, $code) = $self->_git_list($c, 'rm', '--cached', '--', $p);
+                                if ($code == 0) { push @untracked, $p }
+                                else {
+                                    push @failed, $p;
+                                    $self->logging->log_with_details($c, 'error', __FILE__, __LINE__, 'dashboard_action',
+                                        "copy-of-main repair failed (untrack) on $cur_b: $p: $out");
+                                }
+                            }
+                        }
+                        if (@failed) {
+                            $msg = "Commit refused (one branch per change): "
+                                 . join(', ', @failed)
+                                 . " carry main's version and could not be dropped from this commit. "
+                                 . "Clear them on the Working Tree card, then use 'Merge main \x{2192} this branch' to get them.";
+                            $self->logging->log_with_details($c, 'warn', __FILE__, __LINE__, 'dashboard_action',
+                                "commit refused on $cur_b: unrepairable copies of main: " . join(',', @failed));
+                            goto COMMIT_DONE;
+                        }
+                        my @parts;
+                        push @parts, scalar(@restored) . " file(s) restored to this branch's own version: "
+                            . join(', ', @restored) if @restored;
+                        push @parts, scalar(@untracked) . " file(s) untracked here (left on disk): "
+                            . join(', ', @untracked) if @untracked;
+                        push @parts, 'working-tree edits left in place for: ' . join(', ', @kept_disk) if @kept_disk;
+                        $copy_note = 'One-branch rule: ' . join('; ', @parts)
+                            . ". Their content is main's, so use 'Merge main \x{2192} this branch' to receive it.";
+                        $self->logging->log_with_details($c, 'info', __FILE__, __LINE__, 'dashboard_action',
+                            "dropped copies of main from commit on $cur_b: restored=" . join(',', @restored)
+                            . " untracked=" . join(',', @untracked)
+                            . (@kept_disk ? " kept_worktree=" . join(',', @kept_disk) : ''));
                     }
                 }
             }
@@ -576,6 +638,7 @@ sub dashboard_action :Path('/admin/git/action') :Args(0) {
             $cyc->{commit_secs} = Time::HiRes::time() - $t_commit;
             $ok = ($code == 0);
             $msg = $ok ? "Committed staged changes." : "Commit failed: $out";
+            $msg .= ' ' . $copy_note if length $copy_note;
             $msg .= ' ' . $g->{note} if $ok && $g->{note};
             # Record BEFORE the gate is cleared: the event carries the findings.
             $self->_commit_cycle_record($c, $cyc, { ok => $ok, out => $out, note => $g->{note} });
