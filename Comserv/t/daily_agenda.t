@@ -93,7 +93,7 @@ ok(!$A->is_work_item({ priority => 10 }), 'P10 recurring is not work');
     unlike($text, qr/Someday rewrite/, 'P8 omitted from text');
     unlike($text, qr/Daily standup residual/, 'P10 omitted from text');
     like($text, qr{https://computersystemconsulting\.ca/planning/daily}, 'daily planning public link');
-    like($text, qr{https://computersystemconsulting\.ca/healthkitchen}, 'HealthKitchen public link');
+    like($text, qr{https://shanta\.weaverbeck\.com/healthkitchen}, 'HealthKitchen link on Shanta site');
     like($text, qr{https://computersystemconsulting\.ca/planning/my_day}, 'my day public link');
     like($text, qr{https://cloud\.computersystemconsulting\.ca/apps/calendar/}, 'Nextcloud calendar link');
 
@@ -270,8 +270,8 @@ local $ENV{COMSERV_STATE_DIR} = $tmp;   # file store goes to a temp dir, never ~
     my $html = $A->render_html($ag, date_label => 'x');
     my $text = $A->render_text($ag, date_label => 'x');
     like($html, qr{<a href="https://computersystemconsulting\.ca/todo/details\?record_id=2992">[^<]*\#2992 My day and agenda email share one agenda source}, 'html todo link is public and labelled #N title');
-    like($html, qr{href="https://computersystemconsulting\.ca/todo/details\?record_id=7"}, 'workstation url on item replaced by public todo link');
-    like($text, qr/\#7 Morning beverage \(Shanta\) \[HealthKitchen first_drink not started\] <https:\/\/computersystemconsulting\.ca\/todo\/details\?record_id=7>/, 'text item has #N title and public link');
+    like($html, qr{href="https://shanta\.weaverbeck\.com/todo/details\?record_id=7"}, 'HealthKitchen item links to Shanta site, workstation url replaced');
+    like($text, qr/\#7 Morning beverage \(Shanta\) \[HealthKitchen first_drink not started\] <https:\/\/shanta\.weaverbeck\.com\/todo\/details\?record_id=7>/, 'text item has #N title and public link');
     unlike($html . $text, qr/workstation\.local|172\.30\.|\.local:\d+|https?:\/\/[^\/"\s]+:\d+/, 'no workstation, LAN or port links');
     like($html, qr/no AI model used for sorting/, 'html footer says sorting is rule-based');
     like($text, qr/no AI model used for sorting/, 'text footer says sorting is rule-based');
@@ -281,6 +281,111 @@ local $ENV{COMSERV_STATE_DIR} = $tmp;   # file store goes to a temp dir, never ~
         local $ENV{COMSERV_PUBLIC_BASE_URL} = 'https://example.org/';
         is($A->public_base_url, 'https://example.org', 'valid public base url used, trailing slash trimmed');
     }
+}
+
+# Dec 20: food / HealthKitchen todos -> shanta.weaverbeck.com; other todos ->
+# their own SiteName public domain; fallback to CSC. No live DB needed.
+{
+    my $domains = {
+        bmaster => ['bmaster.local', 'bmast.lan', 'bmaster.workstation', 'beemaster.ca', 'bmast.zero', 'dev.beemaster.ca'],
+        forager => ['forager.local', 'forager.com', 'forager.zero'],
+        shanta  => ['shanta.weaverbeck.com', 'weaverbeck.com', 'shanta.local'],
+        '3d'    => ['3d.local', '3d.usbm.ca', '3d.zero'],
+        ency    => ['ency.local', 'ency.usbm.ca'],
+        csc     => ['workstation.local', '192.168.1.126', 'computersystemconsulting.ca', 'workstation.computersystemconsulting.ca'],
+        lanonly => ['lanonly.local', '10.0.0.5', 'lanonly.zero', 'localhost:3001', 'bad,domain.ca'],
+    };
+    my %map;
+    for my $site (keys %$domains) {
+        my $d = $A->pick_site_domain($site, $domains->{$site});
+        $map{$site} = "https://$d" if $d;
+    }
+    is($map{bmaster}, 'https://beemaster.ca', 'BMaster -> beemaster.ca');
+    is($map{forager}, 'https://forager.com', 'Forager -> forager.com');
+    is($map{shanta}, 'https://shanta.weaverbeck.com', 'Shanta -> shanta.weaverbeck.com (first label matches)');
+    is($map{'3d'}, 'https://3d.usbm.ca', '3d -> 3d.usbm.ca');
+    is($map{ency}, 'https://ency.usbm.ca', 'ENCY -> ency.usbm.ca');
+    is($map{csc}, 'https://computersystemconsulting.ca', 'CSC -> computersystemconsulting.ca, workstation names rejected');
+    ok(!exists $map{lanonly}, 'site with only local/LAN/IP/port/malformed domains has no public domain');
+    for my $bad ('workstation.local', 'localhost', '127.0.0.1', '172.30.131.126', '192.168.1.5', '10.1.2.3',
+                 'x.lan', 'x.zero', 'csc.workstation', 'example.com:3001', 'countrystores,ca', 'dev.beemaster.ca') {
+        ok(!$A->public_domain_ok($bad), "rejects non-public domain $bad");
+    }
+    ok($A->public_domain_ok('forager.com'), 'accepts public domain');
+
+    my $ag = $A->build([
+        { record_id => 2638, subject => 'Morning beverage', is_personal => 1, hk_slot => 'first_drink', sitename => 'Shanta' },
+        { record_id => 2523, subject => 'Lunch', is_personal => 1, sitename => 'CSC' },
+        { record_id => 2660, subject => 'HealthKitchen: Create a meal plan for a specific meal', is_personal => 1, sitename => 'CSC' },
+        { record_id => 40, subject => 'Enter newsletter subscribers', priority => 6, sitename => 'BMaster' },
+        { record_id => 41, subject => 'Count stock jars', priority => 7, sitename => 'Forager' },
+        { record_id => 42, subject => 'Dentist', is_personal => 1, todo_type => 'appointment', sitename => 'Shanta' },
+        { record_id => 43, subject => 'Order carving wood', priority => 3, sitename => 'Monashee' },
+        { record_id => 44, subject => 'Fix LAN printer', priority => 3, sitename => 'lanonly' },
+        { record_id => 45, subject => 'Slice new model', priority => 3, sitename => '3d' },
+    ], no_enrich => 1, worktree_map => {}, site_domains => \%map);
+    my $html = $A->render_html($ag, date_label => 'x');
+    my $text = $A->render_text($ag, date_label => 'x');
+    for my $id (2638, 2523, 2660) {
+        like($html, qr{href="https://shanta\.weaverbeck\.com/todo/details\?record_id=$id"}, "food/HK todo $id -> shanta.weaverbeck.com");
+    }
+    like($html, qr{href="https://beemaster\.ca/todo/details\?record_id=40"}, 'BMaster data-entry todo -> beemaster.ca');
+    like($html, qr{href="https://forager\.com/todo/details\?record_id=41"}, 'Forager data-entry todo -> forager.com');
+    like($html, qr{href="https://shanta\.weaverbeck\.com/todo/details\?record_id=42"}, 'non-food Shanta todo -> Shanta site domain');
+    like($html, qr{href="https://computersystemconsulting\.ca/todo/details\?record_id=43"}, 'site without domains -> CSC fallback');
+    like($html, qr{href="https://computersystemconsulting\.ca/todo/details\?record_id=44"}, 'site with only local domains -> CSC fallback');
+    like($html, qr{href="https://3d\.usbm\.ca/todo/details\?record_id=45"}, '3d todo -> 3d.usbm.ca');
+    like($html, qr{href="https://shanta\.weaverbeck\.com/healthkitchen"}, 'HealthKitchen footer link -> shanta.weaverbeck.com');
+    like($text, qr{<https://beemaster\.ca/todo/details\?record_id=40>}, 'text part uses site domain too');
+    unlike($html . $text, qr/workstation\.local|\.lan|\.zero|192\.168|https?:\/\/[^\/"\s]+:\d+/, 'no local, LAN or port links');
+}
+
+# Dec 21: ENCY HealthKitchen plugin/coding todos keep ency.usbm.ca; only personal
+# meal/food/HealthKitchen items go to shanta.weaverbeck.com.
+{
+    my %map = (ency => 'https://ency.usbm.ca', shanta => 'https://shanta.weaverbeck.com', csc => 'https://computersystemconsulting.ca');
+    my $ag = $A->build([
+        { record_id => 3002, subject => 'HealthKitchen: clarification queue on the daily page (invoices, duplicates, unmatched lines, units, recipe quantities)',
+          priority => 1, sitename => 'ENCY', worktree => 'healthkitchen' },
+        { record_id => 2473, subject => 'KnowledgeRecall for healthkitchen agent', priority => 4, sitename => 'ENCY', worktree => 'healthkitchen' },
+        { record_id => 3001, subject => 'HealthKitchen: count the two morning coffees and the morning beverage in the intake log',
+          priority => 1, sitename => 'ENCY', worktree => 'healthkitchen' },
+        { record_id => 3031, subject => 'HealthKitchen: one meal card + one writer across My Day, HK page and Android',
+          priority => 1, sitename => 'Shanta', worktree => 'healthkitchen' },
+        { record_id => 2660, subject => 'HealthKitchen: Create a meal plan for a specific meal (reusable)', is_personal => 1, sitename => 'Shanta' },
+        { record_id => 2639, subject => 'Breakfast', is_personal => 1, hk_slot => 'breakfast', sitename => 'Shanta' },
+        { record_id => 2523, subject => 'Lunch', is_personal => 1, sitename => 'CSC' },
+        { record_id => 60, subject => 'Breakfast menu data fix', hk_slot => 'breakfast', priority => 2, sitename => 'ENCY' },
+    ], no_enrich => 1, worktree_map => {}, full => 1, site_domains => \%map);
+    my $html = $A->render_html($ag, date_label => 'x');
+    my $text = $A->render_text($ag, date_label => 'x');
+    for my $id (3002, 2473, 3001) {
+        like($html, qr{href="https://ency\.usbm\.ca/todo/details\?record_id=$id"}, "ENCY HealthKitchen coding todo $id stays on ency.usbm.ca");
+        unlike($html, qr{href="https://shanta\.weaverbeck\.com/todo/details\?record_id=$id"}, "ENCY HealthKitchen coding todo $id not sent to shanta.weaverbeck.com");
+    }
+    like($text, qr{<https://ency\.usbm\.ca/todo/details\?record_id=3002>}, 'text part: 3002 HealthKitchen clarification queue on ency.usbm.ca');
+    like($html, qr{href="https://shanta\.weaverbeck\.com/todo/details\?record_id=3031"}, 'Shanta-site HealthKitchen coding todo stays on its own site shanta.weaverbeck.com');
+    for my $id (2660, 2639, 2523) {
+        like($html, qr{href="https://shanta\.weaverbeck\.com/todo/details\?record_id=$id"}, "personal meal/HealthKitchen item $id -> shanta.weaverbeck.com");
+    }
+    like($html, qr{href="https://shanta\.weaverbeck\.com/todo/details\?record_id=60"}, 'meal-slot item goes to shanta.weaverbeck.com even on ENCY');
+}
+
+ok(!$A->is_food_or_hk({ is_personal => 1, subject => 'Plate appointment', sitename => 'Shanta' }),
+   'Plate appointment is not a meal');
+ok(!$A->is_food_or_hk({ is_personal => 1, subject => 'tea with Pat', sitename => 'Shanta' }),
+   'tea with someone is not a meal');
+ok($A->is_food_or_hk({ is_personal => 1, subject => 'Lunch', sitename => 'CSC' }),
+   'Lunch is still a meal');
+
+{
+    local $ENV{COMSERV_FOOD_HK_BASE_URL} = 'https://meals.example.com';
+    my $ag = $A->build([
+        { record_id => 9, subject => 'Lunch', is_personal => 1, priority => 2 },
+    ], no_enrich => 1, worktree_map => {}, site_domains => { csc => 'https://computersystemconsulting.ca' });
+    my $html = $A->render_html($ag, date_label => 'x');
+    like($html, qr{href="https://meals\.example\.com/todo/details\?record_id=9"},
+        'COMSERV_FOOD_HK_BASE_URL overrides the Shanta host');
 }
 
 done_testing;

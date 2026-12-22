@@ -154,6 +154,16 @@ sub login :Local {
     $c->stash(template => 'user/login.tt');
     $c->forward($c->view('TT'));
 }
+# Join the app base and the return path with string concat.
+# uri_for() on a path that already contains "?" encodes it as %3F.
+sub login_redirect_target {
+    my ($self, $base, $redirect_path) = @_;
+    $base = '' unless defined $base;
+    $base =~ s{/\z}{};
+    $redirect_path = '/' unless defined $redirect_path && $redirect_path ne '';
+    return $base . $redirect_path;
+}
+
 # Return a safe same-site path (path + query) for post-login redirect, or ''.
 # Accepts "/path?q" or an absolute URL whose host matches this request's host.
 # Rejects external hosts, "//host", backslash/control-char tricks, and auth pages.
@@ -770,8 +780,13 @@ sub do_login :Local {
     # No need for a template here as this is an action, not a route
     # Normalize and redirect
     if ($redirect_path =~ /^\// && $redirect_path !~ /^https?:\/\//i) {
-        $c->res->redirect($c->uri_for($redirect_path));
-        $self->logging->log_with_details($c, 'info', __FILE__, __LINE__, 'do_login', "Using uri_for for redirect: " . $c->uri_for($redirect_path));
+        # uri_for() treats its argument as a path, so a "?" in a return path
+        # (e.g. /todo/details?record_id=N) became %3F and the target 404ed.
+        # Build the URL from the app base + the already sanitised local path
+        # (_safe_return_path guarantees a single leading "/", no "//").
+        my $login_target = $self->login_redirect_target($c->uri_for('/'), $redirect_path);
+        $c->res->redirect($login_target);
+        $self->logging->log_with_details($c, 'info', __FILE__, __LINE__, 'do_login', "Redirecting after login to: $login_target");
     } else {
         $c->res->redirect($redirect_path);
     }
