@@ -594,6 +594,45 @@ sub process {
         });
     }
 
+    # A meal or drink the user says they already had is a write, not a question
+    # (todo #3031). Same writer as the Done button, so typed or spoken ("I had a
+    # coffee", "I ate breakfast at Denny's") behaves identically. Never for the AI
+    # Editor, the page/newsletter helper, or when the caller asked us not to write.
+    if ( !$editor_todo_skip
+        && Comserv::Model::AI2::ChatIntent::looks_like_meal_log($prompt) )
+    {
+        require Comserv::Model::AI2::HealthKitchen;
+        my $meal = eval { Comserv::Model::AI2::HealthKitchen->handle( $c, $prompt ) };
+        if ( my $err = $@ ) {
+            $self->logging->log_with_details( $c, 'error', __FILE__, __LINE__, 'process',
+                "HealthKitchen meal intent threw: $err" );
+        }
+        if ( $meal && $meal->{ok} ) {
+            push @thinking, 'Handled by Health Kitchen meal log (no LLM)';
+            return {
+                success            => 1,
+                response           => $meal->{reply} // '',
+                model              => '(healthkitchen)',
+                provider           => 'ai2-healthkitchen',
+                healthkitchen_slot => $meal->{slot},
+                thinking           => \@thinking,
+            };
+        }
+        # The intent matched but nothing was written. Say so HERE: letting the prompt
+        # fall through to the model lets it answer as if the meal had been logged, and
+        # the user never learns why the write failed (not logged in, rollback, ...).
+        push @thinking, 'Health Kitchen meal intent matched but the write failed';
+        return {
+            success  => 1,
+            response => ( $meal && $meal->{reply} )
+                ? $meal->{reply}
+                : 'I could not log that meal, so nothing was recorded.',
+            model    => '(healthkitchen)',
+            provider => 'ai2-healthkitchen',
+            thinking => \@thinking,
+        };
+    }
+
     # HelpDesk-ticket AGENT first — must beat TodoCreate when the prompt
     # mentions both "ticket" and "todo" (3180 / 6510 hijack).
     # Skip for AI Editor: loaded files mention tickets/todos (#2423 / #2495).

@@ -2702,7 +2702,10 @@ sub api_planning_my_day :Path('planning/my_day') :Args(0) {
     # are always true in Perl, so they must be applied after grouping.
     my $agenda = eval {
         require Comserv::Util::DailyAgenda;
-        Comserv::Util::DailyAgenda->build(\@items, schema => $schema);
+        my $map = Comserv::Util::DailyAgenda->site_domain_map($schema);
+        Comserv::Util::DailyAgenda->build(
+            \@items, schema => $schema, site_domains => $map,
+        );
     };
     my $agenda_err = $@;
     if ($agenda_err || ref($agenda) ne 'HASH') {

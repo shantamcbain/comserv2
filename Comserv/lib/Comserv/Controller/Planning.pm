@@ -1400,6 +1400,27 @@ sub my_day :Path('/planning/my_day') :Args {
             "my_day_items failed: $@");
     };
 
+    my $items = $out->{items} || [];
+    # Same site-domain map the agenda email uses, so page links and the email
+    # come from one build instead of falling back to the CSC base.
+    eval {
+        require Comserv::Util::DailyAgenda;
+        my $map = Comserv::Util::DailyAgenda->site_domain_map($schema);
+        my $agenda = Comserv::Util::DailyAgenda->build(
+            $items, schema => $schema, site_domains => $map, full => 1,
+        );
+        if (ref $agenda eq 'HASH') {
+            for my $it (@$items) {
+                next unless $it && ref $it eq 'HASH' && $it->{public_url};
+                $it->{url} = $it->{public_url};
+            }
+        }
+        1;
+    } or do {
+        $self->logging->log_with_details($c, 'error', __FILE__, __LINE__, 'my_day',
+            'DailyAgenda->build failed: ' . ($@ || 'unknown'));
+    };
+
     $c->stash(
         selected_date    => $selected_date,
         current_date_str => $current_date_str,
@@ -1407,7 +1428,7 @@ sub my_day :Path('/planning/my_day') :Args {
         next_date        => $next_date,
         display_date     => $display_date,
         my_day_sites     => $out->{sites} || [],
-        my_day_items     => $out->{items} || [],
+        my_day_items     => $items,
         my_day_mode      => 1,
         template         => 'admin/planning/MyDay.tt',
         additional_css   => [ '/static/css/planning/daily-plan.css?v=' . time() ],
