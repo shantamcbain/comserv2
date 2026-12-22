@@ -226,6 +226,30 @@
                 <input type="text" name="note" placeholder="note (optional)" style="width:180px;font-size:0.85em;margin-left:2px;" value="">
             </form>
 
+            [% IF ticket.status == 'spam' %]
+            <form method="post"
+                  action="[% c.uri_for('/HelpDesk/ticket/spam_mark/not_spam/' _ ticket.ticket_number) %]"
+                  style="display:contents;">
+                <button type="submit" class="btn btn-sm btn-outline-success"
+                        title="Undo the spam mark. The ticket goes back to its previous status, or to open if it was in quarantine. No email is sent.">
+                    Not spam
+                </button>
+            </form>
+            [% ELSE %]
+            <form method="post"
+                  action="[% c.uri_for('/HelpDesk/ticket/spam_mark/spam/' _ ticket.ticket_number) %]"
+                  style="display:contents;">
+                <button type="submit" class="btn btn-sm btn-outline-danger"
+                        title="Mark this ticket as spam. It is kept, listed under Spam on the quarantine page, and its wording helps the spam filter. No email is sent.">
+                    Mark spam
+                </button>
+            </form>
+            [% END %]
+            [% IF spam_feedback %]
+            <small class="text-muted" style="margin-left:4px;">[% IF spam_feedback.label == 'spam' %]Marked spam[% ELSE %]Marked not spam[% END %]
+                by [% spam_feedback.by | html %] [% spam_feedback.at | user_time %]</small>
+            [% END %]
+
             <form method="post"
                   action="[% c.uri_for('/HelpDesk/ticket/escalate_ticket/' _ ticket.ticket_number) %]"
                   style="display:contents;">

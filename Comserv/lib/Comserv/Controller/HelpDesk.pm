@@ -353,6 +353,7 @@ sub _process_contact_post {
     my $is_guest = $self->_is_public_guest($c);
     my $v = $SG->verdict(subject => $subject, body => $message, email => $email,
                          guest => $is_guest, threshold => $self->_hs_cfg($c, 'quarantine_threshold'));
+    $self->_apply_learned_spam($c, $v, $subject, $message, $self->_hs_cfg($c, 'quarantine_threshold'));
     my $quarantine = $v->{quarantine};
     $quarantine = 1 if !$self->_hs_cfg($c, 'quarantine_enabled') && $SG->looks_like_spam($subject, $message);
     if ($quarantine) {
@@ -755,6 +756,8 @@ sub submit_ticket :Chained('ticket_base') :PathPart('submit') :Args(0) {
     my $is_guest_submit = $self->_is_public_guest($c);
     my ($spam_score, $spam_reasons) = $self->_spam_score($subject, $description, $email, $is_guest_submit);
     my $threshold  = $self->_hs_cfg($c, 'quarantine_threshold');
+    ($spam_score, $spam_reasons) = $self->_apply_learned_spam_score($c, $spam_score, $spam_reasons,
+        $subject, $description, $threshold);
     my $classifier;
     if ($is_guest_submit && $self->_hs_cfg($c, 'classifier_enabled')
         && $spam_score >= $self->_hs_cfg($c, 'classifier_min_score') && $spam_score < $threshold) {
@@ -922,6 +925,13 @@ sub view_ticket :Chained('ticket_base') :PathPart('view') :Args(1) {
             $emails_disabled = $meta->{emails_disabled} ? 1 : 0;
         }
 
+        my $spam_feedback;
+        if ($is_admin && $ticket->metadata) {
+            my $meta = eval { JSON->new->decode($ticket->metadata) } || {};
+            $spam_feedback = $meta->{spam_feedback} if ref $meta->{spam_feedback} eq 'HASH';
+            $spam_feedback = { %$spam_feedback, at => $self->_hs_epoch_to_utc($spam_feedback->{at}) } if $spam_feedback;
+        }
+
         my $staff_username = $c->session->{username} || '';
         my $staff_display  = ($c->session->{first_name} || $c->session->{firstname} || '') . ' ' . ($c->session->{last_name} || $c->session->{lastname} || '');
         $staff_display     = $staff_username unless $staff_display =~ /\S/;
@@ -935,6 +945,7 @@ sub view_ticket :Chained('ticket_base') :PathPart('view') :Args(1) {
             success_msg       => $success_msg,
             error_msg         => $c->flash->{error_msg}   || '',
             emails_disabled   => $emails_disabled,
+            spam_feedback     => $spam_feedback,
             guest_email       => $ticket->email || '',
             staff_username    => $staff_username,
             staff_display     => $staff_display,
@@ -2592,25 +2603,88 @@ sub _hs_classify {
     return $verdict;
 }
 
-# --- Layer 5: quarantine admin -----------------------------------------
+# --- Layer 5: quarantine admin + spam / not spam (Shanta, Dec 22 2026) -----
+# Staff marks live on the ticket: status 'spam' plus metadata spam_feedback
+# { label => spam|not_spam, by, at (UTC), from => previous status, source }.
+# SpamGuard reads those marks to learn wording (SpamGuard::learned_words_from_schema).
+# None of these actions deletes a ticket or emails anyone.
+
+sub _hs_epoch_to_utc {
+    my ($self, $at) = @_;
+    return $at unless defined $at && $at =~ /^\d{9,11}$/;
+    my @t = gmtime($at);
+    return sprintf('%04d-%02d-%02d %02d:%02d:%02d', $t[5] + 1900, $t[4] + 1, @t[3, 2, 1, 0]);
+}
+
+sub _hs_meta_decode {
+    my ($self, $json) = @_;
+    my $m = eval { JSON->new->decode($json || '{}') };
+    return (ref $m eq 'HASH') ? $m : {};
+}
+
+# Record a spam / not_spam mark in metadata, keeping a short history.
+sub _hs_record_spam_mark {
+    my ($self, $c, $m, $label, $from, $source) = @_;
+    my $entry = { label => $label, by => ($c->session->{username} || 'staff'),
+                  at => Comserv::Util::AppTime->now_utc, from => $from, source => $source };
+    my $hist = ref $m->{spam_feedback_history} eq 'ARRAY' ? $m->{spam_feedback_history} : [];
+    push @$hist, $entry;
+    splice @$hist, 0, @$hist - 20 if @$hist > 20;
+    $m->{spam_feedback_history} = $hist;
+    $m->{spam_feedback} = $entry;
+    return $entry;
+}
+
+sub _hs_review_rows {
+    my ($self, $tickets) = @_;
+    return map {
+        my $m = $self->_hs_meta_decode($_->metadata);
+        for my $k (qw(spam_feedback quarantine_review)) {
+            if (ref $m->{$k} eq 'HASH') {
+                $m->{$k} = { %{ $m->{$k} }, at => $self->_hs_epoch_to_utc($m->{$k}{at}) };
+            }
+        }
+        { ticket => $_, meta => $m }
+    } @$tickets;
+}
+
 sub admin_quarantine :Chained('base') :PathPart('admin/quarantine') :Args(0) {
     my ($self, $c) = @_;
     $self->_require_admin($c);
-    my @tickets;
+    my (@tickets, @spam);
+    my $err;
     eval {
-        @tickets = $c->model('DBEncy')->schema->resultset('SupportTicket')->search(
+        my $rs = $c->model('DBEncy')->schema->resultset('SupportTicket');
+        @tickets = $rs->search(
             { status => 'quarantine' }, { order_by => { -desc => 'created_at' }, rows => 200 })->all;
+        @spam = $rs->search(
+            { status => 'spam' }, { order_by => { -desc => 'updated_at' }, rows => 500 })->all;
+        1;
+    } or $err = $@;
+    my @rows      = $self->_hs_review_rows(\@tickets);
+    my @spam_rows = $self->_hs_review_rows(\@spam);
+
+    my (@learned, $learn_stats);
+    eval {
+        require Comserv::Util::SpamGuard;
+        my $SG = 'Comserv::Util::SpamGuard';
+        my $learned = $SG->learned_words_from_schema($c->model('DBEncy')->schema, fresh => 1);
+        $learn_stats = $SG->learned_stats;
+        @learned = map { { word => $_, %{ $learned->{$_} } } }
+            sort { $learned->{$b}{spam} <=> $learned->{$a}{spam} || $a cmp $b } keys %$learned;
+        1;
     };
-    my @rows = map {
-        my $m = eval { JSON->new->decode($_->metadata || '{}') } || {};
-        { ticket => $_, meta => $m }
-    } @tickets;
+
     $c->stash(
         template    => 'CSC/HelpDesk/admin_quarantine.tt',
         title       => 'HelpDesk Quarantine',
         rows        => \@rows,
+        spam_rows   => \@spam_rows,
+        learned     => \@learned,
+        learn_stats => $learn_stats || {},
+        learned_cap => do { require Comserv::Util::SpamGuard; Comserv::Util::SpamGuard->learned_cap },
         success_msg => delete $c->flash->{hd_q_msg},
-        error_msg   => ($@ ? "Error loading quarantine: $@" : undef),
+        error_msg   => ($err ? "Error loading quarantine: $err" : undef),
     );
     $c->forward($c->view('TT'));
 }
@@ -2619,21 +2693,42 @@ sub admin_quarantine_act :Chained('base') :PathPart('admin/quarantine') :Args(2)
     my ($self, $c, $act, $id) = @_;
     $self->_require_admin($c);
     my $msg;
-    if (uc($c->req->method || '') ne 'POST' || $id !~ /^\d+$/ || $act !~ /^(?:release|spam)$/) {
+    if (uc($c->req->method || '') ne 'POST' || $id !~ /^\d+$/ || $act !~ /^(?:release|spam|not_spam)$/) {
         $msg = 'Invalid request.';
     } else {
         eval {
             my $t = $c->model('DBEncy')->schema->resultset('SupportTicket')->find($id)
                 or die "not found\n";
-            my $m = eval { JSON->new->decode($t->metadata || '{}') } || {};
-            $m->{quarantine_review} = { action => $act, by => $c->session->{username}, at => time };
-            $m->{quarantine} = 0 if $act eq 'release';
-            $m->{spam} = 1 if $act eq 'spam';
-            $t->update({ status => ($act eq 'release' ? 'open' : 'spam'),
-                         metadata => JSON->new->canonical->encode($m) });
-            $msg = $t->ticket_number . ($act eq 'release' ? ' released to the open queue.' : ' marked as spam (kept, not deleted).');
-            $self->_fire_ticket_webhook($c, event => 'ticket.created', change => 'released', ticket => $t)
-                if $act eq 'release';
+            my $m = $self->_hs_meta_decode($t->metadata);
+            my $status = $t->status // '';
+            if ($act eq 'release') {
+                die "ticket is not in quarantine\n" unless $status eq 'quarantine';
+                $m->{quarantine_review} = { action => $act, by => $c->session->{username}, at => time };
+                $m->{quarantine} = 0;
+                $t->update({ status => 'open', metadata => JSON->new->canonical->encode($m) });
+                $msg = $t->ticket_number . ' released to the open queue.';
+                $self->_fire_ticket_webhook($c, event => 'ticket.created', change => 'released', ticket => $t);
+            } elsif ($act eq 'spam') {
+                die "ticket is already marked spam\n" if $status eq 'spam';
+                $m->{quarantine_review} = { action => $act, by => $c->session->{username}, at => time }
+                    if $status eq 'quarantine';
+                $self->_hs_record_spam_mark($c, $m, 'spam', $status, 'quarantine_page');
+                $m->{spam} = 1;
+                $m->{quarantine} = 0;
+                $t->update({ status => 'spam', metadata => JSON->new->canonical->encode($m) });
+                $msg = $t->ticket_number . ' marked as spam (kept, not deleted). Undo with Not spam below.';
+            } else {    # not_spam: undo a spam mark
+                die "ticket is not marked spam\n" unless $status eq 'spam';
+                # Undo: back to the open queue the way Release does it, no email.
+                $self->_hs_record_spam_mark($c, $m, 'not_spam', $status, 'quarantine_page');
+                $m->{spam} = 0;
+                $m->{quarantine} = 0;
+                $t->update({ status => 'open', metadata => JSON->new->canonical->encode($m) });
+                $msg = $t->ticket_number . ' marked not spam and returned to the open queue.';
+                $self->_fire_ticket_webhook($c, event => 'ticket.created', change => 'released', ticket => $t);
+            }
+            require Comserv::Util::SpamGuard;
+            Comserv::Util::SpamGuard->clear_learned_cache;
             1;
         } or $msg = "Action failed: $@";
     }
@@ -2641,6 +2736,84 @@ sub admin_quarantine_act :Chained('base') :PathPart('admin/quarantine') :Args(2)
     $c->res->redirect($c->uri_for('/HelpDesk/admin/quarantine'));
 }
 
+# Status a ticket returns to after Not spam on the ticket page: its status
+# before it was marked spam, except 'quarantine', which becomes 'open' (staff
+# said it is not spam, so it must not go back to quarantine).
+sub _hs_not_spam_back_status {
+    my ($self, $fb) = @_;
+    if (ref $fb eq 'HASH' && ($fb->{source} // '') eq 'ticket_page'
+        && ($fb->{from} // '') =~ /^(?:open|in_progress|awaiting_response|resolved|closed)$/) {
+        return $fb->{from};
+    }
+    return 'open';
+}
+
+# Staff ticket page: mark an ordinary ticket as spam (spam that slipped through),
+# or undo that with Not spam. POST only, staff only, no email.
+sub ticket_spam_mark :Chained('ticket_base') :PathPart('spam_mark') :Args(2) {
+    my ($self, $c, $act, $ticket_number) = @_;
+    unless ($self->_is_staff($c)) {
+        $c->flash->{error_msg} = "You don't have permission to do that.";
+        $c->res->redirect($c->uri_for('/HelpDesk'));
+        return;
+    }
+    my $back = $c->uri_for('/HelpDesk/ticket/view/' . $ticket_number);
+    if (uc($c->req->method || '') ne 'POST' || $act !~ /^(?:spam|not_spam)$/) {
+        $c->flash->{error_msg} = 'Invalid request.';
+        $c->res->redirect($back);
+        return;
+    }
+    eval {
+        my $t = $c->model('DBEncy')->schema->resultset('SupportTicket')->find({ ticket_number => $ticket_number })
+            or die "ticket not found\n";
+        my $m = $self->_hs_meta_decode($t->metadata);
+        my $status = $t->status // '';
+        if ($act eq 'spam') {
+            die "ticket is already marked spam\n" if $status eq 'spam';
+            $self->_hs_record_spam_mark($c, $m, 'spam', $status, 'ticket_page');
+            $m->{spam} = 1;
+            $m->{quarantine} = 0 if $status eq 'quarantine';
+            $t->update({ status => 'spam', metadata => JSON->new->canonical->encode($m) });
+            $c->flash->{success_msg} = 'Ticket marked as spam (kept, not deleted). It is listed under Spam on the quarantine page.';
+        } else {
+            die "ticket is not marked spam\n" unless $status eq 'spam';
+            my $back_status = $self->_hs_not_spam_back_status($m->{spam_feedback});
+            $self->_hs_record_spam_mark($c, $m, 'not_spam', $status, 'ticket_page');
+            $m->{spam} = 0;
+            $m->{quarantine} = 0;
+            $t->update({ status => $back_status, metadata => JSON->new->canonical->encode($m) });
+            $c->flash->{success_msg} = "Ticket marked not spam and set back to $back_status.";
+        }
+        require Comserv::Util::SpamGuard;
+        Comserv::Util::SpamGuard->clear_learned_cache;
+        1;
+    } or do {
+        (my $e = $@) =~ s/\s+$//;
+        $c->flash->{error_msg} = "Spam mark failed: $e";
+    };
+    $c->res->redirect($back);
+}
+
+# Learned-word scoring for new submissions. Never dies: on any failure the
+# verdict is unchanged, so learning can never block a submission.
+sub _apply_learned_spam {
+    my ($self, $c, $v, $subject, $body, $threshold) = @_;
+    eval {
+        require Comserv::Util::SpamGuard;
+        my $SG = 'Comserv::Util::SpamGuard';
+        my $learned = $SG->learned_words_from_schema($c->model('DBEncy')->schema);
+        $SG->apply_learned($v, $subject, $body, $learned, $threshold);
+        1;
+    };
+    return $v;
+}
+
+sub _apply_learned_spam_score {
+    my ($self, $c, $score, $reasons, $subject, $body, $threshold) = @_;
+    my $v = { score => $score, reasons => $reasons, quarantine => 0 };
+    $self->_apply_learned_spam($c, $v, $subject, $body, $threshold);
+    return ($v->{score}, $v->{reasons});
+}
 
 =head2 _fire_ticket_webhook
 
