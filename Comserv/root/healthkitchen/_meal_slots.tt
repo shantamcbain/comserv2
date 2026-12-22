@@ -28,8 +28,6 @@
     <div class="card-body p-2">
       <strong>[% s.start %]–[% s.end %]</strong>
       [% IF s.plan_url %]<a href="[% s.plan_url %]">[% (s.title || s.label) | html %]</a>[% ELSE %][% (s.title || s.label) | html %][% END %]
-      [% IF s.done %]<span class="badge badge-success">done[% IF s.duration.defined %] · [% s.duration %] min[% END %]</span>[% END %]
-      [% IF s.started %]<span class="badge badge-warning">started [% s.started %]</span>[% END %]
       [% FOREACH r IN s.recipes %]
       <div class="hk-slot-recipe mt-1">
         <a href="[% r.url %]">[% r.name | html %]</a>
@@ -39,7 +37,7 @@
         <form method="post" action="[% c.uri_for('/healthkitchen/recipe_make') %]/[% r.id %]" style="display:inline">
           <input type="hidden" name="return" value="home"><input type="hidden" name="batches" value="1">
           <input type="hidden" name="date" value="[% hk_day.date | html %]">
-          <button class="btn btn-sm btn-outline-success" type="submit">Mark made</button>
+          <button class="btn btn-sm btn-outline-success" type="submit" title="Deduct the ingredients now, without logging a meal. Done on the card below already deducts for today's meal.">Made extra (stock only)</button>
         </form>
         [% END %]
         [% IF hk_switch_recipes.size && r.entry_id %]
@@ -75,17 +73,19 @@
       </form>
       [% END %]
       [% IF hk_day.timing_ready %]
-      <form method="post" action="[% c.uri_for('/healthkitchen/slot_log') %]" class="mt-1">
-        <input type="hidden" name="slot" value="[% s.key | html %]">
-        <input type="hidden" name="date" value="[% hk_day.date | html %]">
-        [% IF s.recipes.size %]<input type="hidden" name="recipe_id" value="[% s.recipes.0.id %]">[% END %]
-        [% IF s.started %]
-        <button class="btn btn-sm btn-outline-warning" name="action" value="stop">Stop</button>
-        [% ELSIF !s.done %]
-        <button class="btn btn-sm btn-outline-primary" name="action" value="start">Start</button>
-        <button class="btn btn-sm btn-outline-success" name="action" value="done">Done</button>
-        [% END %]
-      </form>
+      <div class="mt-1">
+        [%# hk_date is the day on screen: the card logs the day you are looking at,
+            not today, so a past/future day does not write the wrong row. %]
+        [% INCLUDE healthkitchen/_meal_card.tt
+             hk_key       = s.key
+             hk_date      = hk_day.date
+             hk_today     = hk_today
+             hk_state     = ( s.done ? 'done' : ( s.started ? 'started' : 'none' ) )
+             hk_started   = s.started
+             hk_duration  = ( s.done ? s.duration : '' )
+             hk_recipe_id = ( s.recipes.size ? s.recipes.0.id : '' )
+        %]
+      </div>
       [% END %]
     </div>
   </div>

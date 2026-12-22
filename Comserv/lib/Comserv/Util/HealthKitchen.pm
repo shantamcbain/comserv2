@@ -680,7 +680,7 @@ sub list_recipes {
                 "me.recipe_kind" => 'food_recipe',
                 "me.status" => { '!=' => 'archived' },
             },
-            { order_by => 'me.name', prefetch => 'lines' }
+            { order_by => 'me.name' }
         );
         while ( my $r = $rs->next ) {
             push @out, $self->_recipe_hash($r);
@@ -756,6 +756,52 @@ sub consume_recipe {
     return { ok => 0, error => 'Invalid recipe.' }
         unless $recipe_id && $recipe_id =~ /^\d+$/;
 
+    # One transaction for the whole make. _consume_recipe_locked does the work and is
+    # ALSO called by MealLog::log_meal, so a meal log and its stock movement commit
+    # (or roll back) together.
+    # Initialised here, not inside the callee: _consume_recipe_locked fills this hash
+    # with the failing line (or the recipe id) and a caller that passed undef would
+    # never see it, which turned every rollback into an unhelpful 'database error'.
+    my $state = {};
+    my $out;
+    my $txn_ok = eval {
+        $c->model('DBEncy')->txn_do( sub {
+            $out = $self->_consume_recipe_locked( $c, $recipe_id, $batches, $state );
+        } );
+        1;
+    };
+    unless ($txn_ok) {
+        my $failed = $state && $state->{failed};
+        my $why    = $failed ? "$failed->{name}: $failed->{reason}" : 'database error';
+        $self->logging->log_with_details( $c, 'error', __FILE__, __LINE__, 'consume_recipe',
+            'recipe ' . ( $state->{recipe_id} // $recipe_id ) . " make rolled back ($why): $@" );
+        return {
+            ok          => 0,
+            rolled_back => 1,
+            name        => $state && $state->{recipe_name},
+            error       => "Nothing deducted (all-or-nothing). $why",
+            deducted    => [],
+            skipped     => [ $failed ? $failed : () ],
+        };
+    }
+    # Not-found / could-not-load hash: nothing was deducted, nothing to announce.
+    return $out unless $out && $out->{ok};
+
+    $self->logging->log_with_details( $c, 'info', __FILE__, __LINE__, 'consume_recipe',
+        'recipe ' . ( $state->{recipe_id} // $recipe_id ) . " made x$batches inventory="
+        . ( ( $out->{via} // '' ) eq 'inventory' ? 1 : 0 ) );
+    return $out;
+}
+
+# Deduct every line of one recipe. Runs INSIDE the caller's transaction (this sub
+# opens none), so MealLog::log_meal can write the intake row and the stock movement
+# as one atomic event. A hard failure sets $state->{failed} and dies
+# 'hk_deduct_failed' so the enclosing txn_do rolls every earlier line back.
+# Untracked lines and lines with no numeric quantity are skipped, never fatal.
+sub _consume_recipe_locked {
+    my ( $self, $c, $recipe_id, $batches, $state ) = @_;
+    $state ||= {};
+
     my $recipe = eval {
         $c->model('DBEncy')->resultset('Recipe')->search(
             {
@@ -763,7 +809,7 @@ sub consume_recipe {
                 "me.sitename" => $self->sitename($c),
                 "me.username_of_poster" => $c->session->{username},
             },
-            { prefetch => 'lines' }
+            {}
         )->next;
     };
     if ( my $err = $@ ) {
@@ -772,65 +818,44 @@ sub consume_recipe {
         return { ok => 0, error => 'Could not load recipe.' };
     }
     return { ok => 0, error => 'Recipe not found.' } unless $recipe;
+    $state->{recipe_id}   = $recipe->id + 0;
+    $state->{recipe_name} = $recipe->name;
 
     my $use_inv = $self->site_has_inventory($c);
     my ( @deducted, @skipped );
-    # All-or-nothing: every deduction runs in one transaction. A failed
-    # deduction (helper returns !ok or dies) throws, so earlier lines roll back.
-    # Lines with no numeric quantity are not deductions; they are reported as
-    # skipped and do not abort the make.
-    my $failed;
-    my $txn_ok = eval { $c->model('DBEncy')->txn_do( sub {
-        for my $ln ( $recipe->lines ) {
-            my $qty = $ln->quantity;
-            unless ( defined $qty && $qty > 0 ) {
-                push @skipped, { name => $ln->name_raw, reason => 'no numeric quantity' };
-                next;
-            }
-            my $need = $qty * $batches;
-            my $name = $ln->name_raw || 'ingredient';
-            my $via  = ( $use_inv && $ln->inventory_item_id ) ? 'inventory' : 'pantry';
-            my $shown = $need;
-            if ( $via eq 'inventory' ) {
-                # Stock counts containers; grams convert via the item's net_weight_g.
-                my ( $units, $why ) = $self->stock_units_for_line( $c, $ln, $need );
-                unless ( defined $units ) {
-                    push @skipped, { name => $name, reason => $why };
-                    next;
-                }
-                $need = $units;
-            }
-            my $res  = $via eq 'inventory'
-                ? $self->_deduct_inventory( $c, $ln->inventory_item_id, $need, $recipe, $name )
-                : $self->_deduct_pantry( $c, $name, $need, $ln->unit );
-            if ( ref $res eq 'HASH' && !$res->{ok} && $res->{untracked} ) {
-                push @skipped, { name => $name, reason => $res->{error} || 'not tracked' };
-                next;
-            }
-            unless ( ref $res eq 'HASH' && $res->{ok} ) {
-                $failed = { name => $name, reason => ( ref $res eq 'HASH' && $res->{error} ) || "$via deduct failed" };
-                die "hk_deduct_failed\n";
-            }
-            push @deducted, { name => $name, qty => $shown, unit => $ln->unit, via => $via,
-                              ( $via eq 'inventory' ? ( stock_units => 0 + sprintf( '%.3f', $need ) ) : () ) };
+    for my $ln ( $recipe->lines ) {
+        my $qty = $ln->quantity;
+        unless ( defined $qty && $qty > 0 ) {
+            push @skipped, { name => $ln->name_raw, reason => 'no numeric quantity' };
+            next;
         }
-    } ); 1 };
-    unless ($txn_ok) {
-        my $why = $failed ? "$failed->{name}: $failed->{reason}" : 'database error';
-        $self->logging->log_with_details( $c, 'error', __FILE__, __LINE__, 'consume_recipe',
-            'recipe ' . $recipe->id . " make rolled back ($why): $@" );
-        return {
-            ok         => 0,
-            rolled_back => 1,
-            name       => $recipe->name,
-            error      => "Nothing deducted (all-or-nothing). $why",
-            deducted   => [],
-            skipped    => [ $failed ? $failed : () ],
-        };
+        my $need = $qty * $batches;
+        my $name = $ln->name_raw || 'ingredient';
+        my $via  = ( $use_inv && $ln->inventory_item_id ) ? 'inventory' : 'pantry';
+        my $shown = $need;
+        if ( $via eq 'inventory' ) {
+            # Stock counts containers; grams convert via the item's net_weight_g.
+            my ( $units, $why ) = $self->stock_units_for_line( $c, $ln, $need );
+            unless ( defined $units ) {
+                push @skipped, { name => $name, reason => $why };
+                next;
+            }
+            $need = $units;
+        }
+        my $res  = $via eq 'inventory'
+            ? $self->_deduct_inventory( $c, $ln->inventory_item_id, $need, $recipe, $name )
+            : $self->_deduct_pantry( $c, $name, $need, $ln->unit );
+        if ( ref $res eq 'HASH' && !$res->{ok} && $res->{untracked} ) {
+            push @skipped, { name => $name, reason => $res->{error} || 'not tracked' };
+            next;
+        }
+        unless ( ref $res eq 'HASH' && $res->{ok} ) {
+            $state->{failed} = { name => $name, reason => ( ref $res eq 'HASH' && $res->{error} ) || "$via deduct failed" };
+            die "hk_deduct_failed\n";
+        }
+        push @deducted, { name => $name, qty => $shown, unit => $ln->unit, via => $via,
+                          ( $via eq 'inventory' ? ( stock_units => 0 + sprintf( '%.3f', $need ) ) : () ) };
     }
-
-    $self->logging->log_with_details( $c, 'info', __FILE__, __LINE__, 'consume_recipe',
-        'Marked recipe ' . $recipe->id . " made x$batches inventory=" . ( $use_inv ? 1 : 0 ) );
 
     return {
         ok       => 1,
@@ -1630,7 +1655,7 @@ sub get_meal_plan {
     for my $e ( $plan->entries->search( {}, { order_by => [ 'plan_date', 'meal_slot', 'id' ] } )->all ) {
         my $r;
         if ( $e->recipe_id && $recipe_rs ) {
-            my $row = $recipe_rs->search( { "me.id" => $e->recipe_id }, { prefetch => 'lines' } )->first;
+            my $row = $recipe_rs->search( { "me.id" => $e->recipe_id } )->first;
             $r = $self->_recipe_hash($row) if $row;
         }
         push @entries, {

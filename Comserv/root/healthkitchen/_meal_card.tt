@@ -1,0 +1,49 @@
+[%# The ONE meal control block: state text, Start/Stop/Done and the "from my
+    kitchen" stock choice. My day (root/admin/planning/MyDay.tt) and the Health
+    Kitchen page (root/healthkitchen/_meal_slots.tt) both INCLUDE this, so the same
+    buttons send the same request and mean the same thing.
+
+    Done writes the consumption log AND deducts the ingredients in one transaction.
+    Unticking "from my kitchen" is the restaurant / ate-out case: the meal is logged
+    and stock is left alone.
+
+    Vars:
+      hk_key        slot key (required)
+      hk_state      done | started | none
+      hk_started    HH:MM the slot was started (optional)
+      hk_ended      HH:MM the slot was finished (optional)
+      hk_sitename   site to log against (omit to use the current one)
+      hk_recipe_id  recipe for this slot when the caller knows it (optional)
+      hk_class      extra class for the wrapper (e.g. legacy styling hooks)
+      hk_date       YYYY-MM-DD to log; omit for today (My day always means today)
+      hk_endpoint   POST target, defaults to /healthkitchen/slot_log
+%]
+[%
+    SET hk_state     = hk_state || 'none';
+    SET hk_endpoint  = hk_endpoint || c.uri_for('/healthkitchen/slot_log');
+    SET hk_duration  = hk_duration  || '';
+%]
+<span class="hk-meal-controls hk-meal-controls--[% hk_state | html %][% IF hk_class %] [% hk_class | html %][% END %]"
+      data-slot="[% hk_key | html %]"
+      data-endpoint="[% hk_endpoint | html %]"[% IF hk_date %]
+      data-date="[% hk_date | html %]"[% END %][% IF hk_sitename %]
+      data-sitename="[% hk_sitename | html %]"[% END %][% IF hk_recipe_id %]
+      data-recipe-id="[% hk_recipe_id | html %]"[% END %]>
+<span class="hk-meal-state">[% IF hk_state == 'done' %]Done[% IF hk_started %] [% hk_started | html %][% IF hk_ended %]-[% hk_ended | html %][% END %][% END %][% IF !hk_ended && hk_duration %] &middot; [% hk_duration | html %] min[% END %][% ELSIF hk_state == 'started' %]Started [% hk_started | html %][% ELSE %]Not started[% END %]</span>
+[% IF hk_state != 'done' %]
+[%# A card showing another day is a record of what happened, not a live timer:
+    Start/Stop only make sense on today. %]
+[% SET hk_is_today = ( !hk_date || !hk_today || hk_date == hk_today ) %]
+[% IF hk_is_today %]
+<button type="button" class="hk-meal-btn" data-action="start"[% IF hk_state == 'started' %] disabled="disabled"[% END %]>Start</button>
+[% IF hk_state == 'started' %]
+<button type="button" class="hk-meal-btn" data-action="stop">Stop</button>
+[% END %]
+[% ELSIF hk_state == 'started' %]
+<button type="button" class="hk-meal-btn" data-action="stop">Stop</button>
+[% END %]
+<button type="button" class="hk-meal-btn" data-action="done">Done</button>
+<label class="hk-meal-consume" title="Untick when the food did not come out of your kitchen (restaurant, takeout, someone else cooked). The meal is still logged."><input type="checkbox" class="hk-meal-consume-box" checked="checked"> from my kitchen</label>
+[% END %]
+<span class="hk-meal-result doc-muted"></span>
+</span>

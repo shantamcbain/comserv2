@@ -36,7 +36,8 @@ sub auto :Private {
     }
     unless ($user_id) {
         $c->flash->{error_msg} = 'Please log in to use Health Kitchen.';
-        $c->response->redirect( $c->uri_for('/user/login') );
+        # destination is honoured by User::login, so an email link comes back here.
+        $c->response->redirect( $c->uri_for( '/user/login', { destination => $c->req->uri } ) );
         $c->detach;
         return 0;
     }
@@ -168,7 +169,7 @@ sub _meal_slot_stash {
     my $MS    = 'Comserv::Util::HealthKitchen::MealSlots';
     my $today = Comserv::Util::AppTime->today_ymd_for($c);
     my $want  = $c->req->params->{date} // '';
-    $want = $today unless $want =~ /\A\d{4}-\d{2}-\d{2}\z/;
+    $want = $today unless Comserv::Util::AppTime->is_ymd($want);
     my $day = eval { $MS->day( $c, $want ) };
     if ($@) {
         $self->logging->log_with_details( $c, 'error', __FILE__, __LINE__, '_meal_slot_stash', "day failed: $@" );
@@ -181,7 +182,7 @@ sub _meal_slot_stash {
     $day->{prev} ||= $PS->shift_date( $day->{date}, -1 );
     $day->{next} ||= $PS->shift_date( $day->{date}, 1 );
     my $sugg = eval { $MS->suggestions( $c, $today ) } || [];
-    return ( hk_slots_source => $src, hk_day => $day, hk_slot_suggestions => $sugg );
+    return ( hk_slots_source => $src, hk_day => $day, hk_today => $today, hk_slot_suggestions => $sugg );
 }
 
 # id + name only, for the switch control on a day card. Empty if recipes are unavailable.
@@ -198,7 +199,9 @@ sub _done {
     if ( $c->req->params->{ajax} ) {
         $c->res->content_type('application/json; charset=utf-8');
         $c->res->status( $res->{ok} ? 200 : 400 );
-        $c->res->body( encode_json( { map { $_ => $res->{$_} } grep { /^(ok|error|id|already|changes|pending)$/ } keys %$res } ) );
+        $c->res->body( encode_json( { map { $_ => $res->{$_} }
+            grep { /^(ok|error|code|id|already|changes|pending|consumed|deducted|skipped|rolled_back)$/ }
+            keys %$res } ) );
     }
     else {
         if ( $res->{ok} ) { $c->flash->{success_msg} = $ok_msg }
@@ -265,7 +268,55 @@ sub slots :Local :Args(0) {
     );
 }
 
-# Start / Stop / Done on a slot card -> IntakeLog timing row. Same writer as
+# One slot, from a calendar reminder email. Done on this page posts to slot_log,
+# the same writer as My day and /healthkitchen. No date means today: the link in
+# the recurring event cannot carry a day, or yesterday's mail would log yesterday.
+sub mark :Local :Args(1) {
+    my ( $self, $c, $key ) = @_;
+    $self->logging->log_with_details( $c, 'info', __FILE__, __LINE__, 'mark',
+        'HealthKitchen mark slot=' . ( $key // '' ) );
+    require Comserv::Util::HealthKitchen::MealLog;
+    require Comserv::Util::HealthKitchen::MealSlots;
+    require Comserv::Util::AppTime;
+    my $ML   = 'Comserv::Util::HealthKitchen::MealLog';
+    my $slot = $ML->_slot( $c, $key );
+    unless ($slot) {
+        $c->flash->{error_msg} = 'Unknown meal slot.';
+        $c->response->redirect( $c->uri_for('/healthkitchen') );
+        $c->detach;
+        return;
+    }
+    my $today = Comserv::Util::AppTime->today_ymd_for($c);
+    my $date  = $c->req->params->{date} // '';
+    # A real day only, else today: the page must show the day that will be written.
+    $date = $today unless Comserv::Util::AppTime->is_ymd($date);
+    my $day = eval { Comserv::Util::HealthKitchen::MealSlots->day( $c, $date ) };
+    if ($@) {
+        $self->logging->log_with_details( $c, 'error', __FILE__, __LINE__, 'mark', "day failed: $@" );
+        $day = undef;
+    }
+    my ($card) = grep { ( $_->{key} // '' ) eq $key } @{ ( $day || {} )->{slots} || [] };
+    my $st = eval { $ML->slot_state( $c, $key, $date ) } || {};
+    my $done    = ( $card && $card->{done} )    || $st->{done};
+    my $started = ( $card && $card->{started} ) || $st->{started};
+    my $rid = ( $card && ref $card->{recipes} eq 'ARRAY' && @{ $card->{recipes} } )
+        ? $card->{recipes}[0]{id} : '';
+    $c->stash(
+        template      => 'healthkitchen/mark.tt',
+        hk_mark_label => ( $card && ( $card->{title} || $card->{label} ) ) || $slot->{label} || $key,
+        hk_mark_when  => ( $card && $card->{start} ) ? $card->{start} : '',
+        hk_mark_date  => $date,
+        hk_key        => $key,
+        hk_today      => $today,
+        hk_state      => $done ? 'done' : ( $started ? 'started' : 'none' ),
+        hk_started    => $started || '',
+        hk_duration   => $done ? ( ( $card && $card->{duration} ) || $st->{duration} || '' ) : '',
+        hk_recipe_id  => $rid,
+        hk_date       => $date,
+        hk_recipe_name => ( $rid ? ( $card->{recipes}[0]{name} // '' ) : '' ),
+    );
+}
+
 # POST /api/healthkitchen/slot (Util::HealthKitchen::SlotApi). Params: action, slot,
 # recipe_id, sitename (My day), ajax. A Bearer token is served by auto -> the API action.
 sub slot_log :Local :Args(0) {
@@ -279,8 +330,22 @@ sub slot_log :Local :Args(0) {
         $out = { body => { ok => 0, error => 'Could not log.' } };
     }
     my $b = $out->{body};
-    $self->_done( $c, { ok => $b->{success} ? 1 : 0, error => $b->{error}, id => $b->{id}, already => $b->{already} },
-        ucfirst( lc( $p->{action} // 'logged' ) ) . ' logged.' );
+    # Pass the stock side of the write through: the shared card shows exactly what was
+    # deducted, and a rollback has to reach the user instead of a bare 'Could not log.'
+    $self->_done( $c, {
+        ok          => $b->{success} ? 1 : 0,
+        error       => $b->{error},
+        code        => $b->{code},
+        id          => $b->{id},
+        already     => $b->{already},
+        consumed    => $b->{consumed},
+        deducted    => $b->{deducted},
+        skipped     => $b->{skipped},
+        rolled_back => $b->{rolled_back},
+        }, ucfirst( lc( $p->{action} // 'logged' ) ) . ' logged.'
+            . ( ref $b->{deducted} eq 'ARRAY' && @{ $b->{deducted} }
+                ? ': ' . join(', ', map { "$_->{qty}$_->{unit} $_->{name}" } @{ $b->{deducted} })
+                : ( $b->{already} ? ' (already logged today)' : '' ) ) );
 }
 
 # Switch one dish, a whole meal slot, or the recipe on a drink slot.

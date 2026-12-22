@@ -215,9 +215,15 @@ sub _run_steps {
         $s->_add_spend($usd) if $pt || $ct || $usd;
         $total_usd += $usd;
 
-        my $failed = $r->{success} ? 0 : 1;
+        # A local harm refusal is success=>1 with the canned sentence, not a
+        # model reply. Parsing it fails, and every later model hits the same
+        # filter, so the gate used to report "all models unparseable".
+        my $refused = $r->{refused} ? 1 : 0;
+        my $failed  = $refused || !$r->{success};
         my $rev = $failed ? undef : _parse_reply($r->{response});
-        my $err = $failed ? ($r->{error} // '?') : ($rev ? undef : 'unparseable review reply');
+        my $err = $refused ? ('refused: ' . ($r->{category} // 'harm'))
+                : $failed  ? ($r->{error} // '?')
+                :            ($rev ? undef : 'unparseable review reply');
 
         eval {
             my $usage = $a->{usage_model} || $c->model('AI::Usage');
@@ -247,6 +253,12 @@ sub _run_steps {
             1;
         };
 
+        if ($refused) {
+            # No model reviewed this diff. ok stays 0, so gate_view stays
+            # fail-closed: not_reviewed and the commit is blocked.
+            push @attempts, { model => $model, why => $why, max_tokens => $max, result => $err };
+            last;
+        }
         if ($failed) {
             push @attempts, { model => $model, why => $why, max_tokens => $max,
                               result => 'error: ' . ($r->{error} // '?') };

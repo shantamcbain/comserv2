@@ -147,7 +147,8 @@
     }
 
     var HUNK_OPEN = /^<{5,9}\s*SEARCH\s*$/;
-    var HUNK_MID = /^={5,9}\s*$/;
+    // Models often write <<<<<<< REPLACE where the contract says =======.
+    var HUNK_MID = /^(?:={5,9}\s*|<{5,9}\s*REPLACE\s*)$/;
     var HUNK_CLOSE = /^>{5,9}\s*REPLACE\s*$/;
 
     function hasHunkMarkers(code) {
@@ -165,10 +166,14 @@
         for (var i = 0; i < lines.length; i++) {
             var ln = lines[i];
             if (state === 0) {
-                if (HUNK_OPEN.test(ln)) { state = 1; sLines = []; rLines = []; label = lastLabel; lastLabel = ''; continue; }
+                if (HUNK_OPEN.test(ln)) { state = 1; sLines = []; rLines = []; label = lastLabel; continue; }
                 if (HUNK_MID.test(ln) || HUNK_CLOSE.test(ln)) { out.problems.push('a stray ' + (HUNK_MID.test(ln) ? '=======' : '>>>>>>> REPLACE') + ' marker outside a hunk'); continue; }
                 if (ln.trim() !== '') {
-                    var lp = pathFromLineBefore(ln) || pathFromFirstLine(ln).path;
+                    var fileTag = /\[FILE:\s*([^\]]+)\]/.exec(ln);
+                    var tagged = fileTag ? normPath(String(fileTag[1]).replace(/:\d.*$/, '').trim()) : '';
+                    var lp = tagged || pathFromLineBefore(ln) || pathFromFirstLine(ln).path;
+                    // A prose line between hunks is not a path. Clear the
+                    // carried label so the next file is not inherited.
                     lastLabel = lp || '';
                 }
                 continue;
@@ -192,7 +197,21 @@
                 state = 0; label = '';
                 continue;
             }
-            if (HUNK_OPEN.test(ln)) { out.problems.push('a hunk is missing its >>>>>>> REPLACE end'); state = 1; sLines = []; rLines = []; continue; }
+            if (HUNK_OPEN.test(ln)) {
+                // A later SEARCH with no replacement lines is a truncated hunk.
+                // Do not push it: an empty replace would delete the matched text.
+                if (sLines.length && sLines.join('\n').trim() && rLines.length) {
+                    out.hunks.push({
+                        path: label,
+                        search: sLines.join('\n') + '\n',
+                        replace: rLines.join('\n') + '\n'
+                    });
+                } else {
+                    out.problems.push('a hunk is missing its >>>>>>> REPLACE end');
+                }
+                state = 1; sLines = []; rLines = []; label = lastLabel;
+                continue;
+            }
             rLines.push(ln);
         }
         if (state !== 0) out.problems.push('the last hunk is not closed (no >>>>>>> REPLACE)');
@@ -247,6 +266,18 @@
             if (!code.trim()) { out.skipped.push({ lang: lang, path: path, reason: 'empty' }); return; }
             cands.push({ idx: idx, lang: lang, path: path, source: source, code: code, before: b.before });
         });
+
+        // Hunks are often written in the reply itself, not inside a fence.
+        if (!editCands.length && hasHunkMarkers(text)) {
+            var raw = parseHunks(text);
+            raw.problems.forEach(function (pr) {
+                out.skipped.push({ lang: '', path: '', reason: 'SEARCH/REPLACE block not applied: ' + pr });
+            });
+            raw.hunks.forEach(function (h, hi) {
+                editCands.push({ idx: -1, lang: '', path: h.path, source: h.path ? 'hunk-label' : '',
+                    search: h.search, replace: h.replace, before: '', hunk: hi + 1 });
+            });
+        }
 
         var named = {};
         cands.forEach(function (c) { if (c.path) { var k = c.path.toLowerCase(); named[k] = (named[k] || 0) + 1; } });

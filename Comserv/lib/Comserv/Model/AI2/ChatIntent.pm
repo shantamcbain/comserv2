@@ -6,7 +6,7 @@ use strict;
 use warnings;
 use Exporter 'import';
 
-our @EXPORT_OK = qw(is_editor_agent looks_like_todo_create looks_like_todo_open looks_like_helpdesk_ticket_create looks_like_page_create);
+our @EXPORT_OK = qw(is_editor_agent looks_like_todo_create looks_like_todo_open looks_like_helpdesk_ticket_create looks_like_page_create looks_like_meal_log);
 
 # AI Editor agents plan/analyze/implement code. Their buffers and phase
 # contracts mention "todo" constantly; intercepts must never fire (#2423).
@@ -77,6 +77,44 @@ sub looks_like_page_create {
         my $t = $1; $t =~ s/[.?!]+\s*$//; return $t;
     }
     return '';
+}
+
+# Chat with AI, typed or spoken (the transcript arrives as the prompt): "I had a
+# coffee", "I ate breakfast at Denny's", "just had my morning drink". Returns 1 when
+# the user is telling us a meal or drink was consumed, so HealthKitchen logs it
+# instead of answering with prose. Deliberately narrow: a food noun AND a
+# consumption phrase, and it yields to todo/ticket/page intents.
+our @MEAL_NOUNS = qw(
+    coffee espresso latte cappuccino tea water juice smoothie drink beverage
+    breakfast brunch lunch dinner supper snack meal plate food
+);
+
+sub looks_like_meal_log {
+    my ($prompt) = @_;
+    return 0 unless defined $prompt && $prompt =~ /\S/;
+    my $p = $prompt;
+    $p =~ s/^\s+|\s+$//g;
+    return 0 if length $p > 300;                     # a paragraph is not a log line
+    return 0 if $p =~ /^(how\s+(do\s+i|to)|what\s+is|explain|where\s+(is|do))\b/i;
+    return 0 if $p =~ /\b(?:todos?|tasks?|tickets?|invoices?|pages?|project)\b/i;
+    return 0 if $p =~ /\b(?:does\s+not|doesn'?t|do\s+not|don'?t|never|without|instead)\b/i;
+    # Another day is not today's meal: "I had a coffee yesterday" must not write today
+    # and deduct stock now. Only an explicit today/now phrase is safe.
+    return 0 if $p =~ /\b(?:yesterday|last\s+night|last\s+week|last\s+month|tomorrow|the\s+other\s+day|day\s+before|next\s+week)\b/i;
+    # "meal plan", "coffee recipe", "breakfast slot time" are questions or pages about
+    # food, not an event that happened. Never write on those.
+    return 0 if $p =~ /\b(?:meal|drink|coffee|breakfast|brunch|lunch|dinner|supper|snack)s?\s+(?:plan|plans|planning|recipe|recipes|schedule|slot|slots|idea|ideas|list|menu|menus|time|times|question|questions)\b/i;
+    my $noun = join '|', @MEAL_NOUNS;
+    return 0 unless $p =~ /\b(?:$noun)s?\b/i;
+    # The food noun has to be the object of the verb. "had the meeting about
+    # lunch" and "had a question about water" name a food but are not a meal.
+    my $bite = qr/(?:a|an|my|some|the|two|three|cup|glass|mug|bowl|plate|of|big|small|hot|iced|black|green)/i;
+    return 1 if $p =~ /\b(?:i|we)\s+(?:just\s+|already\s+)?(?:had|ate|drank|finished|have\s+had|am\s+having|'m\s+having|'ve\s+had)\s+(?:$bite\s+){0,3}(?:$noun)s?\b/i;
+    return 1 if $p =~ /\b(?:i'?m|we'?re|i\s+am|we\s+are)\s+(?:having|eating|drinking)\s+(?:$bite\s+){0,3}(?:$noun)s?\b/i;
+    return 1 if $p =~ /\b(?:just|already)\s+(?:had|ate|drank|finished)\s+(?:$bite\s+){0,3}(?:$noun)s?\b/i;
+    return 1 if $p =~ /\b(?:had|ate|drank)\s+(?:$bite\s+){0,3}(?:$noun)s?\b/i;
+    return 1 if $p =~ /\b(?:log|record|note|track|add)\s+(?:a|an|my|the|that|this)\s+(?:$bite\s+){0,2}(?:$noun)/i;
+    return 0;
 }
 
 1;

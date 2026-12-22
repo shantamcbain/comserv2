@@ -9,7 +9,7 @@
 %]
 
 <link rel="stylesheet" href="/static/css/planning/daily-plan.css">
-<script src="/static/js/planning/my-day.js" defer></script>
+<script src="/static/js/healthkitchen/meal-card.js" defer></script>
 
 <div class="daily-index">
 
@@ -45,24 +45,14 @@
             <a class="my-day-subject" href="[% item.url | html %]">[% item.subject | html %]</a>
             [% IF item.is_personal %]<span class="my-day-flag">personal</span>[% END %]
             [% IF item.hk_slot %]
-            <span class="my-day-hk[% IF item.hk_done %] my-day-hk--done[% ELSIF item.hk_started %] my-day-hk--started[% END %]"
-                  data-slot="[% item.hk_slot | html %]"
-                  data-sitename="[% item.sitename | html %]"
-                  data-record-id="[% item.record_id | html %]">
-                <span class="my-day-hk-state">
-                    [% IF item.hk_done %]
-                        Done[% IF item.hk_started %] [% item.hk_started | html %][% IF item.hk_ended %]-[% item.hk_ended | html %][% END %][% END %]
-                    [% ELSIF item.hk_started %]
-                        Started [% item.hk_started | html %]
-                    [% ELSE %]
-                        Not started
-                    [% END %]
-                </span>
-                [% UNLESS item.hk_done %]
-                <button type="button" class="my-day-hk-btn" data-action="start" data-slot="[% item.hk_slot | html %]"[% IF item.hk_started %] disabled="disabled"[% END %]>Start</button>
-                <button type="button" class="my-day-hk-btn" data-action="done" data-slot="[% item.hk_slot | html %]">Done</button>
-                [% END %]
-            </span>
+                [% INCLUDE healthkitchen/_meal_card.tt
+                     hk_key      = item.hk_slot
+                     hk_state    = ( item.hk_done ? 'done' : ( item.hk_started ? 'started' : 'none' ) )
+                     hk_started  = item.hk_started
+                     hk_ended    = item.hk_ended
+                     hk_sitename = item.sitename
+                     hk_class    = 'my-day-hk'
+                %]
             [% END %]
         </li>
         [% END %]

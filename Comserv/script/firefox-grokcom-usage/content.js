@@ -1,6 +1,9 @@
 /* Watch grok.com Settings -> Usage. Read visible %. Never touch cookies.
  * 1.4.6 (Oct 15 2026): settled Super Grok value only (see superGrokPct).
  * 1.4.8 (Nov 24 2026): Grok Bot % uses the same section label/bar rule as SuperGrok.
+ * 1.4.9: a login wall, or a usage tab whose Usage panel never appears, tells the
+ * background to show LOGIN. No numbers are posted in that case. Never fills a
+ * login form and never reads cookies.
  * 1.4.4 (Oct 14 2026): Super Grok overall % from the aria-label (e.g. "93%") under
  * "Weekly SuperGrok Limit"; Grok Bot % from aria-valuenow on the "Grok Bot usage"
  * bar; reset dates from the "Resets <date> at <time>" lines. Build/Voice sub-bars are extras. */
@@ -156,9 +159,69 @@
         };
     }
 
+    // 1.4.9: logged-out grok.com (the "Log in" wall under "What's on the agenda")
+    // has no Usage panel. Say so once per page instead of posting nothing.
+    // The 60s timeout is only for the tab this add-on opened (?_s=usage); a
+    // normal chat tab has no Usage panel and must not raise LOGIN.
+    var loginSent = false;
+    var loginPending = false;
+    var sawPanel = false;
+
+    function pageText() {
+        return String((document.body && document.body.innerText) || '').replace(/\s+/g, ' ');
+    }
+
+    function panelVisible(text) {
+        text = text || pageText();
+        return text.indexOf('Weekly SuperGrok Limit') >= 0 || text.indexOf('Weekly Grok Bot Limit') >= 0;
+    }
+
+    function isLoginPage() {
+        var path = (location.pathname || '') + (location.search || '');
+        if (/\/(sign-in|signin|login|signup|sign-up)(\/|$)/i.test(path)) return true;
+        if (panelVisible()) return false;
+        // The "Log in" / "By continuing, you agree" wall is only the usage
+        // tab (?_s=usage). A normal grok.com page can contain that text.
+        var text = pageText();
+        if (location.href.indexOf('_s=usage') < 0) return false;
+        if (/\bLog in\b/.test(text) && /By continuing, you agree/i.test(text)) return true;
+        return false;
+    }
+
+    function reportNeedsLogin(why) {
+        if (loginSent || loginPending || sawPanel) return;
+        var sent;
+        try {
+            sent = browser.runtime.sendMessage({
+                type: 'needs_login',
+                why: why,
+                href: location.href,
+                at: Math.floor(Date.now() / 1000)
+            });
+        } catch (e) {
+            // Background is gone (extension reload). The next 15s send retries.
+            loginSent = false;
+            return;
+        }
+        // loginSent stays false until the send resolves, so a rejection retries.
+        loginPending = true;
+        var finish = function (ok) {
+            loginPending = false;
+            loginSent = !!ok;
+        };
+        if (!sent || typeof sent.then !== 'function') {
+            finish(true);
+            return;
+        }
+        sent.then(function () { finish(true); }, function () { finish(false); });
+    }
+
     function send() {
+        if (panelVisible()) sawPanel = true;
+        if (isLoginPage()) { reportNeedsLogin('login_page'); return; }
         var row = scrape();
         if (!row) return;
+        sawPanel = true;
         try { browser.runtime.sendMessage({ type: 'grokcom_usage', payload: row }); } catch (e) {}
     }
 
@@ -169,6 +232,12 @@
 
     send();
     window.setInterval(send, 15000);
+    window.setTimeout(function () {
+        if (sawPanel || loginSent) return;
+        if (location.href.indexOf('_s=usage') < 0) return;
+        if (panelVisible()) { sawPanel = true; return; }
+        reportNeedsLogin(isLoginPage() ? 'login_page' : 'usage_panel_timeout');
+    }, 60000);
     window.addEventListener('popstate', schedule);
     window.addEventListener('hashchange', schedule);
     document.addEventListener('visibilitychange', function () { if (!document.hidden) send(); });

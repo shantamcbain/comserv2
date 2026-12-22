@@ -1,0 +1,138 @@
+[% META
+   title = "Nextcloud Talk for guests"
+   description = "How a person without a Nextcloud account joins a Talk chat or call. Talk is not installed on the CSC cloud yet, so these steps cannot be used there today."
+   roles = "guest,normal,editor,admin,developer"
+   TemplateType = "Documentation"
+   category = "infrastructure,nextcloud"
+   page_version = "0.01"
+   last_updated = "2026-12-16"
+   site_specific = "false"
+   project_id = "315"
+   project_code = "NEXTCLOUD"
+%]
+[% PageVersion = 'Documentation/NextcloudTalkGuest.tt,v 0.01 2026/12/16 shanta Exp shanta - Guest Talk guide; app not installed' %]
+[% IF c.session.debug_mode == 1 %]
+    [% PageVersion %]
+[% END %]
+
+<div class="container">
+    [% INCLUDE 'admin/documentation/_doc_header.tt'
+        page_title   = 'Nextcloud Talk for guests'
+        site_name    = site_name
+        user_role    = user_role
+        last_updated = last_updated
+        page_name    = page_name
+        doc_project_id   = project_id
+        doc_project_code = project_code %]
+
+    <div id="toc" class="row doc-toc">
+        <div class="col-100">
+            <h2 class="doc-h2">Quick Navigation</h2>
+            <p class="doc-muted">Jump to section:</p>
+            <div class="doc-navrow">
+                <a href="#not-installed" class="doc-navlink">Not installed yet</a>
+                <a href="#who" class="doc-navlink">Who a guest is</a>
+                <a href="#join-chat" class="doc-navlink">Join a chat</a>
+                <a href="#join-call" class="doc-navlink">Join a call</a>
+                <a href="#share" class="doc-navlink">Screen and settings</a>
+                <a href="#email" class="doc-navlink">Email invite</a>
+                <a href="#see-also" class="doc-navlink">See also</a>
+            </div>
+            <p class="doc-backtop"><a href="#toc">&#8593; Back to Top</a></p>
+        </div>
+    </div>
+
+    <div class="row">
+        <div class="col-100">
+            <h2 id="not-installed" class="doc-h2">1. Not installed on this cloud</h2>
+            <div class="doc-warning">
+                <p class="doc-body"><strong>You cannot do these steps on CSC's cloud today.</strong>
+                On 16 Dec 2026 the public server at
+                <a href="https://cloud.computersystemconsulting.ca" class="doc-link">https://cloud.computersystemconsulting.ca</a>
+                was Nextcloud 35.0.4.3.
+                <code>/apps/files/</code>, <code>/apps/calendar/</code> and <code>/apps/contacts/</code> answer 401 (the app is there, you must sign in).
+                <code>/apps/spreed/</code> answers 404. Talk's app id is <code>spreed</code>. A 404 means the app is not there.
+                Installing it is still
+                <a href="[% c.uri_for('/todo/details', { record_id => 2833 }) %]" class="doc-link">todo #2833</a>.
+                The VM has 4 GB of RAM, and that todo says Talk needs its own server if it is turned on later.</p>
+            </div>
+            <p class="doc-body">The steps below are the Nextcloud 35 guest flow from the
+            <a href="https://docs.nextcloud.com/server/stable/user_manual/en/talk/guest.html" class="doc-link">official guest page</a>.
+            They describe Nextcloud's own Talk screen, not a page inside Comserv.
+            Use them only after Talk is actually enabled.</p>
+            <p class="doc-backtop"><a href="#toc">&#8593; Back to Top</a></p>
+        </div>
+    </div>
+
+    <div class="row">
+        <div class="col-100">
+            <h2 id="who" class="doc-h2">2. Who a guest is</h2>
+            <p class="doc-body">A Talk guest has no Nextcloud account. Someone who already has an account sends a link, or an email that contains a link. The guest opens that link in a browser. No desktop app and no phone app is required.</p>
+            <p class="doc-body">A guest is not a Comserv user and is not the Nextcloud admin. A guest can chat and join the call in that one conversation. A guest cannot create users, install apps, or open Administration settings.</p>
+            <p class="doc-backtop"><a href="#toc">&#8593; Back to Top</a></p>
+        </div>
+    </div>
+
+    <div class="row">
+        <div class="col-100">
+            <h2 id="join-chat" class="doc-h2">3. Join a chat from a link</h2>
+            <ol class="doc-body">
+                <li>Open the link you were sent. It belongs to one conversation.</li>
+                <li>Type your name when the page asks, then join. That name is what other people see. It is not a login.</li>
+                <li>To change the name later, use the <code>Edit</code> button in the top bar.</li>
+            </ol>
+            <p class="doc-body">Camera and microphone choices are in the <code>Settings</code> menu. That menu also lists keyboard shortcuts.</p>
+            <p class="doc-backtop"><a href="#toc">&#8593; Back to Top</a></p>
+        </div>
+    </div>
+
+    <div class="row">
+        <div class="col-100">
+            <h2 id="join-call" class="doc-h2">4. Join a call</h2>
+            <ol class="doc-body">
+                <li>If nobody is in a call yet, the button says <code>Start call</code>. Other people in the conversation are notified.</li>
+                <li>If a call is already going, the button is a green <code>Join call</code>.</li>
+                <li>Before you enter, a device check lets you pick the camera and microphone, turn on background blur, or join with no camera and no microphone.</li>
+            </ol>
+            <p class="doc-body">During the call, camera and microphone settings are in the <code>...</code> menu in the top bar. The call toolbar also has mute and camera toggles.</p>
+            <ul class="doc-body">
+                <li><code>M</code> mutes the microphone. <code>V</code> turns the camera off.</li>
+                <li>The space bar is push-to-talk: hold it to speak while muted, or hold it to mute while unmuted.</li>
+                <li>The small arrow above your video hides your picture (useful while you share a screen). The same arrow brings it back.</li>
+            </ul>
+            <p class="doc-backtop"><a href="#toc">&#8593; Back to Top</a></p>
+        </div>
+    </div>
+
+    <div class="row">
+        <div class="col-100">
+            <h2 id="share" class="doc-h2">5. Screen share and other settings</h2>
+            <p class="doc-body">Click the monitor icon on your video to share the screen. The browser asks whether to share a whole monitor, one application window, or one browser tab.</p>
+            <p class="doc-body">The conversation menu has full-screen. The <code>F</code> key does the same thing. Conversation settings hold notification choices and the full description of the conversation.</p>
+            <p class="doc-backtop"><a href="#toc">&#8593; Back to Top</a></p>
+        </div>
+    </div>
+
+    <div class="row">
+        <div class="col-100">
+            <h2 id="email" class="doc-h2">6. Email invite, not a public link</h2>
+            <p class="doc-body">A public link can be forwarded to anyone. An email invite is different: the message contains a link that opens the conversation with an individual access token for that address. You still do not need a Nextcloud account. You do need the email they sent.</p>
+            <p class="doc-body">If the link does not open a name prompt, the conversation is not open to guests, the link was revoked, or Talk is still not installed. On this cloud, the last of those is the current reason.</p>
+            <p class="doc-backtop"><a href="#toc">&#8593; Back to Top</a></p>
+        </div>
+    </div>
+
+    <div class="row">
+        <div class="col-100">
+            <h2 id="see-also" class="doc-h2">7. See also</h2>
+            <ul class="doc-body">
+                <li><a href="[% c.uri_for('/Documentation/NextcloudTalkAdmin') %]" class="doc-link">Nextcloud Talk for admins</a> — inviting guests and what the admin screens are</li>
+                <li><a href="[% c.uri_for('/Documentation/NextcloudSetup') %]" class="doc-link">Self-hosted Nextcloud Setup</a></li>
+                <li><a href="https://docs.nextcloud.com/server/stable/user_manual/en/talk/guest.html" class="doc-link">Nextcloud 35 user manual: join as a guest</a></li>
+                <li><a href="[% c.uri_for('/todo/details', { record_id => 3055 }) %]" class="doc-link">Todo #3055</a> — this guide</li>
+                <li><a href="[% c.uri_for('/todo/details', { record_id => 2833 }) %]" class="doc-link">Todo #2833</a> — install Talk later, on its own server</li>
+            </ul>
+            <p class="doc-backtop"><a href="#toc">&#8593; Back to Top</a></p>
+        </div>
+    </div>
+</div>
