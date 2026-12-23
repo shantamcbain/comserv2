@@ -3166,10 +3166,11 @@ sub merge_branch {
         . " detail=" . substr($out // '', 0, 800);
 
     # Use 'warn' (not 'error') for expected precondition blockers so they do
-    # not auto-create error-audit todos. Real failures and unexpected errors
-    # remain at 'error'.
+    # not auto-create error-audit todos. A commit-gate refusal is one of
+    # those: the merge commit was blocked on purpose and the half-merge is
+    # rolled back above. Real failures and unexpected errors remain at 'error'.
     my $log_level = 'error';
-    if (($result->{reason} // '') =~ /^(uncommitted|uncommitted_on_main|worktree_collision|merge_in_progress|missing_ref|autostash_conflict)$/
+    if (($result->{reason} // '') =~ /^(uncommitted|uncommitted_on_main|worktree_collision|merge_in_progress|missing_ref|autostash_conflict|commit_blocked)$/
         || $result->{conflict}) {
         $log_level = 'warn';
     }
