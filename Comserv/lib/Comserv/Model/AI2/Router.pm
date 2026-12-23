@@ -1303,9 +1303,10 @@ sub openrouter_spend {
     try {
         my $schema = $c->model('DBEncy')->schema or die "no schema\n";
         require DateTime;
-        # Windows are PT calendar day / week / month; ai_usage_logs.created_at is
-        # stored in UTC (verified 2026-09-28), so boundaries are converted to UTC.
-        my $dt = DateTime->now(time_zone => 'local');
+        require Comserv::Util::AppTime;
+        # Windows are the app-zone calendar day / week / month. created_at is
+        # stored UTC, so the boundaries are converted to UTC.
+        my $dt = DateTime->now(time_zone => Comserv::Util::AppTime->app_tz_object);
         my %start = (
             day   => $dt->clone->truncate(to => 'day'),
             week  => $dt->clone->truncate(to => 'week'),

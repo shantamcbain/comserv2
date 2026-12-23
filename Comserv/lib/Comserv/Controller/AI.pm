@@ -24,6 +24,7 @@ use JSON;
 use Comserv::Model::AI::ConversationScope qw(is_guest_session ensure_guest_session_id guest_meta_ok conversation_owned_by_session);
 use Template;
 use DateTime;
+use Comserv::Util::AppTime;
 use LWP::UserAgent;
 use Comserv::Util::Logging;
 use Comserv::Util::ModelCatalog;
@@ -4386,7 +4387,7 @@ sub models :Local :Args(0) {
                 push @user_api_keys, {
                     id => $key->id,
                     service => $key->service,
-                    created_at => $key->created_at->strftime('%Y-%m-%d'),
+                    created_at => Comserv::Util::AppTime->display($c, $key->created_at->strftime('%Y-%m-%d %H:%M:%S'), '%Y-%m-%d'),
                     has_key => $key->api_key_encrypted ? 1 : 0
                 };
             }
@@ -5289,7 +5290,7 @@ sub _get_module_data {
     my @sections;
 
     my $site_name = $c->stash->{SiteName} || $c->session->{SiteName} || 'CSC';
-    my $today     = DateTime->today->ymd;
+    my $today     = Comserv::Util::AppTime->today_ymd_for($c);
 
     # --- Workshop data ---
     if ($prompt =~ /workshop|class|course|session|seminar|event|beekeep/i) {
@@ -7557,7 +7558,7 @@ sub get_conversation_list :Local :Args(0) {
                 title => $conv->get_display_title,
                 message_count => $message_count,
                 preview => $preview,
-                created_at => $conv->created_at->strftime('%Y-%m-%d %H:%M:%S'),
+                created_at => $conv->created_at->strftime('%Y-%m-%d %H:%M:%S'), # UTC naive; client appends Z
                 updated_at => $conv->updated_at->strftime('%Y-%m-%d %H:%M:%S')
             };
         }
@@ -7619,7 +7620,7 @@ sub get_conversation_messages :Local :Args(1) {
                 content    => $msg->content,
                 agent_type => $msg->agent_type || '',
                 model_used => $msg->model_used || '',
-                created_at => $msg->created_at->strftime('%Y-%m-%d %H:%M:%S'),
+                created_at => $msg->created_at->strftime('%Y-%m-%d %H:%M:%S'), # UTC naive; client appends Z
                 thinking_trace => $msg_meta->{thinking_trace} || [],
             };
         }
@@ -7629,7 +7630,7 @@ sub get_conversation_messages :Local :Args(1) {
             conversation => {
                 id => $conv->id,
                 title => $conv->get_display_title,
-                created_at => $conv->created_at->strftime('%Y-%m-%d %H:%M:%S')
+                created_at => $conv->created_at->strftime('%Y-%m-%d %H:%M:%S') # UTC naive; client appends Z
             },
             messages => \@messages
         }));
@@ -7687,8 +7688,8 @@ sub manage_api_keys :Local :Args(0) {
                 label    => ($v2 ? $key->get_column('label') : undef),
                 base_url => ($v2 ? $key->get_column('base_url') : undef),
                 is_active => $key->is_active,
-                created_at => $key->created_at->strftime('%Y-%m-%d %H:%M'),
-                updated_at => $key->updated_at->strftime('%Y-%m-%d %H:%M')
+                created_at => Comserv::Util::AppTime->display($c, $key->created_at->strftime('%Y-%m-%d %H:%M:%S'), '%Y-%m-%d %H:%M'),
+                updated_at => Comserv::Util::AppTime->display($c, $key->updated_at->strftime('%Y-%m-%d %H:%M:%S'), '%Y-%m-%d %H:%M')
             };
         }
     } catch {
@@ -9039,7 +9040,7 @@ sub action :Local :Args(0) {
     my $action_name = $req->{action} || '';
     my $params      = $req->{params} || {};
     my $current_user = $c->session->{username} || 'ai';
-    my $today        = DateTime->now->ymd;
+    my $today = Comserv::Util::AppTime->today_ymd_for($c);
 
     my $schema = eval { $c->model('DBEncy')->schema };
     unless ($schema) {
@@ -9285,7 +9286,7 @@ sub action :Local :Args(0) {
         my $sitename     = $c->stash->{SiteName}  || $c->session->{SiteName} || 'CSC';
         my $parent_id    = ($params->{parent_id} && $params->{parent_id} =~ /^\d+$/) ? $params->{parent_id} : undef;
         my $status       = $params->{status}       || 'NEW';
-        my $due_date     = $params->{due_date}     || do { DateTime->now->add(months => 1)->ymd };
+        my $due_date = $params->{due_date} || Comserv::Util::AppTime->now_user_dt($c)->clone->add(months => 1)->ymd;
         my $user_id      = $c->session->{user_id}  || 1;
         my $roles        = $c->session->{roles}    || [];
         my $group        = ref $roles eq 'ARRAY' && @$roles ? $roles->[0] : 'user';
@@ -9577,7 +9578,7 @@ sub action :Local :Args(0) {
                 %prefill,
                 current          => 0,
                 status           => 'active',
-                date_time_posted => DateTime->now->stringify,
+                date_time_posted => Comserv::Util::AppTime->now_utc,
                 comments         => $params->{comments} || '',
                 image            => '',
             });
@@ -9680,7 +9681,7 @@ sub action :Local :Args(0) {
     if ($action_name eq 'create_queen') {
         my $wiz_confirmed = $params->{wizard_confirmed};
         my $sitename = $c->session->{SiteName} || 'BMaster';
-        my $today = DateTime->now->ymd;
+        my $today = Comserv::Util::AppTime->today_ymd_for($c);
 
         my %prefill = (
             tag_number       => $params->{tag_number}       || '',
@@ -10761,7 +10762,7 @@ sub _build_planning_system_prompt {
         $projects_list = "No existing projects found for $site_name.\n";
     }
 
-    my $today = do { my @t = localtime; sprintf('%04d-%02d-%02d', $t[5]+1900, $t[4]+1, $t[3]) };
+    my $today = Comserv::Util::AppTime->today_ymd_for($c);
 
     return <<END_PROMPT;
 You are the AI Project Planning Agent for $site_name. The current user is: $username. Today: $today
@@ -11859,7 +11860,7 @@ sub _write_file_index {
     my $json = encode_json({
         files       => $files,
         count       => scalar(@$files),
-        updated_at  => scalar(localtime),
+        updated_at => Comserv::Util::AppTime->now_utc,
         updated_ts  => time,
     });
     open(my $fh, '>:utf8', $path) or return 0;
@@ -12400,11 +12401,10 @@ sub transcribe :Local :Args(0) {
     # client supplies it (file.lastModified, epoch ms); else by server
     # receive time. A random 4-hex token guarantees uniqueness so two
     # uploads of the same original name never collide on disk.
-    require POSIX;
     my $recorded_at = $c->request->param('recorded_at') || $c->request->body_parameters->{recorded_at} || 0;
-    my $voice_date  = ($recorded_at && $recorded_at =~ /^\d+$/)
-        ? POSIX::strftime('%Y%m%d_%H%M%S', localtime($recorded_at / 1000))
-        : POSIX::strftime('%Y%m%d_%H%M%S', localtime(time()));
+    my $voice_date = ($recorded_at && $recorded_at =~ /^\d+$/)
+        ? Comserv::Util::AppTime->app_strftime('%Y%m%d_%H%M%S', int($recorded_at / 1000))
+        : Comserv::Util::AppTime->app_strftime('%Y%m%d_%H%M%S');
     my $voice_uniq  = sprintf('%04X', int(rand(65536)));
 
     my $job_id   = time() . '_' . $$;
@@ -12495,10 +12495,9 @@ sub transcribe :Local :Args(0) {
 
     my $audio_file_id = undef;
     eval {
-        require POSIX;
         my $user_id     = $c->session->{user_id} // 0;
         my $site_id     = $c->session->{SiteID} // 0;
-        my $upload_date = POSIX::strftime('%Y-%m-%d %H:%M:%S', localtime);
+        my $upload_date = Comserv::Util::AppTime->now_utc;
         my $schema  = $c->model('DBEncy');
         my $audio_row = $schema->resultset('File')->create({
             file_name    => $orig_name,
@@ -12950,10 +12949,9 @@ sub transcribe_status :Local :Args(0) {
                 my $sitename = $result->{sitename} || $c->session->{SiteName} || 'BMaster';
                 my $audio_row = $schema->resultset('File')->find({ nfs_path => $result->{audio_nfs_path} });
                 unless ($audio_row) {
-                    require POSIX;
                     my $user_id     = $c->session->{user_id} // 0;
                     my $site_id     = $c->session->{SiteID} // 0;
-                    my $upload_date = POSIX::strftime('%Y-%m-%d %H:%M:%S', localtime);
+                    my $upload_date = Comserv::Util::AppTime->now_utc;
                     $audio_row = $schema->resultset('File')->create({
                         file_name    => $result->{orig_name},
                         file_type    => 'audio',
@@ -12982,10 +12980,9 @@ sub transcribe_status :Local :Args(0) {
                 if ($result->{transcript_nfs_path}) {
                     my $trans_row = $schema->resultset('File')->find({ nfs_path => $result->{transcript_nfs_path} });
                     unless ($trans_row) {
-                        require POSIX;
                         my $user_id     = $c->session->{user_id} // 0;
                         my $site_id     = $c->session->{SiteID} // 0;
-                        my $upload_date = POSIX::strftime('%Y-%m-%d %H:%M:%S', localtime);
+                        my $upload_date = Comserv::Util::AppTime->now_utc;
                         $trans_row = $schema->resultset('File')->create({
                             file_name    => ($result->{orig_name} || 'transcript') . '.json',
                             file_type    => 'transcript',
@@ -13083,7 +13080,7 @@ sub search_index :Local :Args(0) {
             $snip = substr($snip, 0, 200);
             my $created = $r->created_at;
             if (ref $created && $created->can('strftime')) {
-                $created = $created->strftime('%Y-%m-%d %H:%M:%S');
+                $created = Comserv::Util::AppTime->display($c, $created->strftime('%Y-%m-%d %H:%M:%S'));
             }
             push @hits, {
                 id          => $r->id,
@@ -13321,7 +13318,7 @@ sub grok_balance :Local :Args(0) {
         if ($declare_balance && $key_obj) {
             my $meta = $key_obj->get_metadata() || {};
             $meta->{declared_xai_balance_usd} = 0 + $declare_balance;
-            $meta->{declared_at} = DateTime->now->iso8601();
+            $meta->{declared_at} = Comserv::Util::AppTime->now_utc;
             $key_obj->update({ metadata => encode_json($meta) });
             $self->logging->log_with_details($c, 'info', __FILE__, __LINE__, 'grok_balance',
                 "User declared xAI balance \$$declare_balance for key " . $key_obj->id);
@@ -13379,7 +13376,7 @@ sub grok_balance :Local :Args(0) {
             balance_check_calls => 0
         );
         if ($schema) {
-            my $since_30d = DateTime->now->subtract(days => 30)->ymd . ' 00:00:00';
+            my $since_30d = Comserv::Util::AppTime->app_day_start_utc(30);
             my $rs30 = $schema->resultset('AiUsageLog')->search({
                 provider   => 'grok',
                 created_at => { '>=' => $since_30d },
@@ -13462,7 +13459,7 @@ sub grok_balance :Local :Args(0) {
             alert       => $alert ? JSON::true : JSON::false,
             alert_msg   => $alert_msg,
             supergrok   => $sg,
-            checked_at  => DateTime->now->iso8601,
+            checked_at => Comserv::Util::AppTime->now_utc,
             note        => "Live balance not available via this key's API (xAI console is authoritative). Use the declare input on the page to tell us your known balance from console.x.ai so we can estimate remaining."
         };
     };

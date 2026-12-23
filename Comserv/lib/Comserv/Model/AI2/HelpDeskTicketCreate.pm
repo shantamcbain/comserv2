@@ -14,6 +14,7 @@ use namespace::autoclean -except => [qw(try catch finally)];
 use Try::Tiny;
 use JSON;
 use DateTime;
+use Comserv::Util::AppTime;
 use Comserv::Util::Logging;
 use Comserv::Util::HelpDeskWebhook;
 use Comserv::Model::AI2::ChatIntent qw(
@@ -281,9 +282,9 @@ sub create_from_params {
     my $schema = $self->_schema($c)
         or return { success => JSON::false, error => 'Database not available' };
 
-    my $ticket_number = uc($site_name) . '-' . DateTime->now->strftime('%Y%m%d') . '-'
+    my $ticket_number = uc($site_name) . '-' . Comserv::Util::AppTime->today_utc_ymd_compact . '-'
         . sprintf('%04d', int(rand(9999)) + 1);
-    my $now_str = DateTime->now->strftime('%Y-%m-%d %H:%M:%S');
+    my $now_str = Comserv::Util::AppTime->now_utc;
 
     my $new_ticket;
     eval {
@@ -449,7 +450,7 @@ sub _find_ticket {
 }
 
 sub _now_str {
-    return DateTime->now->strftime('%Y-%m-%d %H:%M:%S');
+    return Comserv::Util::AppTime->now_utc;
 }
 
 sub reply_from_params {

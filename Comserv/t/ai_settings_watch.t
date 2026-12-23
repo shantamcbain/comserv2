@@ -219,8 +219,8 @@ is $r->{action}, 'health_fail', 'failed health check is reported';
 is $r->{ok}, 0;
 ok(scalar(@restarts) >= 3, 'restart was attempted before health fail');
 
-# 15. Stamp uses Dawson Creek label; lock skips a second holder.
-like $w->stamp(0), qr/Dawson Creek time/, 'log stamp names Dawson Creek time';
+# 15. Stamp names the app zone; lock skips a second holder.
+like $w->stamp(0), qr/\Q@{[Comserv::Util::AppTime->app_tz]}\E/, 'log stamp names the app zone';
 $w->{skip_lock} = 0;
 # Hold the lock in this process, then a second object should skip.
 open my $hold, '>', "$home/.comserv/ai_settings_watch.lock" or die $!;

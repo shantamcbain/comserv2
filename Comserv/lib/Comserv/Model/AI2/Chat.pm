@@ -2093,7 +2093,8 @@ sub persist_exchange {
                 model_used      => $model_used,
                 metadata        => encode_json({ thinking_trace => $thinking }),
             });
-            $created_at = eval { require Comserv::Util::AppTime; Comserv::Util::AppTime->now_utc } || scalar(localtime);
+            $created_at = eval { require Comserv::Util::AppTime; Comserv::Util::AppTime->now_utc }
+                || do { require POSIX; POSIX::strftime('%Y-%m-%d %H:%M:%S', gmtime) };
             $self->logging->log_with_details($c, 'info', __FILE__, __LINE__, 'persist_exchange',
                 "chat exchange saved conversation_id=$conversation_id user_chars=" . length($rec->{ask})
                 . " reply_chars=" . length($response)

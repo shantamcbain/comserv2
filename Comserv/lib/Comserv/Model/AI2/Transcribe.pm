@@ -8,6 +8,7 @@ use namespace::autoclean -except => [qw(try catch finally)];
 use Try::Tiny;
 use JSON;
 use Comserv::Util::Logging;
+use Comserv::Util::AppTime;
 
 extends 'Catalyst::Model';
 
@@ -61,11 +62,10 @@ sub run {
     # uploads of the same original name (or two in the same second) never
     # collide on disk. The token is fixed per request so the early copy and
     # the background-job copy write the SAME path.
-    require POSIX;
     my $recorded_at = $c->request->param('recorded_at') || $c->request->body_parameters->{recorded_at} || 0;
     my $voice_date  = ($recorded_at && $recorded_at =~ /^\d+$/)
-        ? POSIX::strftime('%Y%m%d_%H%M%S', localtime($recorded_at / 1000))
-        : POSIX::strftime('%Y%m%d_%H%M%S', localtime(time()));
+        ? Comserv::Util::AppTime->app_strftime('%Y%m%d_%H%M%S', int($recorded_at / 1000))
+        : Comserv::Util::AppTime->app_strftime('%Y%m%d_%H%M%S');
     my $voice_uniq  = sprintf('%04X', int(rand(65536)));
 
     my $job_id   = time() . '_' . $$;
@@ -157,10 +157,9 @@ sub run {
 
     my $audio_file_id = undef;
     eval {
-        require POSIX;
         my $user_id     = $c->session->{user_id} // 0;
         my $site_id     = $c->session->{SiteID} // 0;
-        my $upload_date = POSIX::strftime('%Y-%m-%d %H:%M:%S', localtime);
+        my $upload_date = Comserv::Util::AppTime->now_utc;
         my $schema  = $c->model('DBEncy');
         my $audio_row = $schema->resultset('File')->create({
             file_name    => $orig_name,
@@ -551,8 +550,7 @@ sub status {
                                 ? $schema->resultset('Inspection')->find({ id => $inspection_id })
                                 : undef;
                             unless ($existing) {
-                                require POSIX;
-                                my $today = POSIX::strftime('%Y-%m-%d', localtime);
+                                my $today = Comserv::Util::AppTime->app_strftime('%Y-%m-%d');
                                 my $insp = $schema->resultset('Inspection')->create({
                                     hive_id          => $hive_id,
                                     inspection_date  => $today,
@@ -576,10 +574,9 @@ sub status {
 
                 my $audio_row = $schema->resultset('File')->find({ nfs_path => $result->{audio_nfs_path} });
                 unless ($audio_row) {
-                    require POSIX;
                     my $user_id     = $c->session->{user_id} // 0;
                     my $site_id     = $c->session->{SiteID} // 0;
-                    my $upload_date = POSIX::strftime('%Y-%m-%d %H:%M:%S', localtime);
+                    my $upload_date = Comserv::Util::AppTime->now_utc;
                     $audio_row = $schema->resultset('File')->create({
                         file_name    => $result->{orig_name},
                         file_type    => 'audio',
@@ -608,10 +605,9 @@ sub status {
                 if ($result->{transcript_nfs_path}) {
                     my $trans_row = $schema->resultset('File')->find({ nfs_path => $result->{transcript_nfs_path} });
                     unless ($trans_row) {
-                        require POSIX;
                         my $user_id     = $c->session->{user_id} // 0;
                         my $site_id     = $c->session->{SiteID} // 0;
-                        my $upload_date = POSIX::strftime('%Y-%m-%d %H:%M:%S', localtime);
+                        my $upload_date = Comserv::Util::AppTime->now_utc;
                         $trans_row = $schema->resultset('File')->create({
                             file_name    => ($result->{orig_name} || 'transcript') . '.json',
                             file_type    => 'transcript',

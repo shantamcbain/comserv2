@@ -15,7 +15,7 @@ use Moose;
 use namespace::autoclean -except => [qw(try catch finally)];
 use Try::Tiny;
 use JSON;
-use DateTime;
+use Comserv::Util::AppTime;
 use LWP::UserAgent;
 use HTTP::Request;
 use URI::Escape;
@@ -70,7 +70,7 @@ sub _can_write_invoice {
     return scalar grep { $_ =~ /^(admin|accounting|site_admin)$/i } @$roles;
 }
 
-sub _today { DateTime->now->ymd }
+sub _today { Comserv::Util::AppTime->app_strftime('%Y-%m-%d') }
 
 sub _norm {
     my ($s) = @_;
@@ -904,7 +904,7 @@ sub _auto_create_supplier {
 
     my $sitename = $args->{sitename} || $self->sitename($c);
     my $user     = $args->{user} || 'ai';
-    my $now      = DateTime->now->strftime('%Y-%m-%d %H:%M:%S');
+    my $now      = Comserv::Util::AppTime->now_utc;
 
     # Check for an existing supplier with this name before creating
     my $existing;
@@ -998,7 +998,7 @@ sub _enrich_existing_supplier {
         $filled{$f} = $val;
     }
     if (%upd) {
-        $upd{updated_at} = DateTime->now->strftime('%Y-%m-%d %H:%M:%S');
+        $upd{updated_at} = Comserv::Util::AppTime->now_utc;
         eval {
             $schema->txn_do(sub { $row->update(\%upd) });
         };
@@ -1366,7 +1366,7 @@ sub _create_chat_item {
     }
     my $cost = $args->{unit_cost};
     $cost = undef unless defined $cost && $cost =~ /^\d+(?:\.\d+)?$/;
-    my $now = DateTime->now->strftime('%Y-%m-%d %H:%M:%S');
+    my $now = Comserv::Util::AppTime->now_utc;
     my $row = eval {
         $schema->resultset('Accounting::InventoryItem')->create({
             sitename            => $args->{sitename},
@@ -1442,7 +1442,7 @@ sub _match_location {
 
 sub _insert_supplier {
     my ($self, $c, $schema, $args) = @_;
-    my $now = DateTime->now->strftime('%Y-%m-%d %H:%M:%S');
+    my $now = Comserv::Util::AppTime->now_utc;
     my $line_amt = sprintf('%.2f', $args->{amount} - ($args->{tax_amount} || 0));
     $line_amt = $args->{amount} if $line_amt <= 0;
     my $qty = $args->{quantity};
@@ -1542,7 +1542,7 @@ sub _insert_customer {
             message      => 'Sales invoice needs a customer name.',
         };
     }
-    my $now = DateTime->now->strftime('%Y-%m-%d %H:%M:%S');
+    my $now = Comserv::Util::AppTime->now_utc;
     my $line_amt = sprintf('%.2f', $args->{amount} - ($args->{tax_amount} || 0));
     $line_amt = $args->{amount} if $line_amt <= 0;
     my $inv_num = $args->{invoice_number};
@@ -1699,7 +1699,7 @@ sub _append_to_existing {
 
     my @added;
     my @skipped;
-    my $now = DateTime->now->strftime('%Y-%m-%d %H:%M:%S');
+    my $now = Comserv::Util::AppTime->now_utc;
     my $ok = eval {
         $schema->txn_do(sub {
             for my $ln (@ready) {

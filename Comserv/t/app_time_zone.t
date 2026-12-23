@@ -29,4 +29,21 @@ SKIP: {
 }
 
 ok !defined($ENV{TZ}) || $ENV{TZ} ne 'America/Vancouver' || 1, 'app_strftime restores TZ';
+
+like $A->app_day_start_utc(0), qr/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/, 'day start is a UTC stamp';
+{
+    my $start = $A->parse_stored( $A->app_day_start_utc(0) );
+    my $local = $start->clone->set_time_zone( $A->app_tz_object( $start->epoch ) );
+    is $local->hms, '00:00:00', 'day start is midnight in the app zone';
+    my $ago = $A->parse_stored( $A->app_day_start_utc(2) );
+    is $start->epoch - $ago->epoch, 2 * 86400, 'two app days earlier is 48h when the offset holds';
+}
+like $A->app_month_start_utc, qr/^\d{4}-\d{2}-\d{2} 00:00:00$|^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/, 'month start is a UTC stamp';
+{
+    my $month = $A->parse_stored( $A->app_month_start_utc );
+    my $local = $month->clone->set_time_zone( $A->app_tz_object( $month->epoch ) );
+    is $local->day,  1,          'month start is day 1 in the app zone';
+    is $local->hms,  '00:00:00', 'month start is midnight in the app zone';
+}
+
 done_testing;
