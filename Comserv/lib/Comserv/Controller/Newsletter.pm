@@ -8,6 +8,7 @@ use POSIX qw(strftime);
 use File::Find qw(find);
 use File::Basename qw(basename);
 use Comserv::Util::Logging;
+use Comserv::Util::SensitiveContentCheck;
 
 BEGIN { extends 'Catalyst::Controller'; }
 
@@ -413,22 +414,33 @@ sub create :Path('/mail/newsletter/create') :Args(0) {
                 custom_label => $custom_label,
                 roles        => $roles,
                 share_with   => $share_with,
+                confirm_sensitive_warnings => ($c->req->param('confirm_sensitive_warnings') ? 1 : 0),
             );
             $page_code = $page->page_code;
             $self->logging->log_with_details($c, 'info', __FILE__, __LINE__, 'create',
                 "Newsletter page created: $page_code for $target_site");
-            $c->flash->{success_msg} = "Newsletter draft created.";
+            my $msg = "Newsletter draft created.";
+            if ($c->stash->{sensitive_check} && $c->stash->{sensitive_check}{ai_notice}) {
+                $msg .= ' (' . $c->stash->{sensitive_check}{ai_notice} . ')';
+            }
+            $c->flash->{success_msg} = $msg;
             $c->res->redirect($c->uri_for('/mail/newsletter/edit', $page->page_code));
         };
         if ($@) {
+            my $err = $@;
+            $self->logging->log_with_details($c, 'error', __FILE__, __LINE__, 'create',
+                "Could not create newsletter: $err");
+            my @pubs = $self->_fetch_publications_for_admin($c, $sitename);
             $c->stash(
-                error_msg => "Could not create newsletter: $@",
-                form_data => { title => $title, body => $body, page_code => $page_code },
+                error_msg       => 'Could not create newsletter: ' . $self->_user_safe_error($err),
+                form_data       => { nl_pub_id => $pub_id, title => $title, body => $body, description => $description, page_code => $page_code },
+                publications    => \@pubs,
                 available_sites => \@available_sites,
                 feature_guides  => $self->_feature_guides_arrayref($c, $sitename),
-                sitename  => $sitename,
-                is_csc    => ($sitename eq 'CSC'),
-                template  => 'newsletter/create.tt',
+                newsletter_series => [ $self->_newsletter_series_list() ],
+                sitename        => $sitename,
+                is_csc          => ($sitename eq 'CSC'),
+                template        => 'newsletter/create.tt',
             );
             $c->forward($c->view('TT'));
         }
@@ -486,6 +498,23 @@ sub create_issue_draft {
     if ($exists) {
         $page_code .= '-b' . int(rand(900) + 100);
     }
+
+    my $check = Comserv::Util::SensitiveContentCheck->check(
+        $c,
+        sitename => $target_site,
+        fields   => {
+            title       => $title,
+            body        => ($a{body} // ''),
+            description => $description,
+        },
+        skip_ai  => ($a{skip_ai} ? 1 : 0),
+        ($a{ai_runner} ? (ai_runner => $a{ai_runner}) : ()),
+    );
+    $c->stash->{sensitive_check} = $check if $c && $c->can('stash');
+    my ($can_save, $check_err) = Comserv::Util::SensitiveContentCheck->can_save(
+        $check, $a{confirm_sensitive_warnings}
+    );
+    die "$check_err\n" unless $can_save;
 
     return $c->model('DBEncy')->resultset('Page')->create({
         sitename    => $target_site,
@@ -609,15 +638,35 @@ sub edit :Path('/mail/newsletter/edit') :Args(1) {
                     $page_code = $new_code;
                 }
             }
+            my $check = Comserv::Util::SensitiveContentCheck->check(
+                $c,
+                sitename => $page->sitename,
+                fields   => {
+                    title       => $update{title},
+                    body        => $update{body},
+                    description => $update{description},
+                },
+            );
+            $c->stash->{sensitive_check} = $check;
+            my ($can_save, $check_err) = Comserv::Util::SensitiveContentCheck->can_save(
+                $check, ($c->req->param('confirm_sensitive_warnings') ? 1 : 0)
+            );
+            unless ($can_save) {
+                $c->stash->{error_msg} = $check_err;
+                die "$check_err\n";
+            }
+
             $page->update(\%update);
+            my $ai_suffix = ($check && $check->{ai_notice}) ? ' (' . $check->{ai_notice} . ')' : '';
             if ($go_send) {
-                $c->flash->{success_msg} = 'Newsletter saved — compose the email to subscribers next.';
+                $c->flash->{success_msg} = 'Newsletter saved — compose the email to subscribers next.' . $ai_suffix;
                 $c->res->redirect($c->uri_for('/mail/newsletter/send', $page->id));
             } else {
                 my $msg = 'Newsletter saved.';
                 if ($new_status && ($new_status eq 'active' || $new_status eq 'published')) {
                     $msg .= ' Online page is published. When ready, use Send Newsletter to email subscribers.';
                 }
+                $msg .= $ai_suffix;
                 $c->flash->{success_msg} = $msg;
                 my $return_pub = $c->req->param('return_pub_code') // '';
                 $return_pub =~ s/[^\w\-.]//g;
@@ -828,12 +877,34 @@ sub feature_guide_body :Path('/mail/newsletter/feature_guide_body') :Args(0) {
     }
 
     my ($html, $count) = $self->_build_feature_guide_html($c, $sitename, \@guide_ids);
+    my $check = Comserv::Util::SensitiveContentCheck->check(
+        $c,
+        sitename => $sitename,
+        fields   => { html => $html },
+    );
+    my $confirm_warn = $c->req->param('confirm_sensitive_warnings') ? 1 : 0;
+    my ($can_insert, $check_err) = Comserv::Util::SensitiveContentCheck->can_save($check, $confirm_warn);
+
     $c->response->content_type('application/json; charset=utf-8');
+    if (!$can_insert) {
+        $c->response->body(encode_json({
+            ok                 => 0,
+            blocked            => $check->{blocked} ? 1 : 0,
+            needs_confirmation => (!$check->{blocked} && $check->{has_warnings}) ? 1 : 0,
+            error              => $check_err,
+            sensitive_check    => $check,
+            count              => $count,
+            ids                => \@guide_ids,
+        }));
+        return;
+    }
+
     $c->response->body(encode_json({
-        ok    => 1,
-        html  => $html,
-        count => $count,
-        ids   => \@guide_ids,
+        ok              => 1,
+        html            => $html,
+        count           => $count,
+        ids             => \@guide_ids,
+        sensitive_check => $check,
     }));
 }
 

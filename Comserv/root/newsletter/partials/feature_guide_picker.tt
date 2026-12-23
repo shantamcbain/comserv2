@@ -77,20 +77,74 @@
         }).join('&');
     }
 
-    document.getElementById('nl-insert-guides') && document.getElementById('nl-insert-guides').addEventListener('click', function() {
+    function renderGuideSensitiveBox(statusEl, data, onConfirm) {
+        var box = document.getElementById('nl-guide-sensitive-box');
+        if (!box) {
+            box = document.createElement('div');
+            box.id = 'nl-guide-sensitive-box';
+            box.style.marginTop = '8px';
+            if (statusEl && statusEl.parentNode) statusEl.parentNode.appendChild(box);
+        }
+        box.innerHTML = '';
+        if (!data || (!data.blocked && !data.needs_confirmation)) return;
+        var wrap = document.createElement('div');
+        wrap.style.padding = '10px 12px';
+        wrap.style.borderRadius = '6px';
+        wrap.style.border = data.blocked ? '1px solid #b91c1c' : '1px solid #b45309';
+        wrap.style.background = data.blocked ? '#fef2f2' : '#fffbeb';
+        var title = document.createElement('strong');
+        title.textContent = data.error || (data.blocked ? 'Blocked: sensitive secrets detected.' : 'Review required before inserting guides.');
+        wrap.appendChild(title);
+        if (data.sensitive_check && data.sensitive_check.ai_notice) {
+            var note = document.createElement('p');
+            note.style.margin = '4px 0';
+            note.style.color = '#1e40af';
+            note.textContent = 'Note: ' + data.sensitive_check.ai_notice;
+            wrap.appendChild(note);
+        }
+        var findings = (data.sensitive_check && data.sensitive_check.findings) || [];
+        if (findings.length) {
+            var ul = document.createElement('ul');
+            ul.style.margin = '6px 0 6px 18px';
+            findings.forEach(function(f) {
+                var li = document.createElement('li');
+                li.textContent = '[' + (f.severity || 'warn').toUpperCase() + '] ' + (f.category || 'check') + ': ' + (f.reason || '') + (f.excerpt ? ' - ' + f.excerpt : '');
+                ul.appendChild(li);
+            });
+            wrap.appendChild(ul);
+        }
+        if (data.needs_confirmation && !data.blocked && typeof onConfirm === 'function') {
+            var btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'btn btn-warning btn-sm';
+            btn.textContent = 'I reviewed these warnings - Insert Anyway';
+            btn.addEventListener('click', onConfirm);
+            wrap.appendChild(btn);
+        }
+        box.appendChild(wrap);
+    }
+
+    function insertSelectedGuides(confirmWarnings) {
         var ids = selectedGuideIds();
         var status = document.getElementById('nl-guide-status');
         if (!ids.length) {
             if (status) status.textContent = 'Select at least one guide.';
             return;
         }
-        if (status) status.textContent = 'Loading…';
-        var url = '[% c.uri_for('/mail/newsletter/feature_guide_body') %]?' + guidesQuery();
+        if (status) status.textContent = 'Checking & loading...';
+        var url = '[% c.uri_for('/mail/newsletter/feature_guide_body') %]?' + guidesQuery()
+            + (confirmWarnings ? '&confirm_sensitive_warnings=1' : '');
         fetch(url, { credentials: 'include' })
             .then(function(r) { return r.json(); })
             .then(function(data) {
-                if (!data.ok || !data.html) {
+                if (!data.ok) {
                     if (status) status.textContent = data.error || 'Could not load guides.';
+                    renderGuideSensitiveBox(status, data, function() { insertSelectedGuides(true); });
+                    return;
+                }
+                renderGuideSensitiveBox(status, null);
+                if (!data.html) {
+                    if (status) status.textContent = 'Could not load guides.';
                     return;
                 }
                 if (typeof window.nlAppendToBody === 'function') {
@@ -100,14 +154,22 @@
                     if (ta) ta.value = (ta.value ? ta.value + '\n\n' : '') + data.html;
                 }
                 var n = data.count != null ? data.count : ids.length;
-                if (status) status.textContent = 'Inserted ' + n + ' of ' + ids.length + ' guide(s) — use preview pane links to test.';
+                var msg = 'Inserted ' + n + ' of ' + ids.length + ' guide(s) — use preview pane links to test.';
                 if (data.count != null && data.count < ids.length) {
-                    if (status) status.textContent += ' (some IDs not found — reload page)';
+                    msg += ' (some IDs not found — reload page)';
                 }
+                if (data.sensitive_check && data.sensitive_check.ai_notice) {
+                    msg += ' (' + data.sensitive_check.ai_notice + ')';
+                }
+                if (status) status.textContent = msg;
             })
             .catch(function() {
                 if (status) status.textContent = 'Request failed.';
             });
+    }
+
+    document.getElementById('nl-insert-guides') && document.getElementById('nl-insert-guides').addEventListener('click', function() {
+        insertSelectedGuides(false);
     });
 
     document.getElementById('nl-reload-ai-context') && document.getElementById('nl-reload-ai-context').addEventListener('click', function() {

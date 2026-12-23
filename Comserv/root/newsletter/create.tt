@@ -27,6 +27,8 @@
         [% END %]
 
         <form method="POST" action="[% c.uri_for('/mail/newsletter/create') %]">
+[% INCLUDE 'pages/partials/sensitive_check_banner.tt' %]
+
             [% IF is_csc %]
             <div class="form-group">
                 <label for="sitename">SiteName</label>

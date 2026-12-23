@@ -2393,11 +2393,11 @@ sub _parse_json_body {
         }
     };
     if ($@) {
-        $self->_json_error($c, 400, "Invalid JSON: $@", 'json_parse_error');
+        return $self->_json_error($c, 400, "Invalid JSON: $@", 'json_parse_error');
     }
 
     unless (ref $params eq 'HASH') {
-        $self->_json_error($c, 400, 'Request body must be a JSON object', 'validation_error');
+        return $self->_json_error($c, 400, 'Request body must be a JSON object', 'validation_error');
     }
 
     return $params;
@@ -5617,6 +5617,260 @@ sub api_todo_log_measured_work :Path('todo/log_measured_work') :Args(0) {
         log_id        => $res->{log_id},
         duration_mins => $res->{duration_mins},
     }));
+}
+
+
+# ============================================================================
+# Pages JSON API (create / update) — shares Controller::Pages::create_page_record
+# and update_page_record so every page goes through the same validation and
+# SensitiveContentCheck (patterns + local Ollama).
+# ============================================================================
+
+sub _api_page_hash {
+    my ($page) = @_;
+    return undef unless $page;
+    return {
+        id          => $page->id,
+        sitename    => $page->sitename,
+        menu        => $page->menu,
+        page_code   => $page->page_code,
+        page_type   => $page->page_type,
+        title       => $page->title,
+        description => $page->description,
+        keywords    => $page->keywords,
+        status      => $page->status,
+        roles       => $page->roles,
+        share_with  => $page->share_with,
+        link_order  => $page->link_order,
+        created_by  => $page->created_by,
+        url         => '/page/' . ($page->page_code // ''),
+    };
+}
+
+sub _api_pages_gate {
+    my ($self, $c) = @_;
+    my $gate = $self->_api_gate($c, no_lan => 1) or return undef;
+    my @roles = map { lc($_) } @{ $gate->{roles} || [] };
+    my %has   = map { $_ => 1 } @roles;
+    unless ($has{admin} || $has{developer} || $has{editor}) {
+        $self->_json_error($c, 403, 'Admin, developer, or editor role required for Pages API', 'forbidden');
+        return undef;
+    }
+    $gate->{is_admin} = $has{admin} ? 1 : 0;
+    return $gate;
+}
+
+sub _api_emit_page_save_error {
+    my ($self, $c, $res) = @_;
+    my $status = 400;
+    my $code   = 'page_save_error';
+    if ($res->{blocked}) {
+        $status = 422;
+        $code   = 'sensitive_content_blocked';
+    } elsif ($res->{needs_confirmation}) {
+        $status = 422;
+        $code   = 'sensitive_content_warning';
+    } elsif ($res->{exists}) {
+        $status = 409;
+        $code   = 'duplicate_page_code';
+    }
+    $c->res->status($status);
+    $c->res->content_type('application/json');
+    $c->res->body(encode_json({
+        success            => 0,
+        code               => $code,
+        error              => $res->{error} || 'Page save failed',
+        ($res->{blocked}            ? (blocked            => 1) : ()),
+        ($res->{needs_confirmation} ? (needs_confirmation => 1) : ()),
+        ($res->{sensitive_check}    ? (sensitive_check    => $res->{sensitive_check}) : ()),
+    }));
+    $c->detach();
+}
+
+# Page JSON fields must be scalars. page_code cannot contain spaces or
+# slashes. roles must be the pages-admin role list; only an admin may
+# include public (status is already admin-only).
+sub _api_pages_clean {
+    my ($self, $c, $params, $gate, $mode) = @_;
+    for my $k (qw(sitename menu submenu page_code title body description keywords link_order roles share_with status page_type)) {
+        next unless exists $params->{$k} && defined $params->{$k};
+        if (ref $params->{$k}) {
+            return $self->_json_error($c, 400, "$k must be a string or number, not a JSON object or array", 'validation_error');
+        }
+    }
+
+    if ($mode eq 'create' && (!defined $params->{page_code} || $params->{page_code} !~ /\S/)) {
+        return $self->_json_error($c, 400, 'page_code is required', 'validation_error');
+    }
+    if (defined $params->{page_code} && $params->{page_code} ne ''
+        && $params->{page_code} !~ /\A[A-Za-z0-9][A-Za-z0-9._-]{0,80}\z/) {
+        return $self->_json_error($c, 400,
+            'page_code may only contain letters, digits, dot, underscore and hyphen (no spaces or slashes)',
+            'validation_error');
+    }
+    if ($mode eq 'create' && (!defined $params->{title} || $params->{title} !~ /\S/)) {
+        return $self->_json_error($c, 400, 'title is required', 'validation_error');
+    }
+
+    for my $k (qw(menu submenu)) {
+        next unless exists $params->{$k} && defined $params->{$k} && $params->{$k} ne '';
+        if ($params->{$k} !~ /\A[A-Za-z0-9_-]{1,40}\z/) {
+            return $self->_json_error($c, 400, "$k must be 1-40 letters, digits, underscore or hyphen", 'validation_error');
+        }
+    }
+
+    if (exists $params->{link_order} && defined $params->{link_order} && "$params->{link_order}" ne '') {
+        if ($params->{link_order} !~ /\A-?\d{1,6}\z/) {
+            return $self->_json_error($c, 400, 'link_order must be an integer', 'validation_error');
+        }
+    }
+
+    if (exists $params->{share_with} && defined $params->{share_with} && $params->{share_with} ne '') {
+        my $sw = $params->{share_with};
+        if (length($sw) > 500 || $sw =~ /[\r\n]/) {
+            return $self->_json_error($c, 400, 'share_with is too long or contains a newline', 'validation_error');
+        }
+        for my $part (split /\s*,\s*/, $sw) {
+            next if $part eq '';
+            if ($part !~ /\A[A-Za-z0-9._-]{1,40}\z/) {
+                return $self->_json_error($c, 400, 'share_with must be a comma-separated list of site names', 'validation_error');
+            }
+        }
+    }
+
+    if (exists $params->{roles} && defined $params->{roles} && $params->{roles} ne '') {
+        my %allowed = map { $_ => 1 } qw(public normal member editor developer helpdesk admin WorkshopLeader);
+        my @got;
+        for my $r (split /\s*,\s*/, $params->{roles}) {
+            next if $r eq '';
+            if (!$allowed{$r}) {
+                return $self->_json_error($c, 400, "Unknown role: $r", 'validation_error');
+            }
+            if (!$gate->{is_admin} && $r eq 'public') {
+                return $self->_json_error($c, 403, 'Only an admin may set the public role', 'forbidden');
+            }
+            push @got, $r;
+        }
+        $params->{roles} = join(',', @got) if @got;
+    }
+
+    if ($gate->{is_admin} && exists $params->{status} && defined $params->{status} && $params->{status} ne '') {
+        if ($params->{status} !~ /\A(?:draft|active|inactive)\z/) {
+            return $self->_json_error($c, 400, 'status must be draft, active, or inactive', 'validation_error');
+        }
+    }
+    return 1;
+}
+
+sub api_pages_create :Path('pages/create') :Args(0) {
+    my ($self, $c) = @_;
+    if (uc($c->req->method // '') ne 'POST') {
+        return $self->_json_error($c, 405, 'POST required', 'method_not_allowed');
+    }
+    my $gate = $self->_api_pages_gate($c) or return;
+    my $params = $self->_parse_json_body($c);
+    return unless ref $params eq 'HASH';
+    $self->_api_pages_clean($c, $params, $gate, 'create') or return;
+
+    my $current_site = $c->stash->{SiteName} || $c->session->{SiteName} || 'CSC';
+    my $target_site  = $params->{sitename} || $current_site;
+    if ($current_site ne 'CSC' && $target_site ne $current_site) {
+        return $self->_json_error($c, 403, "You can only create pages for your own site ($current_site)", 'forbidden');
+    }
+
+    my $pages_ctrl = $c->controller('Pages');
+    my $status = $gate->{is_admin} ? ($params->{status} || 'draft') : 'draft';
+    my %page_data = (
+        sitename    => $target_site,
+        menu        => $params->{menu} || 'main',
+        page_code   => $params->{page_code},
+        title       => $params->{title},
+        body        => $params->{body} // '',
+        description => $params->{description} // '',
+        keywords    => $params->{keywords} // '',
+        link_order  => $params->{link_order} || 0,
+        page_type   => $pages_ctrl->_normalize_page_type($params->{page_type}),
+        status      => $status,
+        roles       => $params->{roles} || ($gate->{is_admin} ? 'public' : 'editor,admin'),
+        share_with  => $params->{share_with} // '',
+        created_by  => $gate->{username} || 'api',
+    );
+    $page_data{submenu} = $params->{submenu} if defined $params->{submenu} && $params->{submenu} ne '';
+
+    my $res = $pages_ctrl->create_page_record($c, \%page_data, {
+        confirm_sensitive_warnings => ($params->{confirm_sensitive_warnings} ? 1 : 0),
+    });
+    unless ($res->{success}) {
+        $self->_api_emit_page_save_error($c, $res);
+        return;
+    }
+
+    $c->res->status(201);
+    $c->res->content_type('application/json');
+    $c->res->body(encode_json({
+        success         => 1,
+        page            => _api_page_hash($res->{page}),
+        sensitive_check => $res->{sensitive_check},
+    }));
+    $c->detach();
+}
+
+sub api_pages_update :Path('pages/update') :Args(0) {
+    my ($self, $c) = @_;
+    if (uc($c->req->method // '') ne 'POST' && uc($c->req->method // '') ne 'PUT' && uc($c->req->method // '') ne 'PATCH') {
+        return $self->_json_error($c, 405, 'POST, PUT, or PATCH required', 'method_not_allowed');
+    }
+    my $gate = $self->_api_pages_gate($c) or return;
+    my $params = $self->_parse_json_body($c);
+    return unless ref $params eq 'HASH';
+    $self->_api_pages_clean($c, $params, $gate, 'update') or return;
+
+    my $current_site = $c->stash->{SiteName} || $c->session->{SiteName} || 'CSC';
+    my $rs = $c->model('DBEncy')->resultset('Page');
+    my $page;
+    if (defined $params->{id} && $params->{id} =~ /^\d+$/) {
+        $page = $rs->find($params->{id});
+    } elsif (defined $params->{page_code} && $params->{page_code} =~ /\S/) {
+        my $lookup_site = $params->{sitename} || $current_site;
+        $page = $rs->search({ sitename => $lookup_site, page_code => $params->{page_code} }, { rows => 1 })->single;
+    } else {
+        return $self->_json_error($c, 400, 'Provide id or page_code to identify the page to update', 'validation_error');
+    }
+
+    unless ($page) {
+        return $self->_json_error($c, 404, 'Page not found', 'not_found');
+    }
+    if ($current_site ne 'CSC' && $page->sitename ne $current_site) {
+        return $self->_json_error($c, 403, "You can only edit pages from your own site ($current_site)", 'forbidden');
+    }
+    if (defined $params->{sitename} && $current_site ne 'CSC' && $params->{sitename} ne $current_site) {
+        return $self->_json_error($c, 403, "You can only assign pages to your own site ($current_site)", 'forbidden');
+    }
+
+    my $pages_ctrl = $c->controller('Pages');
+    my %upd;
+    for my $f (qw(sitename menu submenu page_code title body description keywords link_order roles share_with)) {
+        $upd{$f} = $params->{$f} if exists $params->{$f};
+    }
+    if (exists $params->{page_type}) {
+        $upd{page_type} = $pages_ctrl->_normalize_page_type($params->{page_type});
+    }
+    if (exists $params->{status}) {
+        $upd{status} = $gate->{is_admin} ? $params->{status} : $page->status;
+    }
+
+    my $res = $pages_ctrl->update_page_record($c, $page, \%upd, {
+        confirm_sensitive_warnings => ($params->{confirm_sensitive_warnings} ? 1 : 0),
+    });
+    unless ($res->{success}) {
+        $self->_api_emit_page_save_error($c, $res);
+        return;
+    }
+
+    $self->_json_ok($c, {
+        page            => _api_page_hash($res->{page}),
+        sensitive_check => $res->{sensitive_check},
+    });
 }
 
 1;

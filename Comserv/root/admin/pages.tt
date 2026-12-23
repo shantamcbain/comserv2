@@ -61,6 +61,8 @@
                     <div class="panel-body">
                         [% PROCESS 'pages/partials/insert_chars_assets.tt' %]
                         <form method="post" action="[% c.uri_for('/admin/pages') %]">
+[% INCLUDE 'pages/partials/sensitive_check_banner.tt' %]
+
                             <input type="hidden" name="action" value="save">
                             [% IF page_item.id %]
                                 <input type="hidden" name="id" value="[% page_item.id %]">
