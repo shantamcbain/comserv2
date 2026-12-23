@@ -158,7 +158,7 @@ sub new {
 
 sub _now { my $s = shift; defined $s->{now} ? $s->{now} : time }
 
-sub pt { my $e = shift // time; local $ENV{TZ} = Comserv::Util::AppTime->app_tz; POSIX::tzset(); strftime('%a %b %d %H:%M PT', localtime $e) }
+sub pt { my $e = shift // time; Comserv::Util::AppTime->app_strftime('%a %b %d %H:%M PT', $e) }
 
 # ---- pure decision ---------------------------------------------------------
 # in: thrash (int|undef), openrouter {ok,day_usd,...}, state {tripped}, caps, thrash_n,
@@ -731,8 +731,7 @@ sub supergrok_daily_off {
     return 0 unless ref $sg eq 'HASH' && $sg->{off_today} && ($sg->{mode} // 'grok') ne 'grok';
     # Oct 11 2026: the lock lasts for the WORK day (starts day_start_hour PT, default 5).
     my $h = (defined $sg->{day_start_hour} && $sg->{day_start_hour} =~ /^\d+$/) ? $sg->{day_start_hour} : 5;
-    my $today = do { local $ENV{TZ} = Comserv::Util::AppTime->app_tz; POSIX::tzset(); my $d = POSIX::strftime('%Y-%m-%d', localtime(($now // time) - $h * 3600)); $d };
-    POSIX::tzset();
+    my $today = Comserv::Util::AppTime->app_strftime('%Y-%m-%d', ($now // time) - $h * 3600);
     return (($sg->{lock_date} // '') eq $today) ? 1 : 0;
 }
 
@@ -1368,7 +1367,7 @@ sub write_state {
     rename $tmp, $s->{state_file};
 }
 sub _append { my ($f, $line) = @_; open my $fh, '>>', $f or return; print $fh $line, "\n"; close $fh }
-sub log_line { my ($s, $msg) = @_; _append($s->{log_file}, strftime('%Y-%m-%dT%H:%M:%S', localtime $s->_now) . ' ' . $s->instance . " $msg") }
+sub log_line { my ($s, $msg) = @_; _append($s->{log_file}, Comserv::Util::AppTime->app_strftime('%Y-%m-%dT%H:%M:%S', $s->_now) . ' ' . $s->instance . " $msg") }
 
 # Oct 29 2026 (fix B): where this copy runs. Port from the server's -p (COMSERV_GUARD_PORT, set by comserv_server.pl for its
 # health evaluator) or new(port => ...); no port = the cron / CLI runner. Worktree from the app_root path (.../worktrees/<name>/...)
@@ -1408,7 +1407,7 @@ sub is_trip_master {
 
 sub backup_config {
     my ($s) = @_;
-    my $dst = $s->{config} . '.bak-overrun-' . strftime('%Y%m%d-%H%M%S', localtime $s->_now);
+    my $dst = $s->{config} . '.bak-overrun-' . Comserv::Util::AppTime->app_strftime('%Y%m%d-%H%M%S', $s->_now);
     File::Copy::copy($s->{config}, $dst) or return undef;
     return $dst;
 }
@@ -1490,7 +1489,7 @@ sub _peer_backup_config {
         $s->log_line("peer $ssh: skipped, config path is not absolute");
         return 0;
     }
-    my $bak = $cfg . '.bak-overrun-' . POSIX::strftime('%Y%m%d-%H%M%S', localtime $s->_now);
+    my $bak = $cfg . '.bak-overrun-' . Comserv::Util::AppTime->app_strftime('%Y%m%d-%H%M%S', $s->_now);
     system(
         'ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8', $ssh,
         'cp', '-p', _shq($cfg), _shq($bak),
@@ -1839,10 +1838,7 @@ sub write_guard_model_switch {
     }
     my $provider = $model->{provider} || '';
     my $t = $in{at} || time;
-    local $ENV{TZ} = eval { Comserv::Util::AppTime->app_tz } || 'America/Dawson_Creek';
-    POSIX::tzset();
-    my $at_label = POSIX::strftime('%a %b %d %H:%M', localtime $t);
-    POSIX::tzset();
+    my $at_label = Comserv::Util::AppTime->app_strftime('%a %b %d %H:%M', $t);
     my $rec = {
         generation => $gen,
         at         => int($t),
@@ -2033,7 +2029,7 @@ sub fix_cron_grok_jobs {
     my %fix = map { ($_ // '') => 1 } @$ids;
     $_->{provider} = 'xai-oauth' for grep { ref $_ eq 'HASH' && $fix{$_->{id} // ''} } @$jobs;
     require File::Copy;
-    File::Copy::copy($f, "$f.bak-overrun-" . strftime('%Y%m%d-%H%M%S', localtime $s->_now));
+    File::Copy::copy($f, "$f.bak-overrun-" . Comserv::Util::AppTime->app_strftime('%Y%m%d-%H%M%S', $s->_now));
     eval { _atomic_write($f, $J->encode($raw)); 1 } or return [];
     $s->log_line("cron grok jobs pinned to xai-oauth (never openrouter): @$ids");
     return $ids;
@@ -2045,14 +2041,14 @@ sub trial_exclusions {
     my %out = (models => {}, usd => 0);
     my $dir = "$s->{app_root}/data/ai_trials";
     return \%out unless -d $dir;
-    my $ym = strftime('%Y%m', localtime $s->_now);
+    my $ym = Comserv::Util::AppTime->app_strftime('%Y%m', $s->_now);
     my $prob = $s->probation_models;
     for my $f (glob "$dir/*.state.json") {
         open my $fh, '<', $f or next;
         my $d = eval { local $/; $J->decode(<$fh>) }; close $fh;
         next unless ref $d eq 'HASH' && ref $d->{baseline} eq 'HASH' && $d->{model} && $d->{baseline_at};
         next if $prob->{ $d->{model} };   # Oct 28 2026: a probation model is a chain member: its spend counts toward the OpenRouter caps (no exclusion)
-        next unless strftime('%Y%m', localtime $d->{baseline_at}) eq $ym;
+        next unless Comserv::Util::AppTime->app_strftime('%Y%m', $d->{baseline_at}) eq $ym;
         $out{models}{ $d->{model} } = 1 unless $d->{stopped};   # a stopped trial is a normal paid model again (its sessions become offenders)
         $out{usd} += $d->{exclude_usd} // 0;
         # Oct 28: this trial model's own spend inside each OpenRouter window (UTC day / Monday / 1st), up to the stop time

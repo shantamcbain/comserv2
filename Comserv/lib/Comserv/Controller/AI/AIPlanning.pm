@@ -4,6 +4,7 @@ use namespace::autoclean -except => [qw(try catch finally)];  # keep Try::Tiny s
 use Try::Tiny;
 use JSON;
 use DateTime;
+use Comserv::Util::AppTime;
 use Comserv::Util::Logging;
 
 BEGIN { extends 'Catalyst::Controller'; }
@@ -93,9 +94,8 @@ sub attach_to_plan :Path('/ai/planning/attach') :Args(0) {
     try {
         my $schema = $c->model('DBEncy')->schema;
         
-        my $now = DateTime->now;
-        my $start_date = $now->ymd;
-        my $due_date = $now->clone->add(days => 7)->ymd;
+        my $start_date = Comserv::Util::AppTime->today_ymd_for($c);
+        my $due_date   = Comserv::Util::AppTime->ymd_plus_days_for($c, 7);
         
         my $metadata = {
             zenflow_task_id => $zenflow_task_id,
@@ -181,7 +181,7 @@ sub update_step :Path('/ai/planning/update_step') :Args(0) {
         foreach my $todo (@todos) {
             my $new_comments = $todo->comments;
             if ($notes) {
-                $new_comments .= "\n\nZenflow Update [" . DateTime->now->datetime . "]: " . $notes;
+                $new_comments .= "\n\nZenflow Update [" . Comserv::Util::AppTime->now_utc . "]: " . $notes;
             }
             
             $todo->update({

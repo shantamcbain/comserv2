@@ -8,6 +8,7 @@ use Try::Tiny;
 use JSON;
 use File::Spec;
 use File::Path qw(make_path);
+use Comserv::Util::AppTime;
 use Comserv::Util::EditorFile;
 use Comserv::Util::Handoffs;
 use DateTime;
@@ -1083,7 +1084,7 @@ sub diagnostics :Local :Args(0) {
     try {
         my $dir = File::Spec->catdir($c->path_to('')->stringify, 'logs', 'ai2_diagnostics');
         make_path($dir) unless -d $dir;
-        my $stamp = DateTime->now->ymd . '-' . do { my @t = localtime; sprintf '%02d%02d%02d', $t[2], $t[1], $t[0] };
+        my $stamp = Comserv::Util::AppTime->app_strftime('%Y-%m-%d-%H%M%S');
         my $who = $c->session->{username} || 'guest';
         $who =~ s/[^A-Za-z0-9_.-]/_/g;
         my $out = File::Spec->catfile($dir, "$stamp-$who.json");

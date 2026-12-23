@@ -5,7 +5,6 @@ use Comserv::Util::AppTime ();
 use warnings;
 
 use Exporter 'import';
-use POSIX qw(strftime);
 
 our @EXPORT = qw(kendall_tau top_k_hit rank_report run_quality);
 
@@ -85,9 +84,7 @@ sub rank_report {
 sub _date_from_ts {
     my ($ts) = @_;
     return '1970-01-01' unless defined $ts && $ts =~ /^\d+$/;
-    local $ENV{TZ} = Comserv::Util::AppTime->app_tz;
-    POSIX::tzset();
-    return strftime('%Y-%m-%d', localtime($ts));
+    return Comserv::Util::AppTime->app_strftime('%Y-%m-%d', $ts);
 }
 
 sub run_quality {

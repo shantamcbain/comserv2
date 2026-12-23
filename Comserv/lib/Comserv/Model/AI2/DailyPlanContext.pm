@@ -41,7 +41,7 @@ sub today_ymd {
         my $d = eval { Comserv::Util::AppTime->today_ymd_for($c) };
         return $d if $d && $d =~ /^\d{4}-\d{2}-\d{2}$/;
     }
-    return DateTime->now(time_zone => USER_TZ)->ymd;
+    return Comserv::Util::AppTime->app_strftime('%Y-%m-%d');
 }
 
 # Valid YYYY-MM-DD, else today in PT (America/Vancouver). $today is injectable for tests.

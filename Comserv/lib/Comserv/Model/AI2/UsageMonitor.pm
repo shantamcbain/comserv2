@@ -50,7 +50,7 @@ sub _since {
     my ($self, $days) = @_;
     $days = 14 unless $days && $days =~ /^\d+$/;
     $days = 90 if $days > 90;
-    return ($days, DateTime->now->subtract(days => $days)->ymd . ' 00:00:00');
+    return ($days, Comserv::Util::AppTime->app_day_start_utc($days));
 }
 
 sub _base_rs {
@@ -721,7 +721,7 @@ sub _anomalies {
         }
     }
     try {
-        my $since15 = DateTime->now->subtract(minutes => 15)->strftime('%Y-%m-%d %H:%M:%S');
+        my $since15 = Comserv::Util::AppTime->now_dt->clone->subtract(minutes => 15)->strftime('%Y-%m-%d %H:%M:%S');
         my $g = $rs->search({ 'me.created_at' => { '>=' => $since15 } }, {
             select   => [ 'me.user_id', 'me.provider', 'me.model', { count => 'me.id', -as => 'n' } ],
             as       => [qw(user_id provider model n)],
@@ -1043,7 +1043,7 @@ sub _app_agent_slice {
     my $out = { window_calls => 0, window_tokens => 0, last_at => '', recent => 0 };
     try {
         $minutes ||= 30;
-        my $since = DateTime->now->subtract(minutes => $minutes)->strftime('%Y-%m-%d %H:%M:%S');
+        my $since = Comserv::Util::AppTime->now_dt->clone->subtract(minutes => $minutes)->strftime('%Y-%m-%d %H:%M:%S');
         my $rs = $self->_schema($c)->resultset('AiUsageLog')->search({
             'me.request_type' => $request_type,
             'me.created_at'   => { '>=' => $since },
@@ -1124,7 +1124,7 @@ sub supergrok_week_from_hermes {
     try {
         require DBI;
         require DateTime;
-        my $now = DateTime->now->set_time_zone('UTC');
+        my $now = Comserv::Util::AppTime->now_dt;
         my $start = $now->clone->truncate(to => 'week'); # Monday 00:00 UTC
         my $since = $start->epoch;
         my $dbh = DBI->connect("dbi:SQLite:dbname=$db", '', '', {
@@ -1210,7 +1210,7 @@ sub ledger_summary {
     my ($self, $c, %a) = @_;
     my $days = ($a{days} && $a{days} =~ /^\d+$/) ? $a{days} : 14;
     $days = 90 if $days > 90;
-    my $since = DateTime->now->subtract(days => $days)->ymd . ' 00:00:00';
+    my $since = Comserv::Util::AppTime->app_day_start_utc($days);
     my $out = { days => $days, since => $since, by_day => [], by_model => [],
                 totals => { calls => 0, ok => 0, errors => 0, http_404 => 0, zero_token_ok => 0, tokens => 0, cost => 0 },
                 errors => [] };
@@ -1403,7 +1403,7 @@ sub model_health_signals {
     my $vdays = ($a{verdict_days} && $a{verdict_days} =~ /^\d+$/) ? $a{verdict_days} : 7;
     my $out = { anomalies => [], verdicts => {}, window_hours => $hours, verdict_days => $vdays };
     try {
-        my $since = DateTime->now->subtract(hours => $hours)->strftime('%Y-%m-%d %H:%M:%S');
+        my $since = Comserv::Util::AppTime->now_dt->clone->subtract(hours => $hours)->strftime('%Y-%m-%d %H:%M:%S');
         my $rs = $self->_base_rs($c, $since, { 'me.provider' => { '!=' => 'router' } });
         my $by_pm = $self->_grouped($rs, [ 'me.provider', 'me.model', 'me.status' ], [qw(provider model status)]);
         my %m;
@@ -1748,7 +1748,7 @@ sub unified_usage {
                        COALESCE(SUM(COALESCE(actual_cost_usd, estimated_cost_usd, 0)),0)
                   FROM sessions WHERE started_at >= ?
                  GROUP BY 1, 2, 3});
-            $sth->execute(DateTime->now->subtract(days => $days)->epoch);
+            $sth->execute(Comserv::Util::AppTime->now_dt->clone->subtract(days => $days)->epoch);
             while (my @r = $sth->fetchrow_array) {
                 $add->('Hermes ' . ($r[2] || 'session'), $r[0], 'workstation', ($r[1] || 'shanta'),
                        $r[4] || $r[3], $r[4] || $r[3], $r[5], $r[6]);
@@ -1832,9 +1832,7 @@ sub ai_health {
             $c->session->{ai_eval_csrf} ||= Digest::SHA::sha256_hex(time() . rand() . $$);
             $e->{csrf} = $c->session->{ai_eval_csrf};
         }
-        require POSIX;
-        { local $ENV{TZ} = Comserv::Util::AppTime->app_tz; POSIX::tzset(); $e->{now_pt_input} = POSIX::strftime('%Y-%m-%d %H:%M', localtime); }
-        POSIX::tzset();
+        $e->{now_pt_input} = Comserv::Util::AppTime->app_strftime('%Y-%m-%d %H:%M');
         $e;
     } || { errors => [ "usage_estimator: $@" ], consumers => [] };
     return $out;

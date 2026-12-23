@@ -15,6 +15,7 @@ package Comserv::Model::AI2::HealthKitchen;
 use strict;
 use warnings;
 use utf8;
+use Comserv::Util::AppTime;
 
 # Places / phrases that mean the food did not come from the user's kitchen.
 our @OUT_HOME = (
@@ -30,8 +31,8 @@ our @OUT_HOME = (
 
 sub _now_min {
     my ( $class, $c ) = @_;
-    my @t = localtime;
-    return $t[2] * 60 + $t[1];
+    my ( $h, $m ) = split / /, Comserv::Util::AppTime->app_strftime('%H %M');
+    return $h * 60 + $m;
 }
 
 sub _min_to_hm {
