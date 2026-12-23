@@ -1,0 +1,37 @@
+[% IF sensitive_check && (sensitive_check.blocked || sensitive_check.has_warnings || sensitive_check.ai_notice) %]
+<div class="sensitive-check-banner" style="margin: 12px 0; padding: 12px 14px; border-radius: 6px; border: 1px solid [% sensitive_check.blocked ? '#b91c1c' : (sensitive_check.has_warnings ? '#b45309' : '#2563eb') %]; background: [% sensitive_check.blocked ? '#fef2f2' : (sensitive_check.has_warnings ? '#fffbeb' : '#eff6ff') %];">
+    [% IF sensitive_check.blocked %]
+        <strong style="color: #991b1b;">Save blocked: sensitive secrets or credentials were detected.</strong>
+        <p style="margin: 6px 0;">Remove the flagged secret(s) below before saving. Clear secrets cannot be overridden.</p>
+    [% ELSIF sensitive_check.has_warnings %]
+        <strong style="color: #92400e;">Review required: potential sensitive or internal information detected.</strong>
+        <p style="margin: 6px 0;">Check the items below. If they are intentional (for example, public contact details for a beekeeping site), tick the confirmation box and save again.</p>
+    [% END %]
+
+    [% IF sensitive_check.ai_notice %]
+        <p style="margin: 6px 0; color: #1e40af;"><em>Note: [% sensitive_check.ai_notice | html %]</em></p>
+    [% END %]
+
+    [% IF sensitive_check.findings && sensitive_check.findings.size %]
+        <ul style="margin: 8px 0 8px 18px; padding: 0;">
+        [% FOREACH f IN sensitive_check.findings %]
+            <li style="margin-bottom: 4px;">
+                <span style="display:inline-block; padding: 1px 6px; border-radius: 3px; font-size: 0.85em; font-weight: bold; color: #fff; background: [% f.severity == 'block' ? '#b91c1c' : '#b45309' %];">[% f.severity | upper | html %]</span>
+                <strong>[% f.category | html %]</strong>
+                [% IF f.field %]([% f.field | html %])[% END %]:
+                [% f.reason | html %]
+                [% IF f.excerpt %]<br><code style="font-size: 0.9em;">[% f.excerpt | html %]</code>[% END %]
+            </li>
+        [% END %]
+        </ul>
+    [% END %]
+
+    [% IF sensitive_check.has_warnings && !sensitive_check.blocked %]
+        <label style="display: flex; align-items: center; gap: 8px; margin-top: 8px; font-weight: bold; cursor: pointer;">
+            <input type="checkbox" name="confirm_sensitive_warnings" value="1">
+            I have reviewed these warnings and confirm it is safe to save this content.
+        </label>
+    [% END %]
+</div>
+[% END %]
+

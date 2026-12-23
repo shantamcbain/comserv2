@@ -24,6 +24,8 @@
         <span id="page-ai-writer-status" class="page-ai-status"></span>
     </details>
     <form method="POST" action="/pages/create">
+[% INCLUDE 'pages/partials/sensitive_check_banner.tt' %]
+
         <div class="form-group">
             <label for="sitename">Site Name:</label>
             [% IF is_csc %]
@@ -88,6 +90,7 @@
             <select name="page_type" id="page_type">
                 <option value="standard" [% IF pt == 'standard' %]selected[% END %]>Regular page</option>
                 <option value="documentation" [% IF pt == 'documentation' %]selected[% END %]>Documentation (shown in /Documentation)</option>
+                <option value="feature_guide" [% IF pt == 'feature_guide' %]selected[% END %]>Feature Guide (Newsletter pool)</option>
             </select>
             [% ELSE %]
             <input type="text" value="[% pt | html %]" readonly title="System page type; not changeable here">

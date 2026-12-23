@@ -47,6 +47,8 @@
 
     <div class="admin-card">
         <form method="POST" action="[% c.uri_for('/mail/newsletter/edit', page.page_code) %]">
+[% INCLUDE 'pages/partials/sensitive_check_banner.tt' %]
+
             <div class="form-group" style="display:grid;grid-template-columns:1fr 1fr;gap:12px;">
                 <div>
                     <label for="nl_series">Series</label>

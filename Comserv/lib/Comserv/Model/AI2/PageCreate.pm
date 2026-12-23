@@ -50,7 +50,7 @@ sub save_draft {
         description => substr($f->{description} // '', 0, 255),
         keywords    => substr($f->{keywords} // '', 0, 255),
         link_order  => ($f->{link_order} // '') =~ /^\d+$/ ? $f->{link_order} : 0,
-        page_type   => (($f->{page_type} // '') eq 'documentation' ? 'documentation' : 'standard'),
+        page_type   => (($f->{page_type} // '') =~ /^(?:documentation|feature_guide)$/ ? $f->{page_type} : 'standard'),
         status      => 'draft',                 # always draft
         # Hidden from visitors until published. AF-11: the editor helper passes
         # 'editor,admin' (comma list, see Pages::_check_page_access). Anything else stays admin.
@@ -58,7 +58,7 @@ sub save_draft {
         share_with  => '',
         created_by  => ($c->session->{username} || 'admin') . ' (AI draft)',
     );
-    my $r = $pages->create_page_record($c, \%data);
+    my $r = $pages->create_page_record($c, \%data, { confirm_sensitive_warnings => ($f->{confirm_sensitive_warnings} ? 1 : 0) });
     return $r unless $r->{success};
     return { success => 1, page_code => $code, status => 'draft',
              edit_url => '/pages/edit/' . $code, view_url => '/page/' . $code,

@@ -2,6 +2,7 @@ package Comserv::Controller::Pages;
 use Moose;
 use namespace::autoclean;
 use Comserv::Util::Logging;
+use Comserv::Util::SensitiveContentCheck;
 use Comserv::Util::AdminAuth;
 
 has 'logging' => (
@@ -188,7 +189,7 @@ sub create :Path('/pages/create') :Args(0) {
                 description => $params->{description},
                 keywords => $params->{keywords},
                 link_order => $params->{link_order} || 0,
-                page_type => (($params->{page_type} // '') eq 'documentation' ? 'documentation' : 'standard'),
+                page_type => $self->_normalize_page_type($params->{page_type}),
                 status => $params->{status} || 'active',
                 roles => $params->{roles} || 'public',
                 share_with => $params->{share_with} || '',
@@ -201,12 +202,22 @@ sub create :Path('/pages/create') :Args(0) {
             }
             
             # Nov 5 2026: shared with the AI draft path (create_page_record).
-            my $res = $self->create_page_record($c, $page_data);
+            my $res = $self->create_page_record($c, $page_data, {
+                confirm_sensitive_warnings => ($params->{confirm_sensitive_warnings} ? 1 : 0),
+            });
             if ($res->{success}) {
-                $c->flash->{success_message} = 'Page created successfully';
+                my $msg = 'Page created successfully';
+                if ($res->{sensitive_check} && $res->{sensitive_check}{ai_notice}) {
+                    $msg .= ' (' . $res->{sensitive_check}{ai_notice} . ')';
+                }
+                $c->flash->{success_message} = $msg;
                 $c->response->redirect($c->uri_for('/page', $res->{page}->page_code));
             } else {
-                $c->stash(error_msg => $res->{error}, form_data => $params);
+                $c->stash(
+                    error_msg       => $res->{error},
+                    sensitive_check => $res->{sensitive_check},
+                    form_data       => $params,
+                );
             }
         }
     }
@@ -235,25 +246,116 @@ sub create :Path('/pages/create') :Args(0) {
 # path so every page is made the same way (DBIx::Class, duplicate check,
 # logging). Returns { success, page } or { success => 0, error, exists }.
 # ------------------------------------------------------------------
+sub _normalize_page_type {
+    my ($self, $type) = @_;
+    return $type if defined $type && $type =~ /^(?:standard|documentation|feature_guide)$/;
+    return 'standard';
+}
+
 sub create_page_record {
-    my ($self, $c, $data) = @_;
+    my ($self, $c, $data, $opts) = @_;
+    $opts ||= {};
     for my $f (qw(sitename page_code title)) {
         return { success => 0, error => "Missing $f" } unless defined $data->{$f} && $data->{$f} =~ /\S/;
     }
     my %row = %$data;
+    $row{page_type} = $self->_normalize_page_type($row{page_type}) if exists $row{page_type};
     delete $row{submenu} unless $self->ensure_page_submenu_column($c);
     my $rs = $c->model('DBEncy')->resultset('Page');
     my $exists = $rs->search({ sitename => $row{sitename}, page_code => $row{page_code} }, { rows => 1 })->single;
     return { success => 0, exists => 1,
              error => "Page code '$row{page_code}' already exists for site '$row{sitename}'." } if $exists;
+
+    my $check = Comserv::Util::SensitiveContentCheck->check(
+        $c,
+        sitename => $row{sitename},
+        fields   => {
+            title       => $row{title},
+            body        => $row{body},
+            description => $row{description},
+            keywords    => $row{keywords},
+        },
+        skip_ai  => ($opts->{skip_ai} ? 1 : 0),
+        ($opts->{ai_runner} ? (ai_runner => $opts->{ai_runner}) : ()),
+    );
+    my ($can_save, $check_err) = Comserv::Util::SensitiveContentCheck->can_save(
+        $check, $opts->{confirm_sensitive_warnings}
+    );
+    if (!$can_save) {
+        return {
+            success            => 0,
+            blocked            => $check->{blocked} ? 1 : 0,
+            needs_confirmation => (!$check->{blocked} && $check->{has_warnings}) ? 1 : 0,
+            sensitive_check    => $check,
+            error              => $check_err,
+        };
+    }
+
     my $page = eval { $rs->create(\%row) };
     if ($@ || !$page) {
         $self->logging->log_with_details($c, 'error', __FILE__, __LINE__, 'create_page_record', "Error creating page: $@");
-        return { success => 0, error => "Error creating page: $@" };
+        return { success => 0, error => "Error creating page: $@", sensitive_check => $check };
     }
     $self->logging->log_with_details($c, 'info', __FILE__, __LINE__, 'create_page_record',
         'Page created: ' . $page->page_code . ' status=' . ($page->status // ''));
-    return { success => 1, page => $page };
+    return { success => 1, page => $page, sensitive_check => $check };
+}
+
+sub update_page_record {
+    my ($self, $c, $page, $data, $opts) = @_;
+    $opts ||= {};
+    return { success => 0, error => 'Missing page record' } unless $page;
+    my %row = %$data;
+    $row{page_type} = $self->_normalize_page_type($row{page_type}) if exists $row{page_type};
+    delete $row{submenu} unless $self->ensure_page_submenu_column($c);
+
+    my $target_site = exists $row{sitename}  ? $row{sitename}  : $page->sitename;
+    my $target_code = exists $row{page_code} ? $row{page_code} : $page->page_code;
+    my $rs = $c->model('DBEncy')->resultset('Page');
+    my $duplicate = $rs->search(
+        {
+            sitename  => $target_site,
+            page_code => $target_code,
+            id        => { '!=' => $page->id },
+        },
+        { rows => 1 }
+    )->single;
+    return { success => 0, exists => 1,
+             error => "Page code '$target_code' already exists for site '$target_site'." } if $duplicate;
+
+    my $check = Comserv::Util::SensitiveContentCheck->check(
+        $c,
+        sitename => $target_site,
+        fields   => {
+            title       => (exists $row{title}       ? $row{title}       : $page->title),
+            body        => (exists $row{body}        ? $row{body}        : $page->body),
+            description => (exists $row{description} ? $row{description} : $page->description),
+            keywords    => (exists $row{keywords}    ? $row{keywords}    : $page->keywords),
+        },
+        skip_ai  => ($opts->{skip_ai} ? 1 : 0),
+        ($opts->{ai_runner} ? (ai_runner => $opts->{ai_runner}) : ()),
+    );
+    my ($can_save, $check_err) = Comserv::Util::SensitiveContentCheck->can_save(
+        $check, $opts->{confirm_sensitive_warnings}
+    );
+    if (!$can_save) {
+        return {
+            success            => 0,
+            blocked            => $check->{blocked} ? 1 : 0,
+            needs_confirmation => (!$check->{blocked} && $check->{has_warnings}) ? 1 : 0,
+            sensitive_check    => $check,
+            error              => $check_err,
+        };
+    }
+
+    eval { $page->update(\%row) };
+    if ($@) {
+        $self->logging->log_with_details($c, 'error', __FILE__, __LINE__, 'update_page_record', "Error updating page: $@");
+        return { success => 0, error => "Error updating page: $@", sensitive_check => $check };
+    }
+    $self->logging->log_with_details($c, 'info', __FILE__, __LINE__, 'update_page_record',
+        'Page updated: ' . $page->page_code . ' status=' . ($page->status // ''));
+    return { success => 1, page => $page, sensitive_check => $check };
 }
 
 # ------------------------------------------------------------------
@@ -431,30 +533,35 @@ sub edit :Path('/pages/edit') :Args(1) {
                 unless ($self->_user_has_role($c, 'admin')) {
                     $status = $page->status;
                 }
-            eval {
-                $page->update({
-                    sitename => $params->{sitename},
-                    menu => $params->{menu},
-                    title => $params->{title},
-                    body => $params->{body},
-                    description => $params->{description},
-                    keywords => $params->{keywords},
-                    link_order => $params->{link_order},
-                    ((($params->{page_type} // '') =~ /^(standard|documentation)$/) ? (page_type => $params->{page_type}) : ()),
-                    status => $status,
-                    roles => $params->{roles},
-                    share_with => $params->{share_with} || ''
-                });
-                
-                $self->logging->log_with_details($c, 'info', __FILE__, __LINE__, 'edit', "Page updated: $page_code");
-                
-                $c->flash->{success_message} = 'Page updated successfully';
+            my $res = $self->update_page_record($c, $page, {
+                sitename => $params->{sitename},
+                menu => $params->{menu},
+                title => $params->{title},
+                body => $params->{body},
+                description => $params->{description},
+                keywords => $params->{keywords},
+                link_order => $params->{link_order},
+                ((($params->{page_type} // '') =~ /^(standard|documentation|feature_guide)$/) ? (page_type => $params->{page_type}) : ()),
+                status => $status,
+                roles => $params->{roles},
+                share_with => $params->{share_with} || ''
+            }, {
+                confirm_sensitive_warnings => ($params->{confirm_sensitive_warnings} ? 1 : 0),
+            });
+            if ($res->{success}) {
+                my $msg = 'Page updated successfully';
+                if ($res->{sensitive_check} && $res->{sensitive_check}{ai_notice}) {
+                    $msg .= ' (' . $res->{sensitive_check}{ai_notice} . ')';
+                }
+                $c->flash->{success_message} = $msg;
                 $c->response->redirect($c->uri_for('/page', $page_code));
-            };
-            
-            if ($@) {
-                $self->logging->log_with_details($c, 'error', __FILE__, __LINE__, 'edit', "Error updating page: $@");
-                $c->stash(error_msg => "Error updating page: $@");
+            } else {
+                $c->stash(
+                    error_msg       => $res->{error},
+                    sensitive_check => $res->{sensitive_check},
+                    form_data       => $params,
+                    page            => $page,
+                );
             }
             }
         }
@@ -760,26 +867,32 @@ sub migrate_pages :Path('/admin/migrate_pages') :Args(0) {
                 }
                 
                 my $status_str = ($p->status && $p->status eq '1') ? 'active' : 'inactive';
-                eval {
-                    $db_ency->resultset('Page')->create({
-                        sitename    => $p->sitename || 'CSC',
-                        menu        => lc($p->menu || 'main'),
-                        page_code   => $p->page_code,
-                        title       => $p->app_title || $p->page_code,
-                        body        => $p->body || '',
-                        description => $p->description,
-                        keywords    => $p->keywords,
-                        link_order  => $p->link_order || 0,
-                        status      => $status_str,
-                        roles       => 'public',
-                        created_by  => $p->username_of_poster || 'admin',
-                    });
+                my $res = $self->create_page_record($c, {
+                    sitename    => $p->sitename || 'CSC',
+                    menu        => lc($p->menu || 'main'),
+                    page_code   => $p->page_code,
+                    title       => $p->app_title || $p->page_code,
+                    body        => $p->body || '',
+                    description => $p->description,
+                    keywords    => $p->keywords,
+                    link_order  => $p->link_order || 0,
+                    status      => $status_str,
+                    roles       => 'public',
+                    created_by  => $p->username_of_poster || 'admin',
+                }, {
+                    # Bulk path: one Ollama call per page (up to 45s) would time out
+                    # the request. Pattern checks still block secrets. Warnings on
+                    # legacy copy are confirmed here so a contact email does not
+                    # fail the import; a block still fails that page.
+                    skip_ai => 1,
+                    confirm_sensitive_warnings => 1,
+                });
+                if ($res->{success}) {
                     $migrated_count++;
                     push @migration_log, "Successfully migrated page '" . $p->page_code . "' (" . ($p->app_title || '') . ").";
-                };
-                if ($@) {
+                } else {
                     $error_count++;
-                    push @errors, "Failed to migrate page '" . $p->page_code . "': $@";
+                    push @errors, "Failed to migrate page '" . $p->page_code . "': " . ($res->{error} // 'unknown error');
                 }
             }
             
@@ -856,26 +969,30 @@ sub import_single :Path('/admin/import_single') :Args(0) {
         return;
     }
 
-    eval {
-        $db_ency->resultset('Page')->create({
-            sitename    => $sitename,
-            menu        => lc($menu),
-            page_code   => $page_code,
-            title       => $title,
-            body        => $body,
-            description => $description,
-            keywords    => $keywords,
-            link_order  => $link_order,
-            status      => $status,
-            roles       => $roles,
-            created_by  => $c->session->{username} || 'admin',
-        });
-    };
+    my $res = $self->create_page_record($c, {
+        sitename    => $sitename,
+        menu        => lc($menu),
+        page_code   => $page_code,
+        title       => $title,
+        body        => $body,
+        description => $description,
+        keywords    => $keywords,
+        link_order  => $link_order,
+        status      => $status,
+        roles       => $roles,
+        created_by  => $c->session->{username} || 'admin',
+    }, {
+        confirm_sensitive_warnings => ($c->req->param('confirm_sensitive_warnings') ? 1 : 0),
+    });
 
-    if ($@) {
-        $c->flash->{error_msg} = "Import failed: $@";
+    if (!$res->{success}) {
+        $c->flash->{error_msg} = "Import failed: " . ($res->{error} // 'unknown error');
     } else {
-        $c->flash->{success_msg} = "Page '$page_code' imported successfully.";
+        my $msg = "Page '$page_code' imported successfully.";
+        if ($res->{sensitive_check} && $res->{sensitive_check}{ai_notice}) {
+            $msg .= ' (' . $res->{sensitive_check}{ai_notice} . ')';
+        }
+        $c->flash->{success_msg} = $msg;
     }
 
     $c->response->redirect($c->uri_for('/admin/migrate_pages'));
@@ -1356,9 +1473,13 @@ sub pages :Path('/admin/pages') :Args(0) {
                 );
             }
             else {
+                my $confirm_warn = $c->req->param('confirm_sensitive_warnings') ? 1 : 0;
+                my $req_page_type = $c->req->param('page_type');
+                my $save_res;
                 eval {
                     if ($id) {
                         my $page_item = $db_ency->resultset('Page')->find($id);
+                        die "Page not found." unless $page_item;
                         if ($current_sitename ne 'CSC' && $page_item->sitename ne $current_sitename) {
                             die "Access denied: cannot edit page belonging to another site.";
                         }
@@ -1371,13 +1492,15 @@ sub pages :Path('/admin/pages') :Args(0) {
                             description => $description,
                             keywords    => $keywords,
                             link_order  => $link_order,
+                            (defined $req_page_type && $req_page_type ne '' ? (page_type => $self->_normalize_page_type($req_page_type)) : ()),
                             status      => $status,
                             roles       => $roles,
                             share_with  => $share_with,
                         );
                         $upd{submenu} = $submenu if $self->ensure_page_submenu_column($c);
-                        $page_item->update(\%upd);
-                        $c->flash->{success_msg} = "Page updated successfully.";
+                        $save_res = $self->update_page_record($c, $page_item, \%upd, {
+                            confirm_sensitive_warnings => $confirm_warn,
+                        });
                     } else {
                         my $current_user = $c->session->{username} || 'admin';
                         my %create = (
@@ -1389,18 +1512,21 @@ sub pages :Path('/admin/pages') :Args(0) {
                             description => $description,
                             keywords    => $keywords,
                             link_order  => $link_order,
+                            page_type   => $self->_normalize_page_type($req_page_type),
                             status      => $status,
                             roles       => $roles,
                             share_with  => $share_with,
                             created_by  => $current_user,
                         );
                         $create{submenu} = $submenu if $self->ensure_page_submenu_column($c);
-                        $db_ency->resultset('Page')->create(\%create);
-                        $c->flash->{success_msg} = "Page created successfully.";
+                        $save_res = $self->create_page_record($c, \%create, {
+                            confirm_sensitive_warnings => $confirm_warn,
+                        });
                     }
                 };
-                if ($@) {
-                    $error_msg = "Database error: $@";
+                if ($@ || !$save_res || !$save_res->{success}) {
+                    $error_msg = $@ ? "Database error: $@" : ($save_res->{error} || "Failed to save page.");
+                    $c->stash(sensitive_check => $save_res->{sensitive_check}) if $save_res && $save_res->{sensitive_check};
                     my $page_data = {
                         id => $id,
                         sitename => $sitename,
@@ -1424,6 +1550,11 @@ sub pages :Path('/admin/pages') :Args(0) {
                         %$extras,
                     );
                 } else {
+                    my $msg = $id ? "Page updated successfully." : "Page created successfully.";
+                    if ($save_res->{sensitive_check} && $save_res->{sensitive_check}{ai_notice}) {
+                        $msg .= ' (' . $save_res->{sensitive_check}{ai_notice} . ')';
+                    }
+                    $c->flash->{success_msg} = $msg;
                     $c->response->redirect($c->uri_for('/admin/pages'));
                     return;
                 }
