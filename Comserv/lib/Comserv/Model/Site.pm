@@ -200,12 +200,15 @@ sub get_site_domain {
     );
 
     try {
-        # Try both SiteDomain and sitedomain table names (case sensitivity issue)
         my $site_domain;
 
-        # CRITICAL: Use alarm to prevent indefinite hangs (fallback to DB timeouts)
-        # Set 15 second timeout for entire operation
+        # One equality lookup. The column collation is case-insensitive, so
+        # this already matches a mixed-case host. resultset('sitedomain') is
+        # not a source (the source is SiteDomain), and LOWER(domain) cannot
+        # use an index and found nothing the equality lookup misses.
+        # 15 seconds is the cap for a call that does not return.
         local $SIG{ALRM} = sub {
+            $_domain_miss_cache{$domain} = time();
             $self->logging->log_with_details(
                 $c, 'error', __FILE__, __LINE__, 'get_site_domain',
                 "Query timeout after 15 seconds for domain: $domain"
@@ -213,55 +216,16 @@ sub get_site_domain {
             die "Query timeout for domain lookup: $domain\n";
         };
         alarm(15);
-
-        # First try with the original table name
-        eval {
-            $site_domain = $self->schema->resultset('SiteDomain')->find({ domain => $domain });
-        };
-
-        # If that fails, try with lowercase table name
-        if ($@ || !$site_domain) {
-            eval {
-                $site_domain = $self->schema->resultset('sitedomain')->find({ domain => $domain });
-            };
-        }
-
-        # If still not found, try case-insensitive match on domain name
-        if (!$site_domain) {
-            # Try with search instead of find for case-insensitive comparison
-            my $rs = $self->schema->resultset('SiteDomain')->search(
-                \[ 'LOWER(domain) = ?', lc($domain) ]
-            );
-            $site_domain = $rs->first if $rs && $rs->count > 0;
-
-            # If still not found, try with lowercase table name
-            if (!$site_domain) {
-                eval {
-                    my $rs = $self->schema->resultset('sitedomain')->search(
-                        \[ 'LOWER(domain) = ?', lc($domain) ]
-                    );
-                    $site_domain = $rs->first if $rs && $rs->count > 0;
-                };
-            }
-        }
-
-        # Cancel the alarm since query completed
+        $site_domain = $self->schema->resultset('SiteDomain')->find({ domain => $domain });
         alarm(0);
 
-        # If we found a domain, return it
         return $site_domain if $site_domain;
 
-        # Last attempt: strip leading www. and retry
-        if (!$site_domain && $domain =~ s/^www\.//i) {
-            eval {
-                $site_domain = $self->schema->resultset('SiteDomain')->find({ domain => $domain });
-            };
-            if (!$site_domain) {
-                my $rs = $self->schema->resultset('SiteDomain')->search(
-                    \[ 'LOWER(domain) = ?', lc($domain) ]
-                );
-                $site_domain = $rs->first if $rs && $rs->count > 0;
-            }
+        # www.example.com → example.com. Keep $domain as the requested host
+        # so the miss cache key matches the next request.
+        my $bare_host = $domain;
+        if ($bare_host =~ s/^www\.//i) {
+            $site_domain = $self->schema->resultset('SiteDomain')->find({ domain => $bare_host });
         }
 
         return $site_domain if $site_domain;
@@ -284,6 +248,8 @@ sub get_site_domain {
     } catch {
         my $error = $_;
         alarm(0);  # Cancel alarm on error
+        # The alarm handler already logged this timeout and cached the miss.
+        return if $error =~ /Query timeout for domain lookup/;
         $self->logging->log_with_details(
             $c, 'error', __FILE__, __LINE__, 'get_site_domain',
             "Error looking up domain: $error"
