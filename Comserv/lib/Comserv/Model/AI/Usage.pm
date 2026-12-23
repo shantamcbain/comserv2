@@ -3,8 +3,8 @@ use Moose;
 use namespace::autoclean -except => [qw(try catch finally)];  # keep Try::Tiny subs (Perl 5.40)
 use Try::Tiny;
 use JSON;
-use DateTime;
 use LWP::UserAgent;
+use Comserv::Util::AppTime;
 use Comserv::Util::Logging;
 
 has 'logging' => (
@@ -387,7 +387,7 @@ sub daily_model_summary {
     my @rows;
     eval {
         my $schema = $c->model('DBEncy')->schema or return;
-        my $since = DateTime->now->subtract(days => $days)->ymd . ' 00:00:00';
+        my $since = Comserv::Util::AppTime->app_day_start_utc($days);
         my $rs = $schema->resultset('AiUsageLog')->search({
             created_at    => { '>=' => $since },
             request_type  => { -not_in => [qw(grok_balance_check provider_snapshot openrouter_call)] },
@@ -538,7 +538,7 @@ sub supergrok_month_status {
     };
     eval {
         my $schema = $c->model('DBEncy')->schema or return;
-        my $start = DateTime->now->truncate(to => 'month')->ymd . ' 00:00:00';
+        my $start = Comserv::Util::AppTime->app_month_start_utc;
         # SuperGrok only — never mix xAI grok (auto-fill pay-per-token) into this meter.
         my $rs = $schema->resultset('AiUsageLog')->search({
             provider     => 'supergrok',
@@ -584,7 +584,7 @@ sub grok_month_status {
     };
     eval {
         my $schema = $c->model('DBEncy')->schema or return;
-        my $start = DateTime->now->truncate(to => 'month')->ymd . ' 00:00:00';
+        my $start = Comserv::Util::AppTime->app_month_start_utc;
         my $rs = $schema->resultset('AiUsageLog')->search({
             provider     => 'grok',
             created_at   => { '>=' => $start },
@@ -617,7 +617,7 @@ sub maybe_alert_supergrok {
     my $already = 0;
     eval {
         my $schema = $c->model('DBEncy')->schema or return;
-        my $today  = DateTime->now->ymd . ' 00:00:00';
+        my $today  = Comserv::Util::AppTime->app_day_start_utc(0);
         $already = $schema->resultset('AiUsageLog')->search({
             provider     => 'supergrok',
             model        => '_alert_supergrok',

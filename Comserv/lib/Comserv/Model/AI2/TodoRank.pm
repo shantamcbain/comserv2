@@ -17,8 +17,7 @@ use namespace::autoclean -except => [qw(try catch finally)];  # keep Try::Tiny s
 
 use Try::Tiny;
 use JSON qw(encode_json decode_json);
-use DateTime;
-
+use Comserv::Util::AppTime;
 use Comserv::Util::Logging;
 
 extends 'Catalyst::Model';
@@ -212,7 +211,7 @@ sub build_prompt {
       . '{"records":[{"record_id":<int>,"priority":<int 1-10>,"todo_type":"task|event|milestone",'
       . '"due_date":"YYYY-MM-DD","reason":"<one short sentence>"}]}\n'
       . "Every record_id you return MUST be one of the rec= values. One entry each.\n"
-      . "Today is " . DateTime->now->ymd . ".";
+      . "Today is " . Comserv::Util::AppTime->app_strftime('%Y-%m-%d') . ".";
 
     my $user_prompt = "TODOS (order is meaningless — do not anchor on it):\n$todo_block";
     return ($system, $user_prompt);
@@ -294,7 +293,7 @@ sub apply_proposals {
     my ($self, $c, $rbid, $proposals, %opts) = @_;
     my $dry   = exists $opts{apply} ? !$opts{apply} : 1;
     my $model = $opts{model} // '';
-    my $today = DateTime->now->ymd;
+    my $today = Comserv::Util::AppTime->today_ymd_for($c);
 
     my @changed;
     my ($unchanged, $missing) = (0, 0);

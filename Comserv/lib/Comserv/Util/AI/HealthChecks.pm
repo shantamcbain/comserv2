@@ -13,7 +13,6 @@ use utf8;
 use warnings;
 use JSON ();
 use Time::Local qw(timegm);
-use POSIX qw(strftime);
 
 our $ALERT_AFTER_S  = 6 * 3600;
 our $PCT_PER_CALL   = 0.05;     # same rough calibration as supergrok_daily_guard.py
@@ -52,11 +51,7 @@ sub iso_epoch {
 sub pt {
     my ($e) = @_;
     return '' unless defined $e && $e > 0;
-    local $ENV{TZ} = Comserv::Util::AppTime->app_tz;
-    POSIX::tzset();
-    my $s = strftime('%Y-%m-%d %H:%M PT', localtime($e));
-    POSIX::tzset();
-    return $s;
+    return Comserv::Util::AppTime->app_strftime('%Y-%m-%d %H:%M PT', $e);
 }
 
 # meters(app_root => ..., openrouter => {fetched_at,...}, now => epoch)

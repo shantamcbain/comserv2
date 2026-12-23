@@ -21,14 +21,12 @@ use File::Basename qw(dirname);
 use File::Spec;
 use IO::Socket::INET;
 use JSON::PP;
-use POSIX qw(strftime tzset);
+use Comserv::Util::AppTime;
 
 our $VERSION = '1.0';
 
 use constant PORT        => 4006;
 use constant UNIT        => 'comserv-aisystem-4006.service';
-use constant APP_TZ      => 'America/Dawson_Creek';
-use constant TZ_LABEL    => 'Dawson Creek time';
 use constant DEFAULT_SRC => 'AI settings watch';
 
 sub new {
@@ -505,14 +503,9 @@ sub http_answers {
 sub stamp {
     my ($self, $epoch) = @_;
     $epoch //= $self->_now;
-    my $old = $ENV{TZ};
-    $ENV{TZ} = APP_TZ;
-    tzset();
-    my $s = strftime('%a %b %e %H:%M:%S', localtime($epoch));
+    my $s = Comserv::Util::AppTime->app_strftime('%a %b %e %H:%M:%S', $epoch);
     $s =~ s/  / /;
-    if (defined $old) { $ENV{TZ} = $old } else { delete $ENV{TZ} }
-    tzset();
-    return "$s " . TZ_LABEL;
+    return "$s " . Comserv::Util::AppTime->app_tz;
 }
 
 sub _now { my ($self) = @_; return $self->{now_cb} ? $self->{now_cb}->() : time }
@@ -592,14 +585,7 @@ sub _alert {
     my ($self, $msg, $r) = @_;
     my $dir = $self->{inbox_dir} or return;
     _mkdirs($dir);
-    my $date = do {
-        my $old = $ENV{TZ};
-        $ENV{TZ} = APP_TZ; tzset();
-        my $d = strftime('%Y-%m-%d', localtime($self->_now));
-        if (defined $old) { $ENV{TZ} = $old } else { delete $ENV{TZ} }
-        tzset();
-        $d;
-    };
+    my $date = Comserv::Util::AppTime->app_strftime('%Y-%m-%d', $self->_now);
     my $f = "$dir/$date-ai-settings-watch.json";
     my $data = { report_date => $date, source => DEFAULT_SRC, created_by => 'script/ai_settings_watch.pl', events => [] };
     if (-f $f) {

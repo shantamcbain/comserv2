@@ -209,6 +209,28 @@ sub today_utc_ymd_compact {
     return $d;
 }
 
+# Start of an app-zone calendar day, returned as a UTC DATETIME string.
+# $days_ago 0 is today 00:00 in the app zone. SQL lower bounds against UTC
+# columns use this so "today" does not follow the server's zone or a floating
+# DateTime->now.
+sub app_day_start_utc {
+    my ( $class, $days_ago ) = @_;
+    $days_ago = 0 unless defined $days_ago && $days_ago =~ /^-?\d+$/;
+    _load_dt();
+    my $dt = DateTime->now( time_zone => $class->app_tz_object )
+        ->truncate( to => 'day' )
+        ->subtract( days => 0 + $days_ago );
+    return $dt->set_time_zone($STORAGE_TZ)->strftime($DEFAULT_FMT);
+}
+
+# Start of the current app-zone calendar month, as a UTC DATETIME string.
+sub app_month_start_utc {
+    my ($class) = @_;
+    _load_dt();
+    my $dt = DateTime->now( time_zone => $class->app_tz_object )->truncate( to => 'month' );
+    return $dt->set_time_zone($STORAGE_TZ)->strftime($DEFAULT_FMT);
+}
+
 # Format an epoch second as UTC DATETIME string.
 sub from_epoch_utc {
     my ( $class, $epoch ) = @_;

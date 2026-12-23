@@ -27,7 +27,6 @@ use strict;
 use Comserv::Util::AppTime ();
 use warnings;
 use JSON::PP ();
-use POSIX qw(strftime);
 use Fcntl qw(:flock);
 use Comserv::Util::AI::ReviewRun ();
 use Comserv::Util::AI::HarmRefusal ();
@@ -55,7 +54,7 @@ sub config {
              prices => {}, max_diff_chars => 60000, max_review_chunks => 5, max_tokens => 8000, free_models => [], %$c };
 }
 
-sub today_pt { local $ENV{TZ} = Comserv::Util::AppTime->app_tz; POSIX::tzset(); my $d = strftime('%Y-%m-%d', localtime($_[1] // time)); POSIX::tzset(); $d }
+sub today_pt { Comserv::Util::AppTime->app_strftime('%Y-%m-%d', $_[1] // time) }
 
 sub spent_today {
     my ($s) = @_;

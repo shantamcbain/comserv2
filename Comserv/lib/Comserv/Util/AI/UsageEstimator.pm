@@ -33,9 +33,7 @@ sub readings_file { my ($root) = @_; ($root // '.') . '/data/ai_usage_readings.j
 sub pt {
     my ($e) = @_;
     return '' unless defined $e && $e > 0;
-    local $ENV{TZ} = Comserv::Util::AppTime->app_tz; POSIX::tzset();
-    my $s = strftime('%a %b %d %H:%M PT', localtime $e);
-    return $s;
+    return Comserv::Util::AppTime->app_strftime('%a %b %d %H:%M PT', $e);
 }
 
 # "2026-10-03 08:07" / "2026-10-03T08:07" (PT) / epoch / ISO with offset -> epoch

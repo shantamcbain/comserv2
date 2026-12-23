@@ -97,8 +97,8 @@ sub queue_tail_date {
             month => substr($latest,5,2)+0,
             day => substr($latest,8,2)+0,
           ) }
-        : eval { require Comserv::Util::AppTime; Comserv::Util::AppTime->now_dt } || DateTime->now;
-    $dt ||= eval { Comserv::Util::AppTime->now_dt } || DateTime->now;
+        : eval { require Comserv::Util::AppTime; Comserv::Util::AppTime->now_dt } || DateTime->now(time_zone => 'UTC');
+    $dt ||= eval { Comserv::Util::AppTime->now_dt } || DateTime->now(time_zone => 'UTC');
     return $dt->add(days => 1)->ymd;
 }
 

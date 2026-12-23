@@ -11,7 +11,6 @@ use strict;
 use warnings;
 use DBI;
 use JSON::PP ();
-use POSIX qw(strftime);
 use Fcntl qw(:flock);
 use Comserv::Util::AI::TaskGrouper;
 use Comserv::Util::AppTime ();
@@ -33,7 +32,7 @@ sub _write_json {
     rename "$f.tmp", $f or return "rename: $!";
     return undef;
 }
-sub _pt { local $ENV{TZ} = Comserv::Util::AppTime->app_tz; POSIX::tzset(); my $r = strftime('%a %b %d %H:%M PT', localtime($_[0] // 0)); POSIX::tzset(); $r }
+sub _pt { Comserv::Util::AppTime->app_strftime('%a %b %d %H:%M PT', $_[0] // time) }
 
 sub ratings { my ($s) = @_; return _read_json($s->ratings_file) || {} }
 

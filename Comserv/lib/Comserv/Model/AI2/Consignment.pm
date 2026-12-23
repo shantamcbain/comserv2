@@ -81,8 +81,7 @@ sub _can_write {
 
 sub _today {
     my ($self) = @_;
-    my @t = localtime;
-    return sprintf('%04d-%02d-%02d', $t[5] + 1900, $t[4] + 1, $t[3]);
+    return Comserv::Util::AppTime->app_strftime('%Y-%m-%d');
 }
 
 # ---------------------------------------------------------------- intent ----

@@ -7,7 +7,7 @@ use Moose;
 use namespace::autoclean -except => [qw(try catch finally)];
 use Try::Tiny;
 use JSON;
-use DateTime;
+use Comserv::Util::AppTime;
 use Comserv::Util::Logging;
 use Comserv::Util::HelpDeskWebhook;
 
@@ -63,7 +63,7 @@ sub perform {
     my $action_name = $req->{action} || '';
     my $params      = $req->{params} || {};
     my $current_user = $c->session->{username} || 'ai';
-    my $today        = DateTime->now->ymd;
+    my $today        = Comserv::Util::AppTime->today_ymd_for($c);
 
     my $schema = eval { $c->model('DBEncy')->schema };
     unless ($schema) {
@@ -84,9 +84,9 @@ sub perform {
             $c->response->body(encode_json({ success => JSON::false, error => 'todo_id required' }));
             return;
         }
-        my $user  = $current_user;
-        my $now   = DateTime->now(time_zone => 'local');
-        my $today = $now->ymd;
+        my $user    = $current_user;
+        my $now_hms = Comserv::Util::AppTime->app_strftime('%H:%M:%S');
+        my $today   = Comserv::Util::AppTime->today_ymd_for($c);
         my $dbh   = eval { $schema->storage->dbh };
         unless ($dbh) {
             $c->response->status(500);
@@ -130,7 +130,7 @@ sub perform {
                     $todo_id, $user, $sitename_val, $proj_code,
                     'Started: ' . ($todo->subject // ''),
                     'Work begun via Chat-with-AI by ' . $user,
-                    $today, $due_val, $now->hms,
+                    $today, $due_val, $now_hms,
                     $pri_val, $user, $today, '', $comments_val);
                 $dbh->do("UPDATE todo SET status=5, last_mod_by=?, last_mod_date=? WHERE record_id=?",
                     undef, $user, $today, $todo_id);
@@ -165,14 +165,14 @@ sub perform {
         my $raw_start = $open_row->{start_time} // '09:00:00';
         $raw_start = substr($raw_start, 0, 8) if $raw_start =~ /^\d{1,2}:\d{2}/;
         my ($sh, $sm) = ($raw_start =~ /^(\d+):(\d+)/);
-        my ($eh, $em) = ($now->hms =~ /^(\d{2}):(\d{2})/);
+        my ($eh, $em) = ($now_hms =~ /^(\d{2}):(\d{2})/);
         my $dur = ($eh * 60 + $em) - ($sh * 60 + $sm);
         $dur = 1 if $dur <= 0;
         my $dur_hms = sprintf('%02d:%02d:00', int($dur / 60), $dur % 60);
         my $notes = $params->{notes} // '';
         eval {
             $dbh->do('UPDATE log SET end_time=?, time=?, status=3, last_mod_by=?, last_mod_date=?, comments=? WHERE record_id=?',
-                undef, $now->hms, $dur_hms, $user, $today, $notes, $open_row->{record_id});
+                undef, $now_hms, $dur_hms, $user, $today, $notes, $open_row->{record_id});
             $dbh->do("UPDATE todo SET status=2, last_mod_by=?, last_mod_date=? WHERE record_id=? AND status=5",
                 undef, $user, $today, $todo_id);
             1;
@@ -465,7 +465,7 @@ sub perform {
         my $sitename     = $c->stash->{SiteName}  || $c->session->{SiteName} || 'CSC';
         my $parent_id    = ($params->{parent_id} && $params->{parent_id} =~ /^\d+$/) ? $params->{parent_id} : undef;
         my $status       = $params->{status}       || 'NEW';
-        my $due_date     = $params->{due_date}     || do { DateTime->now->add(months => 1)->ymd };
+        my $due_date     = $params->{due_date}     || do { Comserv::Util::AppTime->now_user_dt($c)->clone->add(months => 1)->ymd };
         my $user_id      = $c->session->{user_id}  || 1;
         my $roles        = $c->session->{roles}    || [];
         my $group        = ref $roles eq 'ARRAY' && @$roles ? $roles->[0] : 'user';
@@ -560,8 +560,8 @@ sub perform {
                 . ") subject=" . substr($subject // '', 0, 80));
         }
 
-        my $ticket_number = uc($site_name) . '-' . DateTime->now->strftime('%Y%m%d') . '-' . sprintf('%04d', int(rand(9999)) + 1);
-        my $now_str = DateTime->now->strftime('%Y-%m-%d %H:%M:%S');
+        my $ticket_number = uc($site_name) . '-' . Comserv::Util::AppTime->today_utc_ymd_compact . '-' . sprintf('%04d', int(rand(9999)) + 1);
+        my $now_str = Comserv::Util::AppTime->now_utc;
 
         my $new_ticket;
         eval {
@@ -847,7 +847,7 @@ sub perform {
                 %prefill,
                 current          => 0,
                 status           => 'active',
-                date_time_posted => DateTime->now->stringify,
+                date_time_posted => Comserv::Util::AppTime->now_utc,
                 comments         => $params->{comments} || '',
                 image            => '',
             });
@@ -950,7 +950,7 @@ sub perform {
     if ($action_name eq 'create_queen') {
         my $wiz_confirmed = $params->{wizard_confirmed};
         my $sitename = $c->session->{SiteName} || 'BMaster';
-        my $today = DateTime->now->ymd;
+        my $today = Comserv::Util::AppTime->today_ymd_for($c);
 
         my %prefill = (
             tag_number       => $params->{tag_number}       || '',

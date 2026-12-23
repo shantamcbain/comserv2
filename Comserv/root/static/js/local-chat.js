@@ -1753,7 +1753,13 @@
     function wRelTime(dateStr) {
         if (!dateStr) return '';
         try {
-            const d = new Date(dateStr.replace(' ','T'));
+            var _s = String(dateStr).trim();
+            // Stored stamps are UTC naive 'YYYY-MM-DD HH:MM:SS'. Without Z,
+            // new Date() reads them as browser-local and the elapsed time is wrong.
+            if (/^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}/.test(_s) && !/[zZ]|[+-]\d{2}:?\d{2}$/.test(_s)) {
+                _s = _s.replace(' ', 'T') + 'Z';
+            }
+            const d = new Date(_s);
             const mins = Math.floor((Date.now() - d.getTime()) / 60000);
             if (mins < 2)  return 'just now';
             if (mins < 60) return mins + 'm ago';
